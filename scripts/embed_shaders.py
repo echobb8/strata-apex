@@ -17,6 +17,7 @@ ASSETS = [
     ("strata_glm53.h",                       "include/strata_glm53.h"),
     ("strata_inkling2_kernels.metal",        "src/gpu/strata_inkling2_kernels.metal"),
     ("strata_inkling2.h",                    "include/strata_inkling2.h"),
+    ("strata_dflash2.h",                     "include/strata_dflash2.h"),
     ("strata_inkling2_vision_kernels.metal", "src/gpu/strata_inkling2_vision_kernels.metal"),
     ("strata_inkling2_vision.h",             "include/strata_inkling2_vision.h"),
 ]

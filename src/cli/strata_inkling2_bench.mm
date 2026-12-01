@@ -15,6 +15,7 @@
 #import <Metal/Metal.h>
 
 #include "../../include/strata_inkling2.h"
+#include "../../include/strata_dflash2.h"
 #include "../../include/strata_inkling2_vision.h"
 
 #include <mach/mach.h>
@@ -428,7 +429,7 @@ static void run_warmup_pass(
         (void)strata_inkling2_gpu_prefill(eng, warmup_ids, 8U, &greedy, &next_tok, nullptr);
         uint32_t next2 = 0U;
         (void)strata_inkling2_gpu_decode_step(eng, next_tok, &greedy, &next2, nullptr);
-        if (bundle->hdr.mtp.enabled) {
+        if (bundle->hdr.mtp.enabled || strata_inkling2_gpu_has_dflash2(eng)) {
             uint32_t emitted[STRATA_INKLING2_MAX_SPEC_DRAFT_K + 2U] = {};
             uint32_t n_emit = 0U;
             uint32_t n_acc  = 0U;
@@ -740,7 +741,7 @@ static int execute_inkling2_sequence(
     *res_out = Inkling2RunResult{};
     if (prompt_ids.empty()) return -1;
 
-    const uint32_t eff_k = (bundle->hdr.mtp.enabled && info.mtp_enabled)
+    const uint32_t eff_k = ((info.dflash2_enabled != 0U) || (bundle->hdr.mtp.enabled && info.mtp_enabled))
         ? std::min<uint32_t>(draft_k, STRATA_INKLING2_MAX_SPEC_DRAFT_K)
         : 0U;
 
@@ -1001,13 +1002,14 @@ static void print_inkling2_repack_help(const char* prog) {
     std::printf(
         "Usage:\n"
         "  %s repack-inkling2 [--src <dir>] [--dst <dir>] [--q4-unembed] [--q4-mtp | --q8-mtp | --f16-mtp]\n"
-        "                     [--lora <peft_lora_dir>] [--lora-scale <float>] [--threads <N>]\n"
+        "                     [--lora <peft_lora_dir> [--lora-scale <float>]]... [--threads <N>]\n"
         "  Defaults:\n"
         "    --src        %s\n"
         "    --dst        %s\n"
         "    --q4-unembed off (Q8_0 unembed, Cfg B++: ~3.074 GB/tok, cos=0.9978)\n"
         "    --q4-mtp     on  (Q4_A 3L MTP + Q8_0 RNN: ~0.203 GB/blk; pass --q8-mtp for Q8_0 3L MTP)\n"
-        "    --lora-scale 1.0 (multiplier on adapter `lora_alpha / r` when `--lora` is specified)\n"
+        "    --lora       repeatable PEFT/Tinker LoRA dirs (attn, loop controllers, router, unembed, embed, MoE experts)\n"
+        "    --lora-scale 1.0 (multiplier on preceding `--lora` adapter's `lora_alpha / r`)\n"
         "    --threads    8\n",
         prog,
         STRATA_INKLING2_DEFAULT_BUNDLE_DIR,
@@ -1021,6 +1023,7 @@ static void print_inkling2_run_help(const char* prog) {
         "                  [--prompt \"<text>\" | --prompt-file <path>] [--system \"<text>\"]\n"
         "                  [--no-think | --think] [--effort none|minimal|low|medium|high|xhigh] [--raw-prompt]\n"
         "                  [--kv-cache f16|q8] [--int8-prefill] [--draft-k 0..7] [--adaptive-k | --no-adaptive-k]\n"
+        "                  [--dflash2 [path] | --no-dflash2] [--vcap | --no-vcap] [--dflash2-bv | --no-dflash2-bv]\n"
         "                  [--frspec | --no-frspec] [--tree-spec | --no-tree-spec] [--bitplane-head | --no-bitplane-head]\n"
         "                  [--max-tokens 256] [--max-seq-len 65536] [--greedy | --temp 0.6]\n"
         "                  [--top-k 20] [--top-p 0.95] [--presence-penalty -2..2] [--frequency-penalty -2..2]\n"
@@ -1035,6 +1038,7 @@ static void print_inkling2_bench_help(const char* prog) {
         "  %s bench-inkling2 [--bundle <dir>] [--contexts 512,2048,4096,16384,32768] [--gen-tokens 128]\n"
         "                    [--kv-cache f16|q8] [--int8-prefill] [--no-think | --think] [--effort low|medium|high|xhigh]\n"
         "                    [--draft-k 7 | --draft-ks 0,7] [--adaptive-k | --no-adaptive-k]\n"
+        "                    [--dflash2 [path] | --no-dflash2] [--vcap | --no-vcap] [--bench-dflash2-hold]\n"
         "                    [--frspec | --no-frspec] [--tree-spec | --no-tree-spec] [--bitplane-head | --no-bitplane-head]\n"
         "                    [--needle-depth 0.01..0.99] [--json <out.json>]\n",
         prog);
@@ -1043,6 +1047,7 @@ static void print_inkling2_bench_help(const char* prog) {
 struct Inkling2RunCliOpts {
     std::string                  bundle_dir;
     std::string                  vision_path;
+    std::string                  dflash2_path;
     std::vector<std::string>     image_paths;
     std::string                  prompt = "Explain how a 26B looped Mixture-of-Experts model with native NVFP4/MXFP8 weights and a 3-layer DSpark block-8 MTP drafter achieves ultra-fast lossless inference on Apple Silicon.";
     std::string                  prompt_file;
@@ -1060,6 +1065,10 @@ struct Inkling2RunCliOpts {
     bool                         bitplane_head     = true;
     bool                         int8_prefill      = false;
     bool                         int8_prefill_set  = false;
+    bool                         dflash2_explicit  = false;
+    bool                         no_dflash2        = false;
+    bool                         vcap              = true;
+    bool                         dflash2_bv        = true;
     bool                         draft_k_explicit  = false;
     bool                         show_help         = false;
     uint32_t                     max_tokens        = 256U;
@@ -1138,6 +1147,24 @@ static int parse_inkling2_run_args(int argc, char** argv, Inkling2RunCliOpts* ou
             o.frspec = true;
         } else if (a == "--no-frspec" || a == "--no-fr-spec") {
             o.frspec = false;
+        } else if (a == "--dflash2") {
+            o.dflash2_explicit = true;
+            o.no_dflash2       = false;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                o.dflash2_path = argv[++i];
+            }
+        } else if (a == "--no-dflash2") {
+            o.no_dflash2       = true;
+            o.dflash2_explicit = false;
+            o.dflash2_path.clear();
+        } else if (a == "--vcap") {
+            o.vcap = true;
+        } else if (a == "--no-vcap") {
+            o.vcap = false;
+        } else if (a == "--dflash2-bv") {
+            o.dflash2_bv = true;
+        } else if (a == "--no-dflash2-bv") {
+            o.dflash2_bv = false;
         } else if (a == "--tree-spec" || a == "--beam-tree") {
             o.tree_spec = true;
         } else if (a == "--no-tree-spec" || a == "--no-beam-tree") {
@@ -1210,6 +1237,7 @@ static int parse_inkling2_run_args(int argc, char** argv, Inkling2RunCliOpts* ou
 
 struct Inkling2BenchCliOpts {
     std::string bundle_dir;
+    std::string dflash2_path;
     std::string contexts_csv = "512,2048,4096,16384,32768";
     std::string draft_ks_csv;
     std::string json_out_path;
@@ -1221,6 +1249,11 @@ struct Inkling2BenchCliOpts {
     bool        bitplane_head       = true;
     bool        int8_prefill        = false;
     bool        int8_prefill_set    = false;
+    bool        dflash2_explicit    = false;
+    bool        no_dflash2          = false;
+    bool        vcap                = true;
+    bool        dflash2_bv          = true;
+    bool        bench_dflash2_hold  = false;
     bool        draft_k_explicit    = false;
     bool        show_help           = false;
     uint32_t    gen_tokens          = 128U;
@@ -1272,6 +1305,24 @@ static int parse_inkling2_bench_args(int argc, char** argv, Inkling2BenchCliOpts
             o.frspec = true;
         } else if (a == "--no-frspec" || a == "--no-fr-spec") {
             o.frspec = false;
+        } else if (a == "--dflash2") {
+            o.dflash2_explicit = true;
+            o.no_dflash2       = false;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                o.dflash2_path = argv[++i];
+            }
+        } else if (a == "--no-dflash2") {
+            o.no_dflash2       = true;
+            o.dflash2_explicit = false;
+            o.dflash2_path.clear();
+        } else if (a == "--vcap") {
+            o.vcap = true;
+        } else if (a == "--no-vcap") {
+            o.vcap = false;
+        } else if (a == "--dflash2-bv") {
+            o.dflash2_bv = true;
+        } else if (a == "--no-dflash2-bv") {
+            o.dflash2_bv = false;
         } else if (a == "--tree-spec" || a == "--beam-tree") {
             o.tree_spec = true;
         } else if (a == "--no-tree-spec" || a == "--no-beam-tree") {
@@ -1293,6 +1344,8 @@ static int parse_inkling2_bench_args(int argc, char** argv, Inkling2BenchCliOpts
             }
         } else if (a == "--needle-depth" && i + 1 < argc) {
             o.custom_needle_depth = std::strtod(argv[++i], nullptr);
+        } else if (a == "--bench-dflash2-hold") {
+            o.bench_dflash2_hold = true;
         } else if (a == "--json" && i + 1 < argc) {
             o.json_out_path = argv[++i];
         } else if (a == "--help" || a == "-h") {
@@ -1317,6 +1370,78 @@ static int parse_inkling2_bench_args(int argc, char** argv, Inkling2BenchCliOpts
 } /* namespace */
 
 extern "C" {
+
+int strata_inkling2_cmd_convert_dflash2(int argc, char** argv) {
+    std::string hf_dir   = STRATA_DFLASH2_DEFAULT_HF_DIR;
+    std::string out_path = STRATA_DFLASH2_DEFAULT_PATH;
+    uint32_t bb_dtype    = STRATA_DFLASH2_DTYPE_Q8_0;
+    uint32_t cb_dtype    = STRATA_DFLASH2_DTYPE_F16;
+    uint32_t num_threads = 8U;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if ((a == "--hf-dir" || a == "--repo" || a == "--in") && i + 1 < argc) {
+            hf_dir = argv[++i];
+        } else if ((a == "--out" || a == "--sidecar") && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if ((a == "--backbone-dtype" || a == "--dtype") && i + 1 < argc) {
+            const std::string dt = ik_lower_ascii(argv[++i]);
+            if (dt == "q8" || dt == "q8_0")      bb_dtype = STRATA_DFLASH2_DTYPE_Q8_0;
+            else if (dt == "q4" || dt == "q4_a") bb_dtype = STRATA_DFLASH2_DTYPE_Q4_A;
+            else if (dt == "f16" || dt == "fp16") bb_dtype = STRATA_DFLASH2_DTYPE_F16;
+            else {
+                std::fprintf(stderr, "[convert-dflash2] Invalid --backbone-dtype `%s` (expected q8, q4, or f16)\n", dt.c_str());
+                return 1;
+            }
+        } else if (a == "--codebook-dtype" && i + 1 < argc) {
+            const std::string dt = ik_lower_ascii(argv[++i]);
+            if (dt == "f16" || dt == "fp16")     cb_dtype = STRATA_DFLASH2_DTYPE_F16;
+            else if (dt == "q8" || dt == "q8_0") cb_dtype = STRATA_DFLASH2_DTYPE_Q8_0;
+            else {
+                std::fprintf(stderr, "[convert-dflash2] Invalid --codebook-dtype `%s` (expected f16 or q8)\n", dt.c_str());
+                return 1;
+            }
+        } else if ((a == "--threads" || a == "-j") && i + 1 < argc) {
+            num_threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--help" || a == "-h") {
+            std::printf(
+                "Usage:\n"
+                "  %s convert-dflash2 [--hf-dir <dir>] [--out <inkling2_dflash2.strata>]\n"
+                "                     [--backbone-dtype q8|q4|f16] [--codebook-dtype f16|q8] [--threads 8]\n",
+                argv[0]);
+            return 0;
+        } else {
+            std::fprintf(stderr, "[convert-dflash2] Unknown or incomplete option: %s\n", a.c_str());
+            return 1;
+        }
+    }
+
+    StrataDFlash2ConvertConfig cfg{};
+    cfg.hf_dir          = hf_dir.c_str();
+    cfg.out_path        = out_path.c_str();
+    cfg.backbone_dtype  = bb_dtype;
+    cfg.fc_dtype        = bb_dtype;
+    cfg.conv_proj_dtype = bb_dtype;
+    cfg.codebook_dtype  = cb_dtype;
+    cfg.num_threads     = num_threads;
+
+    StrataDFlash2QuantReport rep{};
+    const auto t0 = SteadyClock::now();
+    const int rc = strata_dflash2_convert_hf(&cfg, &rep);
+    if (rc != 0) {
+        std::fprintf(stderr, "[convert-dflash2] Conversion failed (rc=%d) from `%s` -> `%s`\n",
+                     rc, hf_dir.c_str(), out_path.c_str());
+        return 1;
+    }
+    constexpr double kMiB = 1024.0 * 1024.0;
+    std::printf("[convert-dflash2] OK: `%s` -> `%s` (%.2f MiB total, %.2f MiB active/hold, min_cos=%.6f, min_snr=%.2f dB, %.0f ms)\n",
+                hf_dir.c_str(), out_path.c_str(),
+                static_cast<double>(rep.total_file_bytes) / kMiB,
+                static_cast<double>(rep.active_bytes_per_block) / kMiB,
+                rep.min_cosine, rep.min_snr_db,
+                elapsed_ms(t0, SteadyClock::now()));
+    return 0;
+}
 
 int strata_inkling2_cmd_convert(int argc, char** argv) {
     std::string hf_dir     = STRATA_INKLING2_DEFAULT_HF_DIR;
@@ -1398,8 +1523,10 @@ int strata_inkling2_cmd_convert_vision(int argc, char** argv) {
 int strata_inkling2_cmd_repack(int argc, char** argv) {
     std::string src_dir  = STRATA_INKLING2_DEFAULT_BUNDLE_DIR;
     std::string dst_dir  = STRATA_INKLING2_DEFAULT_FAST_BUNDLE_DIR;
-    std::string lora_dir;
-    float lora_scale     = 1.0f;
+    std::vector<std::string> lora_dirs;
+    std::vector<float>       lora_scales;
+    float pending_lora_scale = 1.0f;
+    bool  has_pending_scale  = false;
     bool q4_unembed      = false;
     uint32_t mtp_dtype   = STRATA_INKLING2_DTYPE_Q4_A;
     uint32_t num_threads = 8U;
@@ -1411,12 +1538,20 @@ int strata_inkling2_cmd_repack(int argc, char** argv) {
         } else if ((a == "--dst" || a == "--out") && i + 1 < argc) {
             dst_dir = argv[++i];
         } else if ((a == "--lora" || a == "--lora-dir") && i + 1 < argc) {
-            lora_dir = argv[++i];
+            lora_dirs.push_back(argv[++i]);
+            lora_scales.push_back(has_pending_scale ? pending_lora_scale : 1.0f);
+            has_pending_scale = false;
         } else if (a == "--lora-scale" && i + 1 < argc) {
-            lora_scale = std::strtof(argv[++i], nullptr);
-            if (!std::isfinite(lora_scale) || lora_scale <= 0.0f) {
+            const float sc = std::strtof(argv[++i], nullptr);
+            if (!std::isfinite(sc) || sc <= 0.0f) {
                 std::fprintf(stderr, "[repack-inkling2] Invalid --lora-scale (expected > 0.0)\n");
                 return 1;
+            }
+            if (!lora_scales.empty()) {
+                lora_scales.back() = sc;
+            } else {
+                pending_lora_scale = sc;
+                has_pending_scale  = true;
             }
         } else if (a == "--q4-unembed") {
             q4_unembed = true;
@@ -1439,15 +1574,25 @@ int strata_inkling2_cmd_repack(int argc, char** argv) {
         }
     }
 
+    std::vector<const char*> extra_lora_cstrs;
+    std::vector<float>       extra_lora_scales;
+    for (size_t k = 1U; k < lora_dirs.size(); ++k) {
+        extra_lora_cstrs.push_back(lora_dirs[k].c_str());
+        extra_lora_scales.push_back(lora_scales[k]);
+    }
+
     StrataInkling2RepackConfig cfg{};
-    cfg.src_bundle_dir = src_dir.c_str();
-    cfg.dst_bundle_dir = dst_dir.c_str();
-    cfg.q4_unembed     = q4_unembed;
-    cfg.q4_mtp         = (mtp_dtype == STRATA_INKLING2_DTYPE_Q4_A);
-    cfg.num_threads    = num_threads;
-    cfg.mtp_dtype      = mtp_dtype;
-    cfg.lora_dir       = lora_dir.empty() ? nullptr : lora_dir.c_str();
-    cfg.lora_scale     = lora_scale;
+    cfg.src_bundle_dir    = src_dir.c_str();
+    cfg.dst_bundle_dir    = dst_dir.c_str();
+    cfg.q4_unembed        = q4_unembed;
+    cfg.q4_mtp            = (mtp_dtype == STRATA_INKLING2_DTYPE_Q4_A);
+    cfg.num_threads       = num_threads;
+    cfg.mtp_dtype         = mtp_dtype;
+    cfg.lora_dir          = lora_dirs.empty() ? nullptr : lora_dirs[0].c_str();
+    cfg.lora_scale        = lora_scales.empty() ? 1.0f : lora_scales[0];
+    cfg.extra_lora_dirs   = extra_lora_cstrs.empty() ? nullptr : extra_lora_cstrs.data();
+    cfg.extra_lora_scales = extra_lora_scales.empty() ? nullptr : extra_lora_scales.data();
+    cfg.num_extra_loras   = static_cast<uint32_t>(extra_lora_cstrs.size());
 
     const auto t0 = SteadyClock::now();
     const int rc = strata_inkling2_repack_fast(&cfg);
@@ -1630,7 +1775,24 @@ int strata_inkling2_cmd_run(int argc, char** argv) {
             : 256U;
     }
 
-    StrataInkling2GpuEngine* eng = strata_inkling2_gpu_create_ex(&bdl, alloc_seq, kv_dtype);
+    std::string resolved_df2_path;
+    if (!opts.no_dflash2) {
+        if (!opts.dflash2_path.empty()) {
+            resolved_df2_path = opts.dflash2_path;
+        } else {
+            char df2_buf[512] = {};
+            if (strata_dflash2_resolve_path(bundle_dir.c_str(), df2_buf, sizeof(df2_buf)) == 1) {
+                resolved_df2_path = df2_buf;
+            } else if (opts.dflash2_explicit) {
+                std::fprintf(stderr, "[run-inkling2] --dflash2 requested but `%s` not found\n", STRATA_DFLASH2_FILENAME);
+                strata_inkling2_free_bundle(&bdl);
+                return 1;
+            }
+        }
+    }
+
+    StrataInkling2GpuEngine* eng = strata_inkling2_gpu_create_v2(
+        &bdl, alloc_seq, kv_dtype, resolved_df2_path.empty() ? nullptr : resolved_df2_path.c_str());
     if (!eng) {
         std::fprintf(stderr, "[run-inkling2] Failed to initialize Metal 4 Inkling-2-Mini GPU engine\n");
         strata_inkling2_free_bundle(&bdl);
@@ -1644,13 +1806,17 @@ int strata_inkling2_cmd_run(int argc, char** argv) {
     StrataInkling2GpuInfo info{};
     strata_inkling2_gpu_get_info(eng, &info);
 
-    const uint32_t eff_k = (bdl.hdr.mtp.enabled && info.mtp_enabled)
+    const uint32_t eff_k = ((info.dflash2_enabled != 0U) || (bdl.hdr.mtp.enabled && info.mtp_enabled))
         ? std::min<uint32_t>(draft_k, STRATA_INKLING2_MAX_SPEC_DRAFT_K)
         : 0U;
     strata_inkling2_gpu_set_adaptive_k(eng, adaptive_k && eff_k > 0U);
     strata_inkling2_gpu_set_frspec(eng, frspec);
     strata_inkling2_gpu_set_beam_tree(eng, tree_spec);
     strata_inkling2_gpu_set_bitplane_head(eng, bitplane_head);
+    if (info.dflash2_enabled != 0U) {
+        strata_inkling2_gpu_set_vcap(eng, opts.vcap);
+        strata_inkling2_gpu_set_dflash2_bv(eng, opts.dflash2_bv);
+    }
     strata_inkling2_gpu_get_info(eng, &info);
 
     const bool penalties_active =
@@ -1681,23 +1847,28 @@ int strata_inkling2_cmd_run(int argc, char** argv) {
     const bool eff_vision     = (vision_guard.ptr != nullptr && vis_info.ready != 0U);
 
     std::printf("====================================================================================================\n");
-    std::printf("  STRATA-M5 Live thinkingmachines/Inkling-2-Mini (26B Looped + 3L DSpark Block-8 MTP, v%u)\n", bdl.hdr.version);
+    std::printf("  STRATA-M5 Live thinkingmachines/Inkling-2-Mini (26B Looped + %s, v%u)\n",
+                (info.dflash2_enabled != 0U) ? "5L DFlash2 Block-8 + VCAP + Exact BV" : "3L DSpark Block-8 MTP",
+                bdl.hdr.version);
     std::printf("  Device : %s | ZeroCopy=%d | Init %.0f ms | Metal Cache: %s (%.1f ms) | MaxSeq=%u | KV=%s\n",
                 info.device_name, info.zero_copy_mmap ? 1 : 0, elapsed_ms(t_load0, t_load1),
                 info.metal_cache_hit ? "HIT" : "MISS", info.pso_load_ms,
                 info.max_seq_len, inkling2_kv_cache_label(info.kv_dtype));
-    std::printf("  Memory : UMA %.2f GiB single-buffer | Active %.3f GB/tok (48 visits) + %.3f GB/blk MTP\n",
+    std::printf("  Memory : UMA %.2f GiB%s | Active %.3f GB/tok (48 visits) + %.3f GB/blk %s\n",
                 static_cast<double>(info.uma_mapped_bytes) / kGiB,
+                (info.dflash2_enabled != 0U) ? " (+0.57 GiB DFlash2)" : " single-buffer",
                 static_cast<double>(info.active_bytes_per_token) / 1e9,
-                static_cast<double>(info.mtp_active_bytes_per_block) / 1e9);
-    std::printf("  Config : %s (effort=%s) | %s (K=%u) | Prefill: %s | FR-Spec: %s | Adaptive-K: %s\n",
+                static_cast<double>((info.dflash2_enabled != 0U) ? info.dflash2_active_bytes_per_block : info.mtp_active_bytes_per_block) / 1e9,
+                (info.dflash2_enabled != 0U) ? "DFlash2" : "MTP");
+    std::printf("  Config : %s (effort=%s) | %s (K=%u) | Prefill: %s | FR-Spec: %s | %s: %s\n",
                 raw_prompt ? "Raw Prompt" : (enable_thinking ? "Thinking" : "Direct (--no-think)"),
                 raw_prompt ? "raw" : eff_num.c_str(),
-                (eff_k > 0U) ? "Native DSpark MTP" : "Standard Autoregressive",
+                (eff_k > 0U) ? ((info.dflash2_enabled != 0U) ? "Native DFlash2+BV" : "Native DSpark MTP") : "Standard Autoregressive",
                 eff_k,
                 info.int8_prefill_enabled ? "INT8" : "FP16",
                 eff_frspec ? "ON (32K)" : "OFF",
-                eff_adaptive_k ? "ON" : "OFF");
+                (info.dflash2_enabled != 0U) ? "VCAP" : "Adaptive-K",
+                (info.dflash2_enabled != 0U) ? (strata_inkling2_gpu_get_vcap(eng) ? "ON" : "OFF") : (eff_adaptive_k ? "ON" : "OFF"));
     std::printf("  Engine : Tree-Spec: %s | Bitplane-Head: %s | Vision: %s | %s | Prompt=%zu, MaxNew=%u\n",
                 eff_tree_spec ? "ON" : "OFF",
                 eff_bitplane ? "ON" : "OFF",
@@ -1888,7 +2059,24 @@ int strata_inkling2_cmd_bench(int argc, char** argv) {
         return 1;
     }
 
-    StrataInkling2GpuEngine* eng = strata_inkling2_gpu_create_ex(&bdl, max_seq_len, kv_dtype);
+    std::string resolved_df2_path;
+    if (!opts.no_dflash2) {
+        if (!opts.dflash2_path.empty()) {
+            resolved_df2_path = opts.dflash2_path;
+        } else {
+            char df2_buf[512] = {};
+            if (strata_dflash2_resolve_path(bundle_dir.c_str(), df2_buf, sizeof(df2_buf)) == 1) {
+                resolved_df2_path = df2_buf;
+            } else if (opts.dflash2_explicit) {
+                std::fprintf(stderr, "[bench-inkling2] --dflash2 requested but `%s` not found\n", STRATA_DFLASH2_FILENAME);
+                strata_inkling2_free_bundle(&bdl);
+                return 1;
+            }
+        }
+    }
+
+    StrataInkling2GpuEngine* eng = strata_inkling2_gpu_create_v2(
+        &bdl, max_seq_len, kv_dtype, resolved_df2_path.empty() ? nullptr : resolved_df2_path.c_str());
     if (!eng) {
         std::fprintf(stderr, "[bench-inkling2] Failed to create GPU engine (max_seq_len=%u, kv_cache=%s)\n",
                      max_seq_len, inkling2_kv_cache_label(kv_dtype));
@@ -1905,6 +2093,10 @@ int strata_inkling2_cmd_bench(int argc, char** argv) {
     strata_inkling2_gpu_set_frspec(eng, frspec);
     strata_inkling2_gpu_set_beam_tree(eng, tree_spec);
     strata_inkling2_gpu_set_bitplane_head(eng, bitplane_head);
+    if (strata_inkling2_gpu_has_dflash2(eng)) {
+        strata_inkling2_gpu_set_vcap(eng, opts.vcap);
+        strata_inkling2_gpu_set_dflash2_bv(eng, opts.dflash2_bv);
+    }
     strata_inkling2_gpu_get_info(eng, &info);
     const bool eff_adaptive_k = strata_inkling2_gpu_get_adaptive_k(eng);
     const bool eff_frspec     = strata_inkling2_gpu_get_frspec(eng) && (bdl.hdr.mtp.frspec.enabled != 0U);
@@ -1925,6 +2117,24 @@ int strata_inkling2_cmd_bench(int argc, char** argv) {
     }
     run_warmup_pass(&bdl, eng);
 
+    if (opts.bench_dflash2_hold && info.dflash2_enabled != 0U) {
+        std::printf("----------------------------------------------------------------------------------------------------------------------------------------\n");
+        std::printf("  DFlash2 Isolated Hold Benchmark (5L Q8_0 + 32K FR-Spec=%s, SWA-2048 full ctx=2048):\n",
+                    eff_frspec ? "ON" : "OFF");
+        const uint32_t bs[3] = {1U, 4U, 8U};
+        for (uint32_t bi = 0U; bi < 3U; ++bi) {
+            double avg256 = 0.0, min256 = 0.0, avg2k = 0.0, min2k = 0.0;
+            (void)strata_inkling2_gpu_dflash2_hold_bench(eng, bs[bi], 256U,  5U, 30U, &avg256, &min256);
+            if (strata_inkling2_gpu_dflash2_hold_bench(eng, bs[bi], 2048U, 5U, 30U, &avg2k, &min2k) == 0) {
+                std::printf("    B=%u (M=%2u rows) : ctx=256 avg=%.3f ms (min=%.3f) | ctx=2048 avg=%.3f ms (min=%.3f)\n",
+                            bs[bi], bs[bi] * 8U, avg256, min256, avg2k, min2k);
+            }
+        }
+        std::printf("----------------------------------------------------------------------------------------------------------------------------------------\n");
+        strata_inkling2_gpu_reset(eng);
+        strata_inkling2_gpu_reset_counters(eng);
+    }
+
     const auto t_boot1 = SteadyClock::now();
     const ProcessMemStats mem_boot1 = query_process_mem_stats();
     const long init_majflt = std::max<long>(0L, mem_boot1.majflt - mem_boot0.majflt);
@@ -1933,28 +2143,33 @@ int strata_inkling2_cmd_bench(int argc, char** argv) {
     constexpr double kMiB = 1024.0 * 1024.0;
 
     std::printf("========================================================================================================================================\n");
-    std::printf("  STRATA-M5 v2.0 — thinkingmachines/Inkling-2-Mini (26B Looped NVFP4/MXFP8 + 3-Layer DSpark Block-8 MTP) Context & NIAH Suite\n");
+    std::printf("  STRATA-M5 v2.0 — thinkingmachines/Inkling-2-Mini (26B Looped NVFP4/MXFP8 + %s) Context & NIAH Suite\n",
+                (info.dflash2_enabled != 0U) ? "5L DFlash2 Block-8 + VCAP + Exact BV" : "3-Layer DSpark Block-8 MTP");
     std::printf("========================================================================================================================================\n");
     std::printf("  Silicon & Metal 4 : %s | ZeroCopy=%d | MaxSeq=%u | Boot+Warmup %.1f ms (Init MajFlt=%ld) | Metal Cache: %s (%.1f ms)\n",
                 info.device_name, info.zero_copy_mmap ? 1 : 0, info.max_seq_len,
                 elapsed_ms(t_boot0, t_boot1), init_majflt,
                 info.metal_cache_hit ? "HIT" : "MISS", info.pso_load_ms);
-    std::printf("  Zero-Copy UMA     : %.3f GiB single-buffer | Active %.3f GB/tok (48 visits) + %.3f GB/blk MTP (%s)\n",
+    std::printf("  Zero-Copy UMA     : %.3f GiB%s | Active %.3f GB/tok (48 visits) + %.3f GB/blk %s (%s)\n",
                 static_cast<double>(info.uma_mapped_bytes) / kGiB,
+                (info.dflash2_enabled != 0U) ? " (+0.57 GiB DFlash2)" : " single-buffer",
                 static_cast<double>(info.active_bytes_per_token) / 1e9,
-                static_cast<double>(info.mtp_active_bytes_per_block) / 1e9,
-                info.mtp_enabled ? "ENABLED" : "DISABLED");
-    std::printf("  KV & SConv Alloc  : Global KV[%s] %.2f GiB + SWA KV %.1f MiB + SConv %.1f MiB | Fixed Output Cap: %u decode toks\n",
+                static_cast<double>((info.dflash2_enabled != 0U) ? info.dflash2_active_bytes_per_block : info.mtp_active_bytes_per_block) / 1e9,
+                (info.dflash2_enabled != 0U) ? "DFlash2" : "MTP",
+                (info.dflash2_enabled != 0U || info.mtp_enabled) ? "ENABLED" : "DISABLED");
+    std::printf("  KV & SConv Alloc  : Global KV[%s] %.2f GiB + SWA KV %.1f MiB + SConv %.1f MiB%s | Fixed Output Cap: %u decode toks\n",
                 inkling2_kv_cache_label(info.kv_dtype),
                 static_cast<double>(info.global_kv_bytes_allocated) / kGiB,
                 static_cast<double>(info.swa_kv_bytes_allocated) / kMiB,
                 static_cast<double>(info.sconv_state_bytes) / kMiB,
+                (info.dflash2_enabled != 0U) ? " + DFlash2 SWA-2048 40.0 MiB" : "",
                 gen_tokens);
-    std::printf("  Reasoning & Spec  : %s (effort=%s) | Prefill: %s | Adaptive-K: %s | FR-Spec: %s | Tree-Spec: %s | Bitplane-Head: %s | Vision: OFF | Bundle=%s (v%u)\n",
+    std::printf("  Reasoning & Spec  : %s (effort=%s) | Prefill: %s | %s: %s | FR-Spec: %s | Tree-Spec: %s | Bitplane-Head: %s | Vision: OFF | Bundle=%s (v%u)\n",
                 bench_think ? "Thinking" : "Direct (--no-think)",
                 inkling2_effort_to_num_str(bench_think, bench_effort).c_str(),
                 info.int8_prefill_enabled ? "INT8" : "FP16",
-                eff_adaptive_k ? "ON" : "OFF",
+                (info.dflash2_enabled != 0U) ? "VCAP" : "Adaptive-K",
+                (info.dflash2_enabled != 0U) ? (strata_inkling2_gpu_get_vcap(eng) ? "ON" : "OFF") : (eff_adaptive_k ? "ON" : "OFF"),
                 eff_frspec ? "ON (32K)" : "OFF",
                 eff_tree_spec ? "ON" : "OFF",
                 eff_bitplane ? "ON" : "OFF",

@@ -131,6 +131,7 @@ int strata_glm53_cmd_run(int argc, char** argv);
 int strata_glm53_cmd_bench(int argc, char** argv);
 
 int strata_inkling2_cmd_convert(int argc, char** argv);
+int strata_inkling2_cmd_convert_dflash2(int argc, char** argv);
 int strata_inkling2_cmd_convert_vision(int argc, char** argv);
 int strata_inkling2_cmd_repack(int argc, char** argv);
 int strata_inkling2_cmd_inspect(int argc, char** argv);
@@ -1073,6 +1074,8 @@ int main(int argc, char** argv) {
         if (sub == "run-glm53")          return strata_glm53_cmd_run(argc, argv);
         if (sub == "bench-glm53")        return strata_glm53_cmd_bench(argc, argv);
         if (sub == "convert-inkling2")        return strata_inkling2_cmd_convert(argc, argv);
+        if (sub == "convert-dflash2" || sub == "convert-inkling2-dflash2")
+                                              return strata_inkling2_cmd_convert_dflash2(argc, argv);
         if (sub == "convert-inkling2-vision") return strata_inkling2_cmd_convert_vision(argc, argv);
         if (sub == "repack-inkling2")         return strata_inkling2_cmd_repack(argc, argv);
         if (sub == "inspect-inkling2")        return strata_inkling2_cmd_inspect(argc, argv);

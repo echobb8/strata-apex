@@ -1,20 +1,23 @@
 #!/usr/bin/env zsh
 # STRATA // APEX — Clean, Screenshot-Ready Apple Silicon AI Benchmark
-# Supports Qwen3.8-Flash-Next (180B), Inkling-2-Mini (26B Looped), and GLM-5.3-Flash (320B).
+# Supports Qwen3.8-Flash-Next (180B), Inkling-2-Mini (26B Looped + 5L DFlash2), and GLM-5.3-Flash (320B).
 #
 # Usage:
 #   ./scripts/apex.sh                          # Qwen3.8-Flash-Next (180B), full 512..32K
-#   ./scripts/apex.sh inkling                  # Inkling-2-Mini (26B), full 512..32K + Swarm (1..16x)
+#   ./scripts/apex.sh inkling                  # Inkling-2-Mini (26B), 512..32K + DFlash2 + Swarm (1..16x)
+#   ./scripts/apex.sh inkling-norefusal        # Inkling-2-Mini No-Refusal bundle (auto-resolves)
+#   ./scripts/apex.sh inkling-v3               # Inkling-2-Mini Unified-v3 bundle (auto-resolves)
+#   ./scripts/apex.sh inkling --long           # Long-context 512..128K (wide-tile FA2 + 64K/128K)
+#   ./scripts/apex.sh inkling --mia            # Mia v3 regime: 512..128K + Q8 KV + 1,4,8x @ 256K Swarm
 #   ./scripts/apex.sh inkling --swarm-only     # Fast Swarm / Concurrent Sessions card only (~15s)
-#   ./scripts/apex.sh inkling --swarm-batches 1,4,8,16,32 --kv-cache q8
+#   ./scripts/apex.sh inkling --swarm-batches 1,4,8 --swarm-ctx 262144 --kv-cache q8 --swarm-only
 #   ./scripts/apex.sh inkling --no-swarm       # Solo APEX card only (skip continuous-batch swarm)
-#   ./scripts/apex.sh glm53                    # GLM-5.3-Flash (320B), full 512..32K
-#   ./scripts/apex.sh glm53 --quick            # Faster: 512..16K + 192-tok workloads
-#   ./scripts/apex.sh inkling --runs 3         # True median of 3 repetitions per metric
-#   ./scripts/apex.sh inkling --runs 3 --cooldown 60  # 60s idle cooldown between runs
-#   ./scripts/apex.sh inkling --int8-prefill   # Opt-in Metal 4.1 INT8 NAX prefill (approx)
-#   ./scripts/apex.sh qwen --quick --clear     # Clear screen before printing final card
-#   ./scripts/apex.sh --model glm53 --out card.md [--keep-logs] [--allow-battery]
+#   ./scripts/apex.sh inkling --no-dflash2     # A/B baseline: legacy 3L DSpark MTP (disable DFlash2)
+#   ./scripts/apex.sh inkling --int8-prefill   # Opt-in Metal 4.1 per-K128 INT8 NAX prefill (approx)
+#   ./scripts/apex.sh inkling --runs 3 --cooldown 60  # Median of 3 runs with 60s thermal cooldown
+#   ./scripts/apex.sh glm53 [--quick]          # GLM-5.3-Flash (320B), full 512..32K (or 512..16K)
+#   ./scripts/apex.sh --model inkling --dflash2 [path] [--no-vcap] [--no-dflash2-bv] [--swarm-temp 0.7]
+#   ./scripts/apex.sh --model inkling --out card.md [--clear] [--keep-logs] [--allow-battery]
 #   ./scripts/bench_showcase.sh --model inkling2 --quick
 
 set -euo pipefail
@@ -52,11 +55,15 @@ resolve_bundle_dir() {
 }
 
 MODEL="qwen"
+MODEL_SET=0
+INKLING_VARIANT=""  # "", "norefusal", "v3"
 CONTEXTS="512,2048,4096,16384,32768"
+CONTEXTS_SET=0
 CTX_GEN=128
 MAT_GEN=256
 DRAFT_K=""
 KV_CACHE=""
+KV_CACHE_SET=0
 THINK_FLAG="--no-think"
 BUNDLE_DIR=""
 OUT_MD=""
@@ -67,50 +74,128 @@ COOLDOWN_SEC=0
 KEEP_LOGS=0
 INT8_PREFILL=0
 ALLOW_BATTERY=0
+DFLASH2_MODE="auto"   # auto, on, off
+DFLASH2_PATH=""
+VCAP_MODE="auto"      # auto, on, off
+DFLASH2_BV_MODE="auto" # auto, on, off
+MIA_PRESET=0
+LONG_PRESET=0
 SWARM_MODE="auto"   # auto (ON for inkling2, OFF for others), on, off
 SWARM_ONLY=0
 SWARM_BATCHES="1,4,8,16"
+SWARM_BATCHES_SET=0
 SWARM_TOKENS=128
 SWARM_CTX=""
+SWARM_CTX_SET=0
+SWARM_TEMP="0.0"
+
+need_arg() {
+  if [[ "$1" -lt 2 ]]; then
+    echo "[STRATA // APEX] ERROR: Missing value for '$2'." >&2
+    exit 1
+  fi
+}
+
+is_model_alias() {
+  case "$1" in
+    qwen|flash|qwen3.8|qwen3.8-flash-next|\
+    inkling|inkling2|inkling-2-mini|\
+    inkling-norefusal|inkling2-norefusal|norefusal|\
+    inkling-v3|inkling2-v3|unified-v3|\
+    glm|glm53|glm-5.3|glm-5.3-flash|320b)
+      return 0 ;;
+    *)
+      return 1 ;;
+  esac
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     qwen|flash|qwen3.8|qwen3.8-flash-next)
-      MODEL="qwen"; shift
+      MODEL="qwen"; MODEL_SET=1; shift
       ;;
     inkling|inkling2|inkling-2-mini)
-      MODEL="inkling2"; shift
+      MODEL="inkling2"; MODEL_SET=1; shift
+      ;;
+    inkling-norefusal|inkling2-norefusal|norefusal)
+      MODEL="inkling2"; MODEL_SET=1; INKLING_VARIANT="norefusal"; shift
+      ;;
+    inkling-v3|inkling2-v3|unified-v3)
+      MODEL="inkling2"; MODEL_SET=1; INKLING_VARIANT="v3"; shift
       ;;
     glm|glm53|glm-5.3|glm-5.3-flash|320b)
-      MODEL="glm53"; shift
+      MODEL="glm53"; MODEL_SET=1; shift
       ;;
     --model|-m)
+      need_arg $# "$1"
       case "$2" in
         qwen|flash|qwen3.8|qwen3.8-flash-next) MODEL="qwen" ;;
         inkling|inkling2|inkling-2-mini)       MODEL="inkling2" ;;
+        inkling-norefusal|inkling2-norefusal|norefusal)
+          MODEL="inkling2"; INKLING_VARIANT="norefusal" ;;
+        inkling-v3|inkling2-v3|unified-v3)
+          MODEL="inkling2"; INKLING_VARIANT="v3" ;;
         glm|glm53|glm-5.3|glm-5.3-flash|320b)  MODEL="glm53" ;;
         *)
-          echo "[STRATA // APEX] Unknown model '$2' (use 'qwen', 'inkling', or 'glm53')." >&2
+          echo "[STRATA // APEX] Unknown model '$2' (use 'qwen', 'inkling', 'inkling-norefusal', 'inkling-v3', or 'glm53')." >&2
           exit 1
           ;;
       esac
+      MODEL_SET=1
       shift 2
       ;;
+    --no-refusal|--norefusal)
+      [[ "$MODEL_SET" -eq 0 ]] && MODEL="inkling2"
+      INKLING_VARIANT="norefusal"
+      shift
+      ;;
+    --unified-v3|--v3)
+      [[ "$MODEL_SET" -eq 0 ]] && MODEL="inkling2"
+      INKLING_VARIANT="v3"
+      shift
+      ;;
     --quick|-q)
-      CONTEXTS="512,2048,4096,16384"
+      if [[ "$CONTEXTS_SET" -eq 0 ]]; then
+        CONTEXTS="512,2048,4096,16384"
+      fi
       MAT_GEN=192
       shift
       ;;
+    --long)
+      LONG_PRESET=1
+      shift
+      ;;
+    --mia)
+      [[ "$MODEL_SET" -eq 0 ]] && MODEL="inkling2"
+      MIA_PRESET=1
+      shift
+      ;;
     --contexts)
-      CONTEXTS="$2"; shift 2
+      need_arg $# "$1"
+      if [[ ! "$2" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]]; then
+        echo "[STRATA // APEX] Invalid --contexts '$2' (expected comma-separated positive integers, e.g. 512,4096,32768)." >&2
+        exit 1
+      fi
+      CONTEXTS="$2"; CONTEXTS_SET=1; shift 2
       ;;
     --gen-tokens)
+      need_arg $# "$1"
+      if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[STRATA // APEX] Invalid --gen-tokens '$2' (expected positive integer)." >&2
+        exit 1
+      fi
       CTX_GEN="$2"; shift 2
       ;;
     --matrix-tokens)
+      need_arg $# "$1"
+      if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[STRATA // APEX] Invalid --matrix-tokens '$2' (expected positive integer)." >&2
+        exit 1
+      fi
       MAT_GEN="$2"; shift 2
       ;;
     --runs|-r)
+      need_arg $# "$1"
       if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
         echo "[STRATA // APEX] Invalid --runs '$2' (expected positive integer >= 1)." >&2
         exit 1
@@ -118,6 +203,7 @@ while [[ $# -gt 0 ]]; do
       RUNS="$2"; shift 2
       ;;
     --cooldown)
+      need_arg $# "$1"
       if [[ ! "$2" =~ ^[0-9]+$ ]]; then
         echo "[STRATA // APEX] Invalid --cooldown '$2' (expected non-negative integer seconds)." >&2
         exit 1
@@ -133,6 +219,30 @@ while [[ $# -gt 0 ]]; do
     --fp16-prefill|--no-int8-prefill)
       INT8_PREFILL=0; shift
       ;;
+    --dflash2)
+      DFLASH2_MODE="on"
+      if [[ $# -ge 2 && "$2" != -* ]] && ! is_model_alias "$2"; then
+        DFLASH2_PATH="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --no-dflash2)
+      DFLASH2_MODE="off"; DFLASH2_PATH=""; shift
+      ;;
+    --vcap)
+      VCAP_MODE="on"; shift
+      ;;
+    --no-vcap)
+      VCAP_MODE="off"; shift
+      ;;
+    --dflash2-bv)
+      DFLASH2_BV_MODE="on"; shift
+      ;;
+    --no-dflash2-bv)
+      DFLASH2_BV_MODE="off"; shift
+      ;;
     --allow-battery)
       ALLOW_BATTERY=1; shift
       ;;
@@ -146,13 +256,15 @@ while [[ $# -gt 0 ]]; do
       SWARM_MODE="on"; SWARM_ONLY=1; shift
       ;;
     --swarm-batches)
+      need_arg $# "$1"
       if [[ ! "$2" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
         echo "[STRATA // APEX] Invalid --swarm-batches '$2' (expected comma-separated integers 1..64, e.g. 1,4,8,16)." >&2
         exit 1
       fi
-      SWARM_BATCHES="$2"; SWARM_MODE="on"; shift 2
+      SWARM_BATCHES="$2"; SWARM_BATCHES_SET=1; SWARM_MODE="on"; shift 2
       ;;
     --swarm-tokens)
+      need_arg $# "$1"
       if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
         echo "[STRATA // APEX] Invalid --swarm-tokens '$2' (expected positive integer)." >&2
         exit 1
@@ -160,18 +272,33 @@ while [[ $# -gt 0 ]]; do
       SWARM_TOKENS="$2"; shift 2
       ;;
     --swarm-ctx)
+      need_arg $# "$1"
       if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
         echo "[STRATA // APEX] Invalid --swarm-ctx '$2' (expected positive integer, e.g. 16384)." >&2
         exit 1
       fi
-      SWARM_CTX="$2"; shift 2
+      SWARM_CTX="$2"; SWARM_CTX_SET=1; shift 2
+      ;;
+    --swarm-temp)
+      need_arg $# "$1"
+      if [[ ! "$2" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        echo "[STRATA // APEX] Invalid --swarm-temp '$2' (expected non-negative float, e.g. 0.0 or 0.7)." >&2
+        exit 1
+      fi
+      SWARM_TEMP="$2"; shift 2
       ;;
     --draft-k)
+      need_arg $# "$1"
+      if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[STRATA // APEX] Invalid --draft-k '$2' (expected positive integer >= 1; Standard K=0 is always benchmarked automatically)." >&2
+        exit 1
+      fi
       DRAFT_K="$2"; shift 2
       ;;
     --kv-cache)
+      need_arg $# "$1"
       case "$2" in
-        f16|fp16|q8|q8_0) KV_CACHE="$2" ;;
+        f16|fp16|q8|q8_0) KV_CACHE="$2"; KV_CACHE_SET=1 ;;
         *)
           echo "[STRATA // APEX] Invalid --kv-cache '$2' (expected f16 or q8)." >&2
           exit 1
@@ -186,9 +313,11 @@ while [[ $# -gt 0 ]]; do
       THINK_FLAG="--no-think"; shift
       ;;
     --bundle)
+      need_arg $# "$1"
       BUNDLE_DIR="$2"; shift 2
       ;;
     --out|-o)
+      need_arg $# "$1"
       OUT_MD="$2"; shift 2
       ;;
     --color)
@@ -201,7 +330,7 @@ while [[ $# -gt 0 ]]; do
       CLEAR_SCREEN=1; shift
       ;;
     -h|--help)
-      sed -n '2,19p' "$0"
+      sed -n '2,22p' "$0"
       exit 0
       ;;
     *)
@@ -210,6 +339,31 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# Validate Inkling-2-only options, --draft-k bounds & apply --long / --mia presets
+if [[ "$MODEL" != "inkling2" ]]; then
+  if [[ "$DFLASH2_MODE" != "auto" || "$VCAP_MODE" != "auto" || "$DFLASH2_BV_MODE" != "auto" || -n "$INKLING_VARIANT" || "$MIA_PRESET" -eq 1 || "$KV_CACHE_SET" -eq 1 ]]; then
+    echo "[STRATA // APEX] ERROR: --dflash2/--vcap/--dflash2-bv/--kv-cache/--no-refusal/--unified-v3/--mia require Inkling-2-Mini (--model inkling)." >&2
+    exit 1
+  fi
+fi
+if [[ -n "$DRAFT_K" ]]; then
+  MAX_DRAFT_K_ALLOWED=4
+  [[ "$MODEL" == "inkling2" ]] && MAX_DRAFT_K_ALLOWED=7
+  if (( DRAFT_K < 1 || DRAFT_K > MAX_DRAFT_K_ALLOWED )); then
+    echo "[STRATA // APEX] Invalid --draft-k '$DRAFT_K' for model '$MODEL' (expected 1..$MAX_DRAFT_K_ALLOWED)." >&2
+    exit 1
+  fi
+fi
+if [[ "$LONG_PRESET" -eq 1 && "$CONTEXTS_SET" -eq 0 ]]; then
+  CONTEXTS="512,2048,4096,16384,32768,65536,131072"
+fi
+if [[ "$MIA_PRESET" -eq 1 ]]; then
+  [[ "$CONTEXTS_SET" -eq 0 ]]      && CONTEXTS="512,2048,4096,16384,32768,65536,131072"
+  [[ "$KV_CACHE_SET" -eq 0 ]]      && KV_CACHE="q8"
+  [[ "$SWARM_BATCHES_SET" -eq 0 ]] && SWARM_BATCHES="1,4,8"
+  [[ "$SWARM_CTX_SET" -eq 0 ]]     && SWARM_CTX="262144"
+fi
 
 # ── AC-Power & macOS Thermal Pressure Guard ──────────────────────────────────
 BATT_OUT="$(pmset -g batt 2>/dev/null || true)"
@@ -256,13 +410,49 @@ if [[ "$MODEL" == "inkling2" ]]; then
   RUN_CMD="run-inkling2"
   [[ -z "$DRAFT_K" ]] && DRAFT_K=7
   if [[ -z "$BUNDLE_DIR" ]]; then
-    BUNDLE_DIR="$(resolve_bundle_dir inkling-2-mini-fast inkling2_uma.strata inkling-2-mini)"
+    if [[ "$INKLING_VARIANT" == "norefusal" ]]; then
+      BUNDLE_DIR="$(resolve_bundle_dir inkling-2-mini-norefusal-fast inkling2_uma.strata inkling-2-mini-norefusal)"
+    elif [[ "$INKLING_VARIANT" == "v3" ]]; then
+      BUNDLE_DIR="$(resolve_bundle_dir inkling-2-mini-unified-v3-fast inkling2_uma.strata inkling-2-mini-unified-v3)"
+    else
+      BUNDLE_DIR="$(resolve_bundle_dir inkling-2-mini-fast inkling2_uma.strata inkling-2-mini)"
+    fi
   fi
   if [[ -n "$KV_CACHE" ]]; then
-    EXTRA_BENCH_ARGS=(--kv-cache "$KV_CACHE")
-    EXTRA_RUN_ARGS=(--kv-cache "$KV_CACHE")
+    EXTRA_BENCH_ARGS+=(--kv-cache "$KV_CACHE")
+    EXTRA_RUN_ARGS+=(--kv-cache "$KV_CACHE")
+  fi
+  if [[ "$DFLASH2_MODE" == "on" ]]; then
+    EXTRA_BENCH_ARGS+=(--dflash2)
+    EXTRA_RUN_ARGS+=(--dflash2)
+    if [[ -n "$DFLASH2_PATH" ]]; then
+      EXTRA_BENCH_ARGS+=("$DFLASH2_PATH")
+      EXTRA_RUN_ARGS+=("$DFLASH2_PATH")
+    fi
+  elif [[ "$DFLASH2_MODE" == "off" ]]; then
+    EXTRA_BENCH_ARGS+=(--no-dflash2)
+    EXTRA_RUN_ARGS+=(--no-dflash2)
+  fi
+  if [[ "$VCAP_MODE" == "on" ]]; then
+    EXTRA_BENCH_ARGS+=(--vcap)
+    EXTRA_RUN_ARGS+=(--vcap)
+  elif [[ "$VCAP_MODE" == "off" ]]; then
+    EXTRA_BENCH_ARGS+=(--no-vcap)
+    EXTRA_RUN_ARGS+=(--no-vcap)
+  fi
+  if [[ "$DFLASH2_BV_MODE" == "on" ]]; then
+    EXTRA_BENCH_ARGS+=(--dflash2-bv)
+    EXTRA_RUN_ARGS+=(--dflash2-bv)
+  elif [[ "$DFLASH2_BV_MODE" == "off" ]]; then
+    EXTRA_BENCH_ARGS+=(--no-dflash2-bv)
+    EXTRA_RUN_ARGS+=(--no-dflash2-bv)
   fi
   MODEL_LABEL="Inkling-2-Mini"
+  if [[ "$INKLING_VARIANT" == "norefusal" ]]; then
+    MODEL_LABEL="Inkling-2-Mini (No-Refusal)"
+  elif [[ "$INKLING_VARIANT" == "v3" ]]; then
+    MODEL_LABEL="Inkling-2-Mini (Unified-v3)"
+  fi
 elif [[ "$MODEL" == "glm53" ]]; then
   INSPECT_CMD="inspect-glm53"
   BENCH_CMD="bench-glm53"
@@ -372,14 +562,51 @@ TMP_DIR="$(mktemp -d -t strata_apex.XXXXXX)"
 SCRIPT_FAILED=0
 HAD_GATE_FAIL=0
 HAD_MAJFLT_WARN=0
+CLEANED_UP=0
 cleanup_tmp() {
+  if [[ "$CLEANED_UP" -ne 0 ]]; then
+    return 0
+  fi
+  CLEANED_UP=1
+  if [[ -f "$TMP_DIR/swarm_serve.pid" ]]; then
+    local spid=""
+    spid="$(cat "$TMP_DIR/swarm_serve.pid" 2>/dev/null || true)"
+    if [[ "$spid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$spid" 2>/dev/null; then
+      local scmd=""
+      scmd="$(ps -p "$spid" -o command= 2>/dev/null || true)"
+      if [[ "$scmd" == *"strata-apex"* || "$scmd" == *"strata_cli"* ]]; then
+        kill -TERM "$spid" 2>/dev/null || true
+        local _w=0
+        while (( _w < 25 )) && kill -0 "$spid" 2>/dev/null; do
+          sleep 0.1
+          (( ++_w ))
+        done
+        kill -0 "$spid" 2>/dev/null && kill -KILL "$spid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$TMP_DIR/swarm_serve.pid" 2>/dev/null || true
+  fi
+  [[ -f "$TMP_DIR/.keep_logs" ]] && HAD_MAJFLT_WARN=1
+  [[ -f "$TMP_DIR/.gate_fail" ]] && HAD_GATE_FAIL=1
   if [[ "$KEEP_LOGS" -eq 1 || "$SCRIPT_FAILED" -ne 0 || "$HAD_GATE_FAIL" -ne 0 || "$HAD_MAJFLT_WARN" -ne 0 ]]; then
     echo "[STRATA // APEX] Raw benchmark logs preserved at: $TMP_DIR" >&2
   else
     rm -rf "$TMP_DIR"
   fi
 }
+on_int() {
+  SCRIPT_FAILED=1
+  cleanup_tmp
+  exit 130
+}
+on_term() {
+  SCRIPT_FAILED=1
+  cleanup_tmp
+  exit 143
+}
 trap cleanup_tmp EXIT
+trap on_int INT
+trap on_term TERM
 
 run_ctx_step() {
   local step_desc="$1"
@@ -496,7 +723,10 @@ elif [[ "$SWARM_ENABLED" -eq 1 ]]; then
 fi
 
 MODE_DESC=""
-[[ "$INT8_PREFILL" -eq 1 ]] && MODE_DESC=" [INT8 Prefill]"
+[[ "$INT8_PREFILL" -eq 1 ]] && MODE_DESC="${MODE_DESC} [INT8 Prefill]"
+[[ -n "$KV_CACHE" ]] && MODE_DESC="${MODE_DESC} [KV:${KV_CACHE:u}]"
+[[ "$DFLASH2_MODE" == "off" ]] && MODE_DESC="${MODE_DESC} [No-DFlash2]"
+[[ "$MIA_PRESET" -eq 1 ]] && MODE_DESC="${MODE_DESC} [Mia v3 Regime]"
 [[ "$SWARM_ONLY" -eq 1 ]] && MODE_DESC="${MODE_DESC} [Swarm Only]"
 if [[ "$RUNS" -gt 1 ]]; then
   MODE_DESC="${MODE_DESC} (median of $RUNS runs"
@@ -621,18 +851,24 @@ if [[ "$SWARM_ENABLED" -eq 1 ]]; then
   fi
 
   SWARM_RC=0
-  caffeinate -dimsu python3 -I - "$STRATA_BIN" "$TMP_DIR" "$BUNDLE_DIR" "$SWARM_BATCHES" "$SWARM_TOKENS" "$SWARM_CTX" "$DRAFT_K" "$KV_CACHE" "$INT8_PREFILL" "$RUNS" "$COOLDOWN_SEC" << 'SWARMPY' || SWARM_RC=$?
-import concurrent.futures, http.client, json, os, re, socket, statistics, subprocess, sys, threading, time
+  caffeinate -dimsu python3 -I - "$STRATA_BIN" "$TMP_DIR" "$BUNDLE_DIR" "$SWARM_BATCHES" "$SWARM_TOKENS" "$SWARM_CTX" "$DRAFT_K" "$KV_CACHE" "$INT8_PREFILL" "$RUNS" "$COOLDOWN_SEC" "$DFLASH2_MODE" "$DFLASH2_PATH" "$VCAP_MODE" "$DFLASH2_BV_MODE" "$SWARM_TEMP" << 'SWARMPY' || SWARM_RC=$?
+import concurrent.futures, http.client, json, os, re, signal, socket, statistics, subprocess, sys, threading, time
+
+def _on_sigterm(_signum, _frame):
+    raise SystemExit(143)
+signal.signal(signal.SIGTERM, _on_sigterm)
 
 (strata_bin, tmp_dir, bundle_dir, batches_s, gen_toks_s, swarm_ctx_s,
- draft_k_s, kv_cache, int8_prefill_s, runs_s, cooldown_s) = sys.argv[1:12]
-batches      = [int(x) for x in batches_s.split(",") if x.strip()]
+ draft_k_s, kv_cache, int8_prefill_s, runs_s, cooldown_s,
+ dflash2_mode, dflash2_path, vcap_mode, dflash2_bv_mode, swarm_temp_s) = sys.argv[1:17]
+batches      = list(dict.fromkeys(int(x) for x in batches_s.split(",") if x.strip()))
 gen_toks     = int(gen_toks_s)
 swarm_ctx    = int(swarm_ctx_s)
 draft_k      = int(draft_k_s)
 int8_prefill = (int8_prefill_s == "1")
 runs         = max(1, int(runs_s))
 cooldown_sec = max(0, int(cooldown_s))
+swarm_temp   = max(0.0, float(swarm_temp_s))
 max_batch    = max(max(batches), 2)
 
 PROMPTS = [
@@ -697,20 +933,22 @@ def http_get_json(port, path, timeout=5.0):
     finally:
         conn.close()
 
-def run_sse_request(port, prompt, max_tokens, barrier=None, t_start_box=None):
-    payload = json.dumps({
+def run_sse_request(port, prompt, max_tokens, barrier=None, temp=0.0):
+    payload_obj = {
         "model": "inkling-2-mini",
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.0,
+        "temperature": temp,
         "max_tokens": max_tokens,
         "stream": True,
         "enable_thinking": False,
         "stream_options": {"include_usage": True},
-    }).encode("utf-8")
+    }
+    if temp > 0.0:
+        payload_obj["top_k"] = 20
+        payload_obj["top_p"] = 0.95
+    payload = json.dumps(payload_obj).encode("utf-8")
     if barrier is not None:
-        idx = barrier.wait()
-        if idx == 0 and t_start_box is not None:
-            t_start_box[0] = time.perf_counter()
+        barrier.wait()
     t_req = time.perf_counter()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
     chunks = []
@@ -719,6 +957,7 @@ def run_sse_request(port, prompt, max_tokens, barrier=None, t_start_box=None):
     t_last = None
     comp_toks = 0
     cached_toks = 0
+    bad_tool_calls = 0
     ok = False
     err = ""
     try:
@@ -755,6 +994,8 @@ def run_sse_request(port, prompt, max_tokens, barrier=None, t_start_box=None):
                 choices = ev.get("choices") or []
                 if choices:
                     delta = choices[0].get("delta") or {}
+                    if delta.get("tool_calls"):
+                        bad_tool_calls += 1
                     txt = delta.get("content") or ""
                     if txt:
                         now = time.perf_counter()
@@ -763,8 +1004,8 @@ def run_sse_request(port, prompt, max_tokens, barrier=None, t_start_box=None):
                         t_last = now
                         chunks.append(txt)
                         chunk_times.append(now)
-            if not ok and chunks:
-                ok = True
+            if not ok and not err:
+                err = "truncated SSE stream (missing [DONE])"
     except Exception as ex:
         err = str(ex)
     finally:
@@ -787,6 +1028,7 @@ def run_sse_request(port, prompt, max_tokens, barrier=None, t_start_box=None):
         "t_first": t_first,
         "t_last": t_last,
         "loop_warn": text_loop_warn(text),
+        "bad_tool_calls": bad_tool_calls,
     }
 
 port = pick_free_port()
@@ -805,15 +1047,35 @@ if kv_cache:
     cmd += ["--kv-cache", kv_cache]
 if int8_prefill:
     cmd += ["--int8-prefill"]
+if dflash2_mode == "on":
+    cmd += ["--dflash2"]
+    if dflash2_path:
+        cmd += [dflash2_path]
+elif dflash2_mode == "off":
+    cmd += ["--no-dflash2"]
+if vcap_mode == "on":
+    cmd += ["--vcap"]
+elif vcap_mode == "off":
+    cmd += ["--no-vcap"]
+if dflash2_bv_mode == "on":
+    cmd += ["--dflash2-bv"]
+elif dflash2_bv_mode == "off":
+    cmd += ["--no-dflash2-bv"]
 
 srv_log_path = os.path.join(tmp_dir, "swarm_serve.log")
+srv_pid_path = os.path.join(tmp_dir, "swarm_serve.pid")
 srv_log = open(srv_log_path, "w")
 swap_before = get_swap_used_gib()
 proc = subprocess.Popen(cmd, stdout=srv_log, stderr=subprocess.STDOUT)
+try:
+    with open(srv_pid_path, "w") as pf:
+        pf.write(f"{proc.pid}\n")
+except Exception:
+    pass
 
 try:
     health = None
-    deadline = time.time() + 90.0
+    deadline = time.time() + 120.0
     while time.time() < deadline:
         if proc.poll() is not None:
             srv_log.flush()
@@ -850,8 +1112,10 @@ try:
                 f"[Session R{run_idx}-C{c_val}-A{i}] {PROMPTS[i % len(PROMPTS)]}"
                 for i in range(c_val)
             ]
-            barrier = threading.Barrier(c_val)
             t_start_box = [0.0]
+            def _mark_barrier_release():
+                t_start_box[0] = time.perf_counter()
+            barrier = threading.Barrier(c_val, action=_mark_barrier_release)
             stop_poll = threading.Event()
             peak_active = [0]
 
@@ -869,7 +1133,7 @@ try:
             t_fallback = time.perf_counter()
             with concurrent.futures.ThreadPoolExecutor(max_workers=c_val) as ex:
                 futs = [
-                    ex.submit(run_sse_request, port, prompts_c[i], gen_toks, barrier, t_start_box)
+                    ex.submit(run_sse_request, port, prompts_c[i], gen_toks, barrier, swarm_temp)
                     for i in range(c_val)
                 ]
                 res_list = [f.result() for f in futs]
@@ -878,32 +1142,40 @@ try:
 
             h_after = http_get_json(port, "/health", timeout=2.0) or health
             t_wall_start = t_start_box[0] if t_start_box[0] > 0.0 else t_fallback
-            t_first_min = min(r["t_first"] for r in res_list)
-            t_first_max = max(r["t_first"] for r in res_list)
-            t_last_min  = min(r["t_last"] for r in res_list)
-            t_last_max  = max(r["t_last"] for r in res_list)
-            total_toks  = sum(r["comp_toks"] for r in res_list)
-            decode_toks = sum(max(1, r["comp_toks"] - 1) for r in res_list)
-            e2e_wall_s  = max(1e-6, t_last_max - t_wall_start)
+            ok_res      = [r for r in res_list if r["ok"] and r["comp_toks"] > 0]
+            ok_cnt      = len(ok_res)
+            total_toks  = sum(r["comp_toks"] for r in ok_res)
+            decode_toks = sum(max(0, r["comp_toks"] - 1) for r in ok_res)
 
             # Exact full-concurrency steady-state decode window `[max(t_first), min(t_last)]`
             # (excludes sequential prefill stagger while counting only tokens delivered during full B=c overlap)
-            if c_val == 1:
-                dec_agg_tps = decode_toks / max(1e-6, t_last_max - t_first_min)
-            elif (t_last_min - t_first_max) >= 0.25:
-                win_toks = 0.0
-                for r in res_list:
-                    cts = r["chunk_times"]
-                    if len(cts) >= 2:
-                        tok_per_ch = float(max(1, r["comp_toks"] - 1)) / float(len(cts) - 1)
-                        in_cnt = sum(1 for ts in cts[1:] if t_first_max < ts <= t_last_min)
-                        win_toks += in_cnt * tok_per_ch
-                dec_agg_tps = win_toks / (t_last_min - t_first_max) if win_toks > 0.0 else (decode_toks / max(1e-6, t_last_max - t_first_min))
+            if not ok_res:
+                dec_agg_tps = 0.0
+                e2e_agg_tps = 0.0
             else:
-                dec_agg_tps = decode_toks / max(1e-6, t_last_max - t_first_min)
-            e2e_agg_tps = total_toks / e2e_wall_s
-            ok_cnt      = sum(1 for r in res_list if r["ok"] and r["comp_toks"] > 0)
+                t_first_min = min(r["t_first"] for r in ok_res)
+                t_first_max = max(r["t_first"] for r in ok_res)
+                t_last_min  = min(r["t_last"] for r in ok_res)
+                t_last_max  = max(r["t_last"] for r in ok_res)
+                e2e_wall_s  = max(1e-6, t_last_max - t_wall_start)
+                if decode_toks <= 0:
+                    dec_agg_tps = 0.0
+                elif c_val == 1:
+                    dec_agg_tps = decode_toks / max(1e-6, t_last_max - t_first_min)
+                elif ok_cnt == c_val and (t_last_min - t_first_max) >= 0.25:
+                    win_toks = 0.0
+                    for r in ok_res:
+                        cts = r["chunk_times"]
+                        if len(cts) >= 2:
+                            tok_per_ch = float(max(0, r["comp_toks"] - 1)) / float(len(cts) - 1)
+                            in_cnt = sum(1 for ts in cts[1:] if t_first_max < ts <= t_last_min)
+                            win_toks += in_cnt * tok_per_ch
+                    dec_agg_tps = win_toks / (t_last_min - t_first_max) if win_toks > 0.0 else (decode_toks / max(1e-6, t_last_max - t_first_min))
+                else:
+                    dec_agg_tps = decode_toks / max(1e-6, t_last_max - t_first_min)
+                e2e_agg_tps = total_toks / e2e_wall_s
             lw_any      = any(r["loop_warn"] for r in res_list)
+            tl_any      = any(r.get("bad_tool_calls", 0) > 0 for r in res_list)
             swap_delta  = max(0.0, get_swap_used_gib() - swap_before)
 
             samples_by_c[c_val].append({
@@ -917,22 +1189,27 @@ try:
                 "ok_streams": ok_cnt,
                 "peak_active": max(peak_active[0], 1),
                 "loop_warn": lw_any,
+                "tool_leak": tl_any,
             })
 
-            if run_idx == runs and iso_target_c is not None and c_val == iso_target_c:
+            if run_idx == runs and swarm_temp == 0.0 and iso_target_c is not None and c_val == iso_target_c:
                 iso_prompts = prompts_c
-                iso_outputs = [r["text"] for r in res_list]
+                iso_outputs = [r["text"] if (r["ok"] and r["comp_toks"] > 0) else None for r in res_list]
         if run_idx < runs and cooldown_sec > 0:
             time.sleep(cooldown_sec)
 
-    # Live bit-exact cross-stream isolation check: replay `iso_target_c` prompts solo at c=1
+    # Live bit-exact cross-stream isolation check (greedy T=0 only): replay `iso_target_c` prompts solo at c=1
+    # Verify `cached_toks == 0` so solo reference replays never reuse KV written during the concurrent wave.
     iso_exact_cnt = 0
     iso_total_cnt = 0
-    if iso_prompts and iso_outputs:
+    iso_solo_cached_cnt = 0
+    if swarm_temp == 0.0 and iso_prompts and iso_outputs:
         iso_total_cnt = len(iso_prompts)
         for p_txt, conc_out in zip(iso_prompts, iso_outputs):
-            solo_r = run_sse_request(port, p_txt, gen_toks)
-            if solo_r["ok"] and solo_r["text"] == conc_out:
+            solo_r = run_sse_request(port, p_txt, gen_toks, temp=0.0)
+            if solo_r.get("cached_toks", 0) > 0:
+                iso_solo_cached_cnt += 1
+            elif conc_out is not None and solo_r["ok"] and solo_r["text"] == conc_out:
                 iso_exact_cnt += 1
 
     agg_rows = []
@@ -940,6 +1217,7 @@ try:
         slist = samples_by_c[c_val]
         dec_vals = [x["dec_agg_tps"] for x in slist]
         e2e_vals = [x["e2e_agg_tps"] for x in slist]
+        iso_checked = (swarm_temp == 0.0 and iso_target_c is not None and c_val == iso_target_c)
         row = {
             "c": c_val,
             "dec_agg_tps": statistics.median(dec_vals),
@@ -955,21 +1233,31 @@ try:
             "ok_streams": min([x["ok_streams"] for x in slist]),
             "peak_active": max([x["peak_active"] for x in slist]),
             "loop_warn": any(x["loop_warn"] for x in slist),
-            "iso_verified": (iso_target_c is not None and c_val == iso_target_c),
-            "iso_exact": (iso_exact_cnt == iso_total_cnt and iso_total_cnt > 0) if (iso_target_c == c_val) else None,
-            "iso_exact_cnt": iso_exact_cnt if (iso_target_c == c_val) else 0,
-            "iso_total_cnt": iso_total_cnt if (iso_target_c == c_val) else 0,
+            "tool_leak": any(x.get("tool_leak", False) for x in slist),
+            "iso_verified": iso_checked,
+            "iso_exact": (iso_exact_cnt == iso_total_cnt and iso_total_cnt > 0 and iso_solo_cached_cnt == 0) if iso_checked else None,
+            "iso_exact_cnt": iso_exact_cnt if iso_checked else 0,
+            "iso_total_cnt": iso_total_cnt if iso_checked else 0,
+            "iso_solo_cached_cnt": iso_solo_cached_cnt if iso_checked else 0,
         }
         agg_rows.append(row)
 
+    df2_max_b = int(health.get("dflash2_max_batch", health.get("spec_batch_max", 16)) or 16)
     out_payload = {
         "max_batch": max_batch,
         "swarm_ctx": swarm_ctx,
         "swarm_tokens": gen_toks,
+        "swarm_temp": swarm_temp,
         "kv_cache": health.get("kv_cache", kv_cache or "f16"),
-        "iso_target_c": iso_target_c,
+        "dflash2": bool(health.get("dflash2", False)),
+        "dflash2_max_batch": df2_max_b,
+        "vcap": bool(health.get("vcap", False)),
+        "dflash2_bv": bool(health.get("dflash2_bv", False)),
+        "dflash2_mib": float(health.get("dflash2_mib", 0.0) or 0.0),
+        "iso_target_c": iso_target_c if swarm_temp == 0.0 else None,
         "iso_exact_cnt": iso_exact_cnt,
         "iso_total_cnt": iso_total_cnt,
+        "iso_solo_cached_cnt": iso_solo_cached_cnt,
         "rows": agg_rows,
     }
     with open(os.path.join(tmp_dir, "swarm.json"), "w") as f:
@@ -979,9 +1267,17 @@ finally:
         proc.terminate()
         try:
             proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
             proc.kill()
-            proc.wait(timeout=3.0)
+            try:
+                proc.wait(timeout=3.0)
+            except Exception:
+                pass
+    try:
+        if os.path.exists(srv_pid_path):
+            os.remove(srv_pid_path)
+    except Exception:
+        pass
     srv_log.close()
 SWARMPY
   if [[ "$SWARM_RC" -ne 0 ]]; then
@@ -1005,12 +1301,13 @@ if [[ "$CLEAR_SCREEN" -eq 1 && -t 1 ]]; then
 fi
 
 RENDER_RC=0
-python3 -I - "$TMP_DIR" "$MODEL" "$DRAFT_K" "$THINK_FLAG" "$MAT_GEN" "$USE_COLOR" "$OUT_MD" "$RUNS" "$INT8_PREFILL" "$SWARM_ENABLED" "$SWARM_ONLY" "$COOLDOWN_SEC" "$STRATA_BIN" "$BIN_MTIME" "$BIN_STALE" << 'PYEOF' || RENDER_RC=$?
+python3 -I - "$TMP_DIR" "$MODEL" "$DRAFT_K" "$THINK_FLAG" "$MAT_GEN" "$USE_COLOR" "$OUT_MD" "$RUNS" "$INT8_PREFILL" "$SWARM_ENABLED" "$SWARM_ONLY" "$COOLDOWN_SEC" "$STRATA_BIN" "$BIN_MTIME" "$BIN_STALE" "$BUNDLE_DIR" "$KV_CACHE" "$DFLASH2_MODE" "$VCAP_MODE" "$DFLASH2_BV_MODE" << 'PYEOF' || RENDER_RC=$?
 import json, os, re, statistics, subprocess, sys
 
 (tmp_dir, model, draft_k_s, think_flag, mat_gen_s,
  use_color_s, out_md, runs_s, int8_prefill_s, swarm_en_s, swarm_only_s,
- cooldown_s, strata_bin, bin_mtime, bin_stale_s) = sys.argv[1:16]
+ cooldown_s, strata_bin, bin_mtime, bin_stale_s,
+ bundle_dir, kv_cache_arg, dflash2_mode_arg, vcap_mode_arg, dflash2_bv_mode_arg) = sys.argv[1:21]
 draft_k       = int(draft_k_s)
 mat_gen       = int(mat_gen_s)
 use_color     = (use_color_s == "1")
@@ -1159,6 +1456,11 @@ def parse_run_log(path):
     m = re.search(r"Decode Throughput\s*:\s*([0-9.]+)\s*tok/s\s*\|\s*(\d+)\s*decode toks in\s*(\d+)\s*steps", txt)
     if m:
         out["tg_tps"], out["dec_toks"], out["dec_steps"] = float(m.group(1)), int(m.group(2)), int(m.group(3))
+    m = re.search(r"Native MTP \(K=\d+\)\s*:\s*([0-9.]+)\s*tok/step\s*\|\s*Draft accepted\s*(\d+)\s*/\s*(\d+)\s*\(([0-9.]+)%\)", txt)
+    if m:
+        out["tok_per_step"], out["accept_pct"] = float(m.group(1)), float(m.group(4))
+    out["has_dflash2"] = ("5L DFlash2 Block-8" in txt) or ("Native DFlash2" in txt)
+    out["has_vcap"]    = ("VCAP: ON" in txt)
     m = re.search(r"(?:Modeled|Physical) DRAM BW\s*:\s*([0-9.]+)\s*GB/s (?:modeled|physical).*?\|\s*([0-9.]+)\s*GB/s", txt)
     if m:
         out["phys_bw"], out["eff_bw"] = float(m.group(1)), float(m.group(2))
@@ -1196,12 +1498,14 @@ def aggregate_run_logs(prefix):
     samples = [parse_run_log(os.path.join(tmp_dir, f"{prefix}_{i}.log")) for i in range(1, runs + 1)]
     out = {"samples": samples}
     num_keys = ["pp_tps", "ttft_ms", "prompt_toks", "tg_tps", "dec_toks", "dec_steps",
-                "phys_bw", "eff_bw", "uma_gib", "speedup", "k0_tps"]
+                "tok_per_step", "accept_pct", "phys_bw", "eff_bw", "uma_gib", "speedup", "k0_tps"]
     for k in num_keys:
         vals = [s[k] for s in samples if k in s]
         if vals:
             out[k] = statistics.median(vals)
             out[f"{k}_vals"] = vals
+    out["has_dflash2"] = any(s.get("has_dflash2", False) for s in samples)
+    out["has_vcap"]    = any(s.get("has_vcap", False) for s in samples)
     swap_vals = [s.get("swap_gib", 0.0) for s in samples]
     out["swap_gib"] = max(swap_vals) if swap_vals else 0.0
     maj_vals = [s.get("majflt", 0) for s in samples]
@@ -1236,8 +1540,8 @@ if swarm_enabled and os.path.exists(os.path.join(tmp_dir, "swarm.json")):
 def prefill_tops(tok_s, ctx):
     L = max(1, int(ctx))
     if model == "inkling2":
-        # 48 logical visits: attn proj (2.582) + 36x loop ctrl (0.170) + 48x top-8 MoE (6.144) = 8.895 GOPS/tok
-        backbone = 8.895
+        # 48 logical visits: attn+8x global sconv proj (2.584) + 24x pass>0 loop ctrl (0.113) + 48x top-8 MoE+router (6.144) = 8.841 GOPS/tok
+        backbone = 8.841
         lm_head  = 0.922
         avg_swa  = (min(L, 1024) ** 2 / 2.0 + max(0, L - 1024) * 1024.0) / L
         swa_ops  = (40 * (4 * 24 * 128 + 2 * 24 * 16) * avg_swa) / 1e9
@@ -1267,7 +1571,7 @@ def prefill_tops(tok_s, ctx):
 def decode_tops(tok_s, prompt_toks, gen_toks):
     avg_pos = max(1.0, float(prompt_toks) + float(gen_toks) / 2.0)
     if model == "inkling2":
-        backbone = 8.895 + 0.922
+        backbone = 8.841 + 0.922
         swa_ops  = (40 * (4 * 24 * 128 + 2 * 24 * 16) * min(avg_pos, 1024.0)) / 1e9
         glb_ops  = (8 * (4 * 24 * 128 * avg_pos + 2 * 24 * 16 * min(avg_pos, 1024.0))) / 1e9
         gops_tok = backbone + swa_ops + glb_ops
@@ -1282,13 +1586,109 @@ def decode_tops(tok_s, prompt_toks, gen_toks):
         gops_tok = backbone + qsa_ops
     return tok_s * gops_tok / 1000.0
 
+# ── Detect Active Inkling-2 Engine Features (DFlash2/VCAP/BV, KV Cache, Variant) ─
+ctx1_log_txt = ""
+ctx1_json_kv = ""
+if not swarm_only:
+    _c1_log = os.path.join(tmp_dir, "ctx_1.log")
+    if os.path.exists(_c1_log):
+        ctx1_log_txt = open(_c1_log).read()
+    _c1_js = os.path.join(tmp_dir, "ctx_1.json")
+    if os.path.exists(_c1_js):
+        try:
+            ctx1_json_kv = str(json.load(open(_c1_js)).get("kv_cache", "") or "")
+        except Exception:
+            ctx1_json_kv = ""
+
+dflash2_active = False
+vcap_active = False
+dflash2_bv_active = False
+dflash2_gb = 0.0
+kv_lbl = "F16"
+bundle_variant = ""
+if model == "inkling2":
+    if swarm_data and "dflash2" in swarm_data:
+        dflash2_active = bool(swarm_data.get("dflash2", False))
+        vcap_active = bool(swarm_data.get("vcap", False))
+        dflash2_bv_active = bool(swarm_data.get("dflash2_bv", False))
+        df2_mib = float(swarm_data.get("dflash2_mib", 0.0) or 0.0)
+        if df2_mib > 0.0:
+            dflash2_gb = (df2_mib / 1024.0) * GIB_TO_GB
+    else:
+        dflash2_active = (
+            ("5L DFlash2 Block-8" in ctx1_log_txt)
+            or bool(pg.get("has_dflash2", False))
+            or bool(cg.get("has_dflash2", False))
+        )
+        vcap_active = (
+            ("VCAP: ON" in ctx1_log_txt)
+            or bool(pg.get("has_vcap", False))
+            or bool(cg.get("has_vcap", False))
+        )
+        dflash2_bv_active = dflash2_active and (dflash2_bv_mode_arg != "off")
+    if dflash2_active and dflash2_gb <= 0.0:
+        m_df2 = re.search(r"\+([0-9.]+)\s*GiB DFlash2", ctx1_log_txt)
+        dflash2_gb = (float(m_df2.group(1)) if m_df2 else 0.568) * GIB_TO_GB
+    raw_kv = (
+        (swarm_data.get("kv_cache", "") if swarm_data else "")
+        or ctx1_json_kv
+        or kv_cache_arg
+        or "f16"
+    ).strip().lower()
+    kv_lbl = "Q8" if raw_kv.startswith("q8") else "F16"
+    bname = os.path.basename(bundle_dir.rstrip("/")).lower()
+    if "concise-norefusal" in bname:
+        bundle_variant = "Concise-NR"
+    elif "norefusal" in bname or "no-refusal" in bname:
+        bundle_variant = "No-Refusal"
+    elif "unified-v3" in bname:
+        bundle_variant = "Unified-v3"
+    elif "unified-v2" in bname:
+        bundle_variant = "Unified-v2"
+    elif "unified" in bname:
+        bundle_variant = "Unified"
+    elif "concise" in bname:
+        bundle_variant = "Concise"
+
+turbo_name = "DFlash2" if (model == "inkling2" and dflash2_active) else "MTP"
+if model == "inkling2" and dflash2_active:
+    _df_parts = ["DFlash2"]
+    if vcap_active:
+        _df_parts.append("VCAP")
+    if dflash2_bv_active:
+        _df_parts.append("BV")
+    turbo_detail = "+".join(_df_parts)
+else:
+    turbo_detail = "MTP"
+
 # ── Model Summary Line (Decimal GB, "?" on missing fields, <= 80 chars) ───────
 int8_tag = " · INT8 Prefill" if int8_prefill else ""
 if model == "inkling2":
     uma_gib  = grep_insp(r"UMA File\s*:\s*\S+\s*\(([0-9.]+)\s*GiB", "?")
     uma_gb_s = fmt_gib_to_gb(uma_gib)
-    model_line = f"Inkling-2-Mini (26B · 4.9B active) · 4-bit/8-bit · {uma_gb_s} GB RAM{int8_tag}"
-    md_model_title = "Inkling-2-Mini (26B)" + (" — INT8 Prefill" if int8_prefill else "")
+    var_tag  = f" {bundle_variant}" if bundle_variant else ""
+    kv_tag   = f" · {kv_lbl} KV" if kv_lbl != "F16" else ""
+    if dflash2_active:
+        ram_s = f"{uma_gb_s}+{dflash2_gb:.1f} GB" if uma_gb_s != "?" else "?"
+        spec_tag = f" · {turbo_detail}"
+        i8_short = " · INT8" if int8_prefill else ""
+        model_line = f"Inkling-2-Mini{var_tag} (26B · 4.9B) · {ram_s}{spec_tag}{kv_tag}{i8_short}"
+        if len(model_line) > 80:
+            model_line = f"Inkling-2-Mini{var_tag} (26B) · {ram_s} · DFlash2{kv_tag}{i8_short}"
+    else:
+        model_line = f"Inkling-2-Mini{var_tag} (26B · 4.9B active) · 4-bit/8-bit · {uma_gb_s} GB RAM{kv_tag}{int8_tag}"
+        if len(model_line) > 80:
+            model_line = f"Inkling-2-Mini{var_tag} (26B · 4.9B) · Q4/Q8 · {uma_gb_s} GB{kv_tag}{int8_tag}"
+    md_tags = []
+    if bundle_variant:
+        md_tags.append(bundle_variant)
+    if dflash2_active:
+        md_tags.append(turbo_detail)
+    if kv_lbl != "F16":
+        md_tags.append(f"{kv_lbl} KV")
+    if int8_prefill:
+        md_tags.append("INT8 Prefill")
+    md_model_title = "Inkling-2-Mini (26B)" + (f" — {' · '.join(md_tags)}" if md_tags else "")
 elif model == "glm53":
     ram_total = grep_insp(r"Total Mapped UMA\s*:\s*([0-9.]+)\s*GiB", "")
     if ram_total:
@@ -1347,18 +1747,21 @@ for (ctx, dk_val), slist in ctx_samples.items():
     by_ctx.setdefault(ctx, {})[dk_val] = agg
 
 ctx_rows = []
-peak_pp      = 0.0
-peak_pp_tops = 0.0
-peak_k0_dec  = 0.0
-max_std_bw   = 0.0
-max_swap     = 0.0
-max_majflt   = 0
-all_exact    = True
-all_recall   = True
-loop_warnings  = []
-pp_spread_list = []
-tg_spread_list = []
-high_spreads   = []
+peak_pp         = 0.0
+peak_pp_tops    = 0.0
+peak_pp_ctx     = 0
+max_pp_tops     = 0.0
+max_pp_tops_ctx = 0
+peak_k0_dec     = 0.0
+max_std_bw      = 0.0
+max_swap        = 0.0
+max_majflt      = 0
+all_exact       = True
+all_recall      = True
+loop_warnings   = []
+pp_spread_list  = []
+tg_spread_list  = []
+high_spreads    = []
 
 for ctx in sorted(by_ctx.keys()):
     r0  = by_ctx[ctx].get(0)
@@ -1372,12 +1775,13 @@ for ctx in sorted(by_ctx.keys()):
     dk      = rk["decode_tok_s"] if rk else 0.0
     d0_bw   = (r0.get("phys_dram_gbps", 0.0) or r0.get("eff_dram_gbps", 0.0)) if r0 else 0.0
     dk_bw   = rk.get("phys_dram_gbps", 0.0) if rk else 0.0
-    mem_gib = ref["total_uma_gib"]
+    mem_gib = max(r0["total_uma_gib"] if r0 else 0.0, rk["total_uma_gib"] if rk else 0.0)
     swap    = max(r0.get("swap_delta_gib", 0.0) if r0 else 0.0,
                   rk.get("swap_delta_gib", 0.0) if rk else 0.0)
     flt     = max(r0.get("steady_majflt", 0) if r0 else 0,
                   rk.get("steady_majflt", 0) if rk else 0)
-    ok_rec  = bool(ref.get("needle_pass", False))
+    ok_rec  = bool(ref) and (bool(r0.get("needle_pass", False)) if r0 else True) and \
+              (bool(rk.get("needle_pass", False)) if rk else True)
     ok_ex   = bool(rk.get("exact_k0_match", True)) if rk else True
     row_lw  = (bool(r0.get("loop_warning", False)) if r0 else False) or \
               (bool(rk.get("loop_warning", False)) if rk else False)
@@ -1405,6 +1809,10 @@ for ctx in sorted(by_ctx.keys()):
     if pp_tps > peak_pp:
         peak_pp      = pp_tps
         peak_pp_tops = tops
+        peak_pp_ctx  = ctx
+    if tops > max_pp_tops:
+        max_pp_tops     = tops
+        max_pp_tops_ctx = ctx
     if d0 > peak_k0_dec:
         peak_k0_dec = d0
     if swap > max_swap:
@@ -1422,6 +1830,15 @@ for ctx in sorted(by_ctx.keys()):
         "mem": mem_gib, "mem_gb": mem_gib * GIB_TO_GB,
         "recall": ok_rec, "exact": ok_ex, "loop_warn": row_lw,
     })
+
+# Engine-derived physical DRAM GB/tok for greedy K=0 (accurately reflects Bitplane-Head halving
+# `unembed.bytes / 2` on greedy Inkling-2 K=0 runs when `--verify-k0` omits K=0 phys_bw).
+greedy_k0_gb_per_tok = active_gb_per_tok
+for r in ctx_rows:
+    if r["d0"] > 0.0 and r["d0_bw"] > 0.0:
+        if model == "inkling2" or r["ctx"] <= 2048:
+            greedy_k0_gb_per_tok = r["d0_bw"] / r["d0"]
+        break
 
 mat_specs = [
     ("Prose · Deterministic",  "Prose Det", pg, pg.get("k0_tps"),    pg.get("k0_tps_vals", []),   None,  True),
@@ -1445,13 +1862,14 @@ if not swarm_only:
         if k0_log_obj is not None:
             k0_bw = float(k0_log_obj.get("phys_bw", 0.0) or (k0 * active_gb_per_tok if active_gb_per_tok > 0.0 else 0.0))
         else:
-            k0_bw = k0 * active_gb_per_tok if active_gb_per_tok > 0.0 else 0.0
+            k0_bw = k0 * greedy_k0_gb_per_tok if greedy_k0_gb_per_tok > 0.0 else 0.0
         if k0_bw > max_std_bw:
             max_std_bw = k0_bw
 
         lw = bool(d.get("loop_warn", False)) or (bool(k0_log_obj.get("loop_warn", False)) if k0_log_obj else False)
         if lw:
-            loop_warnings.append(f"{label} (dup8={d.get('dup8', 0.0)*100:.1f}%)")
+            lw_dup8 = max(float(d.get("dup8", 0.0) or 0.0), float(k0_log_obj.get("dup8", 0.0) or 0.0) if k0_log_obj else 0.0)
+            loop_warnings.append(f"{label} (dup8={lw_dup8*100:.1f}%)")
 
         # B2: Track peak real-world decode and pair it strictly with THAT SAME RUN's modeled bandwidth
         if dk >= k0 and dk > peak_dec:
@@ -1499,6 +1917,8 @@ if not swarm_only:
             fid = "Not verified"
         mat_rows.append({
             "label": label, "k0": k0, "dk": dk, "spd": spd, "tops": dtp,
+            "tok_per_step": float(d.get("tok_per_step", 0.0) or 0.0),
+            "accept_pct": float(d.get("accept_pct", 0.0) or 0.0),
             "dk_bw": dk_bw, "k0_bw": k0_bw, "fid": fid, "ok": ok, "loop_warn": lw,
         })
 
@@ -1522,8 +1942,13 @@ swarm_peak_per   = 0.0
 swarm_peak_scale = 0.0
 swarm_iso_ok     = True
 swarm_all_clean  = True
+swarm_iso_checked_any = False
+swarm_temp_used  = float(swarm_data.get("swarm_temp", 0.0) or 0.0) if swarm_data else 0.0
+df2_max_b        = int(swarm_data.get("dflash2_max_batch", 16) or 16) if swarm_data else 16
 swarm_k0_base    = cg.get("k0_tps") or pg.get("k0_tps") or peak_k0_dec or swarm_k0_ref
 sw_spread_list   = []
+tool_leak_warnings = []
+iso_cache_warnings = []
 
 if swarm_data:
     for sr in swarm_data.get("rows", []):
@@ -1536,12 +1961,15 @@ if swarm_data:
         flt_s   = int(sr.get("majflt", 0) or 0)
         ok_s    = int(sr.get("ok_streams", 0))
         lw_s    = bool(sr.get("loop_warn", False))
+        tl_s    = bool(sr.get("tool_leak", False))
         if swp_g > max_swap:
             max_swap = swp_g
         if flt_s > max_majflt:
             max_majflt = flt_s
         if lw_s:
             loop_warnings.append(f"Swarm c={c_val}")
+        if tl_s:
+            tool_leak_warnings.append(f"Swarm c={c_val}")
         if runs > 1 and "dec_agg_min" in sr and "dec_agg_max" in sr and agg_tps > 0.0:
             mn_s, mx_s = float(sr["dec_agg_min"]), float(sr["dec_agg_max"])
             sp_s = (mx_s - mn_s) / agg_tps * 100.0
@@ -1563,13 +1991,25 @@ if swarm_data:
             iso_str = "LOOP"
             iso_ok  = False
             swarm_all_clean = False
+        elif tl_s:
+            iso_str = "ToolLeak"
+            iso_ok  = False
+            swarm_all_clean = False
         elif ok_s < c_val:
             iso_str = f"{ok_s}/{c_val} Err"
             iso_ok  = False
             swarm_all_clean = False
         elif sr.get("iso_verified"):
-            if sr.get("iso_exact"):
-                iso_str = "Turbo=Std" if int8_prefill else "100% Exact"
+            swarm_iso_checked_any = True
+            solo_cached_n = int(sr.get("iso_solo_cached_cnt", 0) or 0)
+            if solo_cached_n > 0:
+                iso_str = "CacheHit"
+                iso_ok  = False
+                swarm_iso_ok = False
+                all_exact = False
+                iso_cache_warnings.append(f"Swarm c={c_val} ({solo_cached_n}/{sr.get('iso_total_cnt', c_val)} cached)")
+            elif sr.get("iso_exact"):
+                iso_str = "Batch=Solo" if int8_prefill else "100% Exact"
                 iso_ok  = True
             else:
                 iso_str = f"{sr.get('iso_exact_cnt', 0)}/{sr.get('iso_total_cnt', c_val)} Diff"
@@ -1577,12 +2017,20 @@ if swarm_data:
                 swarm_iso_ok = False
                 all_exact = False
         elif c_val == 1:
-            iso_str = "Solo MTP"
+            iso_str = "Solo DF2" if dflash2_active else "Solo MTP"
             iso_ok  = True
         else:
             iso_str = f"{ok_s}/{c_val} Clean"
             iso_ok  = True
-        lbl = "1 solo (MTP)" if c_val == 1 else f"{c_val} agents"
+        if dflash2_active:
+            if c_val == 1:
+                lbl = "1 solo (DF2)"
+            elif c_val <= df2_max_b:
+                lbl = f"{c_val} ag (DF2)"
+            else:
+                lbl = f"{c_val} ag (AR)"
+        else:
+            lbl = "1 solo (MTP)" if c_val == 1 else f"{c_val} agents"
         swarm_rows.append({
             "c": c_val, "label": lbl, "agg": agg_tps, "per": per_tps,
             "e2e": e2e_tps, "scale": scl, "mem": uma_g, "mem_gb": uma_g * GIB_TO_GB,
@@ -1594,6 +2042,10 @@ if peak_dec_bw <= 0.0 and peak_dec > 0.0 and active_gb_per_tok > 0.0:
 
 if loop_warnings:
     print(f"[STRATA // APEX] LOOP_WARNING detected in: {', '.join(loop_warnings)}", file=sys.stderr)
+if tool_leak_warnings:
+    print(f"[STRATA // APEX] TOOL_LEAK detected on tool-less prompts in: {', '.join(tool_leak_warnings)}", file=sys.stderr)
+if iso_cache_warnings:
+    print(f"[STRATA // APEX] WARNING: Swarm isolation solo replay hit prefix cache: {', '.join(iso_cache_warnings)}", file=sys.stderr)
 if high_spreads:
     print(f"[STRATA // APEX] WARNING: Run-to-run spread > 10%: {'; '.join(high_spreads)}", file=sys.stderr)
 if max_majflt > 0:
@@ -1601,6 +2053,11 @@ if max_majflt > 0:
 
 pp_ceil_pct  = (100.0 * peak_pp_tops / M5_MAX_PP_TOPS) if M5_MAX_PP_TOPS > 0.0 else 0.0
 dec_ceil_pct = (100.0 * peak_dec_bw / M5_MAX_DRAM_GBPS) if M5_MAX_DRAM_GBPS > 0.0 else 0.0
+
+def fmt_ctx(ctx):
+    if ctx >= 1000000:
+        return f"{ctx // 1024:,}K"
+    return f"{ctx:,}"
 
 def fmt_ttft(ms):
     if ms < 1000.0:
@@ -1694,13 +2151,19 @@ if not swarm_only:
     emit("  " + c(GOLD, "PEAK   ") + " " + c(WHITE, fit_80(peak_line)))
 swarm_line = ""
 if swarm_rows:
-    sw_iso_txt = "100% Isolated" if (swarm_iso_ok and swarm_all_clean) else "Check Isolation"
+    if not (swarm_iso_ok and swarm_all_clean):
+        sw_iso_txt, sw_iso_short = "Check Isolation", "Check Isol"
+    elif swarm_iso_checked_any:
+        sw_iso_txt, sw_iso_short = "100% Isolated", "100% Isol"
+    elif swarm_temp_used > 0.0:
+        sw_iso_txt, sw_iso_short = f"T={swarm_temp_used:g} Clean", f"T={swarm_temp_used:g} Ok"
+    else:
+        sw_iso_txt, sw_iso_short = "All Clean", "Clean"
     swarm_line = (
         f"{swarm_peak_tps:,.1f}/s Steady ({swarm_peak_e2e:,.1f}/s E2E · "
         f"{swarm_peak_c}x · {swarm_peak_per:.1f}/ag) · {sw_iso_txt} · {swap_short}"
     )
     if len(swarm_line) > 80:
-        sw_iso_short = "100% Isol" if (swarm_iso_ok and swarm_all_clean) else "Check Isol"
         swarm_line = (
             f"{swarm_peak_tps:,.1f}/s Steady ({swarm_peak_e2e:,.1f}/s E2E · "
             f"{swarm_peak_c}x) · {sw_iso_short} · {swap_short}"
@@ -1708,13 +2171,23 @@ if swarm_rows:
     emit("  " + c(GOLD, "SWARM  ") + " " + c(WHITE, fit_80(swarm_line)))
 emit("")
 
-run_meta_tag = (f"median of {runs}" + (f" · {cooldown_sec}s cd" if cooldown_sec > 0 else "")) if runs > 1 else "single run"
+def fit_n(s, n):
+    return s if len(s) <= n else (s[:n - 1] + "…")
 
+run_meta_tag = (f"median of {runs}" + (f" · {cooldown_sec}s cd" if cooldown_sec > 0 else "")) if runs > 1 else "single run"
+run_meta_short = (f"med {runs}" + (f"/{cooldown_sec}s" if cooldown_sec > 0 else "")) if runs > 1 else "1 run"
+
+t1_meta = ""
 if not swarm_only:
     # Table 1: Prompt & Context Scaling (total width = 2 + 88 = 90 chars, matching banner!)
     t1_w = [9, 12, 11, 9, 10, 10, 10, 8]  # sum(t1_w) + 9 borders = 79 + 9 = 88!
     t1_a = ["r", "r", "r", "r", "r", "r", "r", "c"]
-    emit("  " + c(WHITE, "PROMPT & CONTEXT SCALING"))
+    pp_mode_lbl = "INT8" if int8_prefill else "FP16"
+    if model == "inkling2":
+        t1_meta = fit_n(f"{pp_mode_lbl} prefill · {kv_lbl} KV · {turbo_name}", 61)
+        emit("  " + c(WHITE, "PROMPT & CONTEXT SCALING") + " " + c(DIM, f"({t1_meta})"))
+    else:
+        emit("  " + c(WHITE, "PROMPT & CONTEXT SCALING"))
     emit(hline(t1_w, "┌", "┬", "┐"))
     emit(row_line(
         ["Context", "Prefill", "Mod. TOPS", "TTFT", "Standard", "Turbo", "Memory", "Recall"],
@@ -1726,15 +2199,21 @@ if not swarm_only:
         if r["loop_warn"]:
             rec_str = "LOOP"
             rec_col = RED
+        elif not r["recall"]:
+            rec_str = "FAIL"
+            rec_col = RED
+        elif not r["exact"]:
+            rec_str = "DRIFT"
+            rec_col = RED
         else:
-            rec_str = "PASS" if r["recall"] else "FAIL"
-            rec_col = GREEN if r["recall"] else RED
+            rec_str = "PASS"
+            rec_col = GREEN
         is_pk_pp = abs(r["pp"] - peak_pp) < 1e-3
         pp_col   = WHITE if is_pk_pp else ""
         tp_col   = CYAN  if is_pk_pp else ""
         emit(row_line(
             [
-                f"{r['ctx']:,}",
+                fmt_ctx(r["ctx"]),
                 f"{r['pp']:,.0f} t/s",
                 f"{r['tops']:.1f} TOPS" if r["tops"] < 100.0 else f"{r['tops']:.0f} TOPS",
                 fmt_ttft(r["ttft_ms"]),
@@ -1753,7 +2232,9 @@ if not swarm_only:
     t2_w = [24, 10, 10, 9, 11, 17]  # sum = 81 + 7 = 88!
     t2_a = ["l", "r", "r", "r", "r", "c"]
     mode_tag = "Thinking" if think_flag == "--think" else "Direct"
-    t2_meta  = f"{mat_gen} tokens · {mode_tag} · {run_meta_tag}"
+    t2_meta  = f"{mat_gen} tok · {mode_tag} · {turbo_name} · {run_meta_tag}"
+    if len(t2_meta) > 64:
+        t2_meta = fit_n(f"{mat_gen} tok · {mode_tag} · {turbo_name} · {run_meta_short}", 64)
     emit("  " + c(WHITE, "REAL-WORLD GENERATION") + " " + c(DIM, f"({t2_meta})"))
     emit(hline(t2_w, "┌", "┬", "┐"))
     emit(row_line(
@@ -1786,9 +2267,15 @@ if swarm_rows:
         emit("")
     t3_w = [14, 12, 11, 11, 9, 9, 14]  # sum = 80 + 8 = 88!
     t3_a = ["l", "r", "r", "r", "r", "r", "c"]
-    sw_ctx_k  = swarm_data["swarm_ctx"] // 1024
-    sw_kv_lbl = str(swarm_data.get("kv_cache", "f16")).upper()
-    t3_meta   = f"{swarm_data['swarm_tokens']} tok/ag · {sw_ctx_k}K ctx · {sw_kv_lbl} KV · SSE · {run_meta_tag}"
+    sw_ctx_raw  = int(swarm_data["swarm_ctx"])
+    sw_ctx_lbl  = f"{sw_ctx_raw // 1024}K" if (sw_ctx_raw >= 1024 and sw_ctx_raw % 1024 == 0) else f"{sw_ctx_raw:,}"
+    sw_kv_raw   = str(swarm_data.get("kv_cache", "f16")).upper()
+    sw_kv_short = "Q8" if sw_kv_raw.startswith("Q8") else "F16"
+    sw_spec_tag = "DF2" if dflash2_active else "MTP"
+    sw_t_tag    = f" · T={swarm_temp_used:g}" if swarm_temp_used > 0.0 else ""
+    t3_meta     = f"{swarm_data['swarm_tokens']} tok · {sw_ctx_lbl} · {sw_kv_short} KV · {sw_spec_tag}{sw_t_tag} · {run_meta_tag}"
+    if len(t3_meta) > 58:
+        t3_meta = fit_n(f"{swarm_data['swarm_tokens']} tok · {sw_ctx_lbl} · {sw_kv_short} · {sw_spec_tag}{sw_t_tag} · {run_meta_short}", 58)
     emit("  " + c(WHITE, "SWARM & CONCURRENT SESSIONS") + " " + c(DIM, f"({t3_meta})"))
     emit(hline(t3_w, "┌", "┬", "┐"))
     emit(row_line(
@@ -1818,20 +2305,32 @@ if swarm_rows:
 
 ceil_lbl = f"{M5_MAX_PP_TOPS:.1f}T {'INT8' if int8_prefill else 'FP16'}"
 footer_notes = []
+sw_base_tag = f" (vs {swarm_k0_base:.1f}/s Std)" if swarm_k0_base > 0.0 else ""
 if swarm_only:
-    footer = f"Swarm: Steady Agg = full-overlap decode; E2E Wall = start to end (vs {swarm_k0_base:.1f}/s Std)"
+    if dflash2_active:
+        footer = f"Swarm: {turbo_detail} (c<={df2_max_b}) / AR (c>{df2_max_b}); Steady=overlap; E2E=wall{sw_base_tag}"
+    else:
+        footer = f"Swarm: Steady Agg = full-overlap decode; E2E Wall = start to end{sw_base_tag}"
 else:
-    footer = f"Standard=1-tok · Turbo=MTP · TOPS & %BW modeled vs {CHIP_SHORT} ({ceil_lbl}, {M5_MAX_DRAM_GBPS:.0f} GB/s)"
+    footer = f"Std=1-tok · Turbo={turbo_detail} · TOPS/%BW modeled vs {CHIP_SHORT} ({ceil_lbl}, {M5_MAX_DRAM_GBPS:.0f} GB/s)"
 emit("  " + c(DIM, fit_88(footer)))
 footer_notes.append(footer)
 
 if swarm_rows and not swarm_only:
-    footer2 = "Swarm: Steady Agg = full-overlap decode; E2E Wall = request start to last token"
+    if dflash2_active:
+        footer2 = f"Swarm: DF2 batched spec (c<={df2_max_b}) / AR (c>{df2_max_b}); Steady=overlap; E2E=wall{sw_base_tag}"
+    else:
+        footer2 = f"Swarm: Steady Agg = full-overlap decode; E2E Wall = start to end{sw_base_tag}"
     emit("  " + c(DIM, fit_88(footer2)))
     footer_notes.append(footer2)
 
 if int8_prefill:
-    int8_note = "Note: INT8 prefill is approximate vs default FP16; checks verify Turbo = Standard"
+    if swarm_only:
+        int8_note = "Note: INT8 prefill is approximate vs default FP16; Swarm verifies Batch = Solo"
+    elif swarm_rows:
+        int8_note = "Note: INT8 prefill is approximate vs default FP16; checks verify Turbo=Std / Batch=Solo"
+    else:
+        int8_note = "Note: INT8 prefill is approximate vs default FP16; checks verify Turbo = Standard"
     emit("  " + c(DIM, fit_88(int8_note)))
     footer_notes.append(int8_note)
 
@@ -1848,11 +2347,38 @@ if runs > 1:
         emit("  " + c(DIM, fit_88(range_note)))
         footer_notes.append(range_note)
 
+if tool_leak_warnings:
+    tl_note = f"Warning: Tool-call leak detected on tool-less Swarm prompts ({', '.join(tool_leak_warnings)})"
+    emit("  " + c(RED, fit_88(tl_note)))
+    footer_notes.append(tl_note)
+
 if max_majflt > 0:
     flt_note = f"Warning: Steady MajFlt={max_majflt} observed during timed region (logs preserved)"
     emit("  " + c(RED, fit_88(flt_note)))
     footer_notes.append(flt_note)
 emit("")
+
+# Propagate warning / gate-failure markers back to the shell trap so logs are truly preserved
+# and exit code accurately reflects recall, exactness, isolation, loop, or tool-leak failures.
+gate_failed = (
+    (not all_exact)
+    or (not all_recall)
+    or (not swarm_iso_ok)
+    or (not swarm_all_clean)
+    or bool(loop_warnings)
+    or bool(tool_leak_warnings)
+    or bool(iso_cache_warnings)
+)
+if max_majflt > 0 or gate_failed:
+    try:
+        open(os.path.join(tmp_dir, ".keep_logs"), "w").close()
+    except Exception:
+        pass
+if gate_failed:
+    try:
+        open(os.path.join(tmp_dir, ".gate_fail"), "w").close()
+    except Exception:
+        pass
 
 # ── Optional Clean Markdown Export (--out) ────────────────────────────────────
 if out_md:
@@ -1869,30 +2395,41 @@ if out_md:
     md.append(f"- **System:** {sys_line}")
     md.append(f"- **Binary:** `{os.path.basename(strata_bin)}` (built {bin_mtime}{' · STALE' if bin_stale else ''})")
     md.append(f"- **Model:** {model_line}")
+    if model == "inkling2":
+        md.append(f"- **Engine Config:** Prefill `{'INT8' if int8_prefill else 'FP16'}` · KV `{kv_lbl}` · Speculative `{turbo_detail}` (K={draft_k})")
     if not swarm_only:
         md.append(f"- **Peak:** {peak_line}")
+        max_pp_pct = (100.0 * max_pp_tops / M5_MAX_PP_TOPS) if M5_MAX_PP_TOPS > 0.0 else 0.0
+        pp_max_note = (
+            f" (`{peak_pp_tops:.1f}`T at `{peak_pp_ctx:,}`; max `{max_pp_tops:.1f}`T = `{max_pp_pct:.1f}%` at `{max_pp_tops_ctx:,}`)"
+            if (max_pp_tops > peak_pp_tops + 0.05 and max_pp_tops_ctx > 0)
+            else ""
+        )
         std_bw_note = f"; max Standard `{max_std_bw:.1f}` GB/s = `{100.0 * max_std_bw / M5_MAX_DRAM_GBPS:.1f}%`" if (max_std_bw > 0.0 and M5_MAX_DRAM_GBPS > 0.0) else ""
-        md.append(f"- **{CHIP_SHORT} Modeled Ceiling:** Prefill `{pp_ceil_pct:.1f}%` of `{M5_MAX_PP_TOPS:.1f}` TOPS (sustained) · Peak Decode `{dec_ceil_pct:.1f}%` of `{M5_MAX_DRAM_GBPS:.0f}` GB/s (`{peak_dec_bw:.1f}` GB/s modeled on `{peak_dec_src}`{std_bw_note})")
+        md.append(f"- **{CHIP_SHORT} Modeled Ceiling:** Prefill `{pp_ceil_pct:.1f}%` of `{M5_MAX_PP_TOPS:.1f}` TOPS (sustained{pp_max_note}) · Peak Decode `{dec_ceil_pct:.1f}%` of `{M5_MAX_DRAM_GBPS:.0f}` GB/s (`{peak_dec_bw:.1f}` GB/s modeled on `{peak_dec_src}`{std_bw_note})")
     if swarm_line:
         md.append(f"- **Swarm:** {swarm_line}")
     md.append("")
     if not swarm_only:
-        md.append("### Prompt & Context Scaling")
+        t1_h = f" ({t1_meta})" if t1_meta else ""
+        md.append(f"### Prompt & Context Scaling{t1_h}")
         md.append("| Context | Prefill | Mod. TOPS | TTFT | Standard | Turbo | Memory | Recall |")
         md.append("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |")
         for r in ctx_rows:
             d0_s = f"{r['d0']:.1f} tok/s" if r["d0"] > 0 else "—"
             dk_s = f"**{r['dk']:.1f} tok/s**" if r["dk"] > 0 else "—"
-            rec_md = "LOOP" if r["loop_warn"] else ("PASS" if r["recall"] else "FAIL")
+            rec_md = "LOOP" if r["loop_warn"] else ("FAIL" if not r["recall"] else ("DRIFT" if not r["exact"] else "PASS"))
             md.append(f"| {r['ctx']:,} | {r['pp']:,.0f} tok/s | {r['tops']:.1f} TOPS | {fmt_ttft(r['ttft_ms'])} | {d0_s} | {dk_s} | {r['mem_gb']:.1f} GB | {rec_md} |")
         md.append("")
         md.append(f"### Real-World Generation ({t2_meta})")
-        md.append("| Workload | Standard | Turbo | Speedup | Mod. TOPS | Fidelity |")
-        md.append("| :--- | ---: | ---: | ---: | ---: | :---: |")
+        md.append("| Workload | Standard | Turbo | Speedup | Tok/Step | Mod. TOPS | Fidelity |")
+        md.append("| :--- | ---: | ---: | ---: | ---: | ---: | :---: |")
         for r in mat_rows:
             k0_s  = f"{r['k0']:.1f} tok/s" if r["k0"] > 0 else "—"
             spd_s = f"{r['spd']:.2f}x" if r["spd"] > 0 else "—"
-            md.append(f"| {r['label']} | {k0_s} | **{r['dk']:.1f} tok/s** | {spd_s} | {r['tops']:.2f} TOPS | {r['fid']} |")
+            tps_s = f"{r['tok_per_step']:.2f}" if r.get("tok_per_step", 0.0) > 0.0 else "—"
+            dt_md = f"{r['tops']:.2f} TOPS" if r["tops"] < 10.0 else f"{r['tops']:.1f} TOPS"
+            md.append(f"| {r['label']} | {k0_s} | **{r['dk']:.1f} tok/s** | {spd_s} | {tps_s} | {dt_md} | {r['fid']} |")
         md.append("")
     if swarm_rows:
         md.append(f"### Swarm & Concurrent Sessions ({t3_meta})")
@@ -1909,6 +2446,8 @@ if out_md:
     print(f"  Saved Markdown report to {out_md}", file=sys.stderr)
 PYEOF
 
+[[ -f "$TMP_DIR/.keep_logs" ]] && HAD_MAJFLT_WARN=1
+[[ -f "$TMP_DIR/.gate_fail" ]] && HAD_GATE_FAIL=1
 if [[ "$RENDER_RC" -ne 0 ]]; then
   SCRIPT_FAILED=1
   exit "$RENDER_RC"

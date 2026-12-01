@@ -448,26 +448,30 @@ typedef struct StrataInkling2ConvertConfig {
 #endif
 
 typedef struct StrataInkling2RepackConfig {
-    const char* src_bundle_dir;
-    const char* dst_bundle_dir;
-    bool        q4_unembed;   /* false => Cfg B++ (Q8_0 unembed, 3.07 GB/tok, cos=0.9978); true => Cfg C (Q4_A unembed, 2.85 GB/tok) */
-    bool        q4_mtp;       /* Legacy flag; default repacker uses Q4_A 3L MTP unless mtp_dtype == STRATA_INKLING2_DTYPE_Q8_0 */
-    uint32_t    num_threads;  /* default 8 */
-    uint32_t    mtp_dtype;    /* 0 (default) or Q4_A => Q4_A 3L MTP (0.203 GB/blk); Q8_0 => Q8_0 3L MTP (0.326 GB/blk); F16 => FP16 */
-    const char* lora_dir;     /* Optional PEFT LoRA dir (`adapter_config.json` + `adapter_model.safetensors`) targeting `attn.wo_ud` */
-    float       lora_scale;   /* Optional multiplier applied to `lora_alpha / r` (<= 0 => 1.0f) */
+    const char*        src_bundle_dir;
+    const char*        dst_bundle_dir;
+    bool               q4_unembed;        /* false => Cfg B++ (Q8_0 unembed, 3.07 GB/tok, cos=0.9978); true => Cfg C (Q4_A unembed, 2.85 GB/tok) */
+    bool               q4_mtp;            /* Legacy flag; default repacker uses Q4_A 3L MTP unless mtp_dtype == STRATA_INKLING2_DTYPE_Q8_0 */
+    uint32_t           num_threads;       /* default 8 */
+    uint32_t           mtp_dtype;         /* 0 (default) or Q4_A => Q4_A 3L MTP (0.203 GB/blk); Q8_0 => Q8_0 3L MTP (0.326 GB/blk); F16 => FP16 */
+    const char*        lora_dir;          /* Optional primary PEFT/Tinker LoRA dir (`adapter_config.json` + `adapter_model.safetensors`) */
+    float              lora_scale;        /* Optional multiplier applied to primary `lora_alpha / r` (<= 0 => 1.0f) */
+    const char* const* extra_lora_dirs;   /* Optional additional stacked PEFT/Tinker LoRA dirs applied additively in order */
+    const float*       extra_lora_scales; /* Optional per-adapter scales matching extra_lora_dirs (NULL or <= 0 => 1.0f) */
+    uint32_t           num_extra_loras;   /* Number of entries in extra_lora_dirs */
 } StrataInkling2RepackConfig;
 
 typedef struct StrataInkling2SamplingParams {
-    bool     greedy;             /* true => deterministic argmax (`temperature` ignored) */
-    float    temperature;        /* e.g. 0.6f or 1.0f when `!greedy` */
-    uint32_t top_k;              /* e.g. 20 (0 => disabled / default) */
-    float    top_p;              /* e.g. 0.95f (<= 0 or >= 1 => disabled) */
-    uint64_t rng_seed;           /* PRNG seed for Leviathan stochastic verification */
-    float    presence_penalty;   /* OpenAI presence penalty [-2..2]; 0 => disabled */
-    float    frequency_penalty;  /* OpenAI frequency penalty [-2..2]; 0 => disabled */
-    float    repetition_penalty; /* HF multiplicative penalty (> 0; 0 or 1.0 => disabled) */
-    uint32_t penalty_window;     /* 0 => full completion; >0 => sliding last max(N, 8) completion tokens */
+    bool     greedy;                  /* true => deterministic argmax (`temperature` ignored) */
+    float    temperature;             /* e.g. 0.6f or 1.0f when `!greedy` */
+    uint32_t top_k;                   /* e.g. 20 (0 => disabled / default) */
+    float    top_p;                   /* e.g. 0.95f (<= 0 or >= 1 => disabled) */
+    uint64_t rng_seed;                /* PRNG seed for Leviathan stochastic verification */
+    float    presence_penalty;        /* OpenAI presence penalty [-2..2]; 0 => disabled */
+    float    frequency_penalty;       /* OpenAI frequency penalty [-2..2]; 0 => disabled */
+    float    repetition_penalty;      /* HF multiplicative penalty (> 0; 0 or 1.0 => disabled) */
+    uint32_t penalty_window;          /* 0 => full completion; >0 => sliding last max(N, 8) completion tokens */
+    bool     mask_tool_invoke_tokens; /* true => mask `<|content_invoke_tool_json|>` (200049) & `_text|>` (200057) to -inf */
 } StrataInkling2SamplingParams;
 
 typedef struct StrataInkling2GpuInfo {
@@ -490,6 +494,10 @@ typedef struct StrataInkling2GpuInfo {
     uint32_t bitplane_head_enabled; /* 1 iff 2-stage bitplane exact Q8_0 LM head active */
     uint32_t beam_tree_enabled;     /* 1 iff dynamic W=4 multi-branch DSpark beam tree active */
     uint32_t beam_tree_width;       /* Max beam tree branching width (4 when enabled, 1 when linear) */
+    bool     dflash2_enabled;       /* true iff DFlash2 parallel drafter sidecar active */
+    uint64_t dflash2_mapped_bytes;  /* Zero-copy mmap size of inkling2_dflash2.strata */
+    uint64_t dflash2_active_bytes_per_block; /* Active 5L block hold read bytes */
+    uint64_t dflash2_kv_ring_bytes_per_slot; /* Fixed 40 MiB FP16 SWA-2048 ring per stream */
 } StrataInkling2GpuInfo;
 
 typedef struct StrataInkling2ImageSpan {
@@ -566,6 +574,12 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_ex(
     uint32_t                    max_seq_len,
     uint32_t                    kv_dtype
 );
+StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
+    const StrataInkling2Bundle* bundle,
+    uint32_t                    max_seq_len,
+    uint32_t                    kv_dtype,
+    const char*                 dflash2_sidecar_path
+);
 void     strata_inkling2_gpu_destroy(StrataInkling2GpuEngine* eng);
 void     strata_inkling2_gpu_reset(StrataInkling2GpuEngine* eng);
 uint32_t strata_inkling2_gpu_seq_pos(const StrataInkling2GpuEngine* eng);
@@ -581,6 +595,21 @@ bool     strata_inkling2_gpu_get_bitplane_head(const StrataInkling2GpuEngine* en
 void     strata_inkling2_gpu_set_beam_tree(StrataInkling2GpuEngine* eng, bool enable);
 bool     strata_inkling2_gpu_get_beam_tree(const StrataInkling2GpuEngine* eng);
 void     strata_inkling2_gpu_set_int8_prefill(StrataInkling2GpuEngine* eng, bool enable);
+bool     strata_inkling2_gpu_has_dflash2(const StrataInkling2GpuEngine* eng);
+void     strata_inkling2_gpu_set_vcap(StrataInkling2GpuEngine* eng, bool enable);
+bool     strata_inkling2_gpu_get_vcap(const StrataInkling2GpuEngine* eng);
+void     strata_inkling2_gpu_reset_vcap(StrataInkling2GpuEngine* eng);
+void     strata_inkling2_gpu_set_dflash2_bv(StrataInkling2GpuEngine* eng, bool enable);
+bool     strata_inkling2_gpu_get_dflash2_bv(const StrataInkling2GpuEngine* eng);
+int      strata_inkling2_gpu_dflash2_hold_bench(
+    StrataInkling2GpuEngine* eng,
+    uint32_t                 batch_B,
+    uint32_t                 ctx_len,
+    uint32_t                 warmup,
+    uint32_t                 timed,
+    double*                  out_avg_ms,
+    double*                  out_min_ms
+);
 int      strata_inkling2_gpu_load_alt_wo_bundle(StrataInkling2GpuEngine* eng, const char* alt_bundle_dir);
 void     strata_inkling2_gpu_set_alt_wo(StrataInkling2GpuEngine* eng, bool enable);
 bool     strata_inkling2_gpu_has_alt_wo(const StrataInkling2GpuEngine* eng);
@@ -653,6 +682,7 @@ typedef struct StrataInkling2BatchItem {
 /* Query / manage per-slot state cleanly without binding */
 uint32_t strata_inkling2_slot_seq_pos(const StrataInkling2ContextSlot* slot);
 bool     strata_inkling2_slot_mtp_synced(const StrataInkling2ContextSlot* slot);
+bool     strata_inkling2_slot_dflash2_synced(const StrataInkling2ContextSlot* slot);
 size_t   strata_inkling2_slot_memory_bytes(const StrataInkling2GpuEngine* eng);
 
 /* True GPU-batched multi-stream decode (`batch_size` in 1..64).
@@ -665,9 +695,51 @@ int strata_inkling2_gpu_decode_batch(
     uint32_t                 batch_size
 );
 
+/* Batched Speculative Decode (`batch_size` in 1..16, DFlash2 + M5-Max VCAP + Exact BV `0.00000 KL`) */
+typedef struct StrataInkling2SpecBatchItem {
+    StrataInkling2ContextSlot*          slot;            /* independent KV + SConv + DFlash2 ring + pen_hist */
+    uint32_t                            token_id;        /* incoming anchor token for this stream */
+    uint32_t                            max_draft_k;     /* 0..7 upper bound (0 => force plain 1-row step) */
+    uint32_t                            max_emit_tokens; /* 0 => unlimited (1..8); >0 => cap committed tokens */
+    bool                                use_alt_wo;      /* per-stream --no-refusal alt_wo selector */
+    bool                                stop_on_eos;     /* clamp accepted prefix at first EOS */
+    const StrataInkling2SamplingParams* sampling;        /* per-stream sampling/penalties/seed (nullptr => greedy) */
+    uint32_t                            emitted_tokens[STRATA_INKLING2_MAX_SPEC_DRAFT_K + 2U];
+    uint32_t                            num_emitted;     /* 1..8 committed tokens returned */
+    uint32_t                            num_accepted;    /* 0..7 accepted draft tokens */
+    uint32_t                            num_drafted;     /* 0..7 drafts verified by target */
+} StrataInkling2SpecBatchItem;
+
+int strata_inkling2_gpu_spec_decode_batch(
+    StrataInkling2GpuEngine*     eng,
+    StrataInkling2SpecBatchItem* items,
+    uint32_t                     batch_size
+);
+
+/* Ragged Batched Cold Prefill (`n_items` in 1..16, `pos == 0`, cumulative tokens <= 4096) */
+typedef struct StrataInkling2PrefillBatchItem {
+    StrataInkling2ContextSlot*          slot;            /* independent cold (pos==0) KV + SConv + DFlash2 + pen_hist slot */
+    const uint32_t*                     token_ids;       /* [num_tokens] prompt token IDs */
+    uint32_t                            num_tokens;      /* prompt length (>= 1) */
+    const StrataInkling2SamplingParams* sampling;        /* per-stream sampling/penalties/seed/mask_tool_invoke (nullptr => greedy) */
+    uint32_t                            first_token_out; /* filled on return */
+} StrataInkling2PrefillBatchItem;
+
+/* Packs `n_items` (`1..16`) cold (`pos == 0`) text-only requests (cumulative `num_tokens <= 4096`) into
+ * ONE shared batched prefill pass while keeping per-slot SConv, causal attention, KV writes, DFlash2 tap
+ * ingest, and last-token unembed/sampling bit-exact to solo `strata_inkling2_gpu_prefill`.
+ * Falls back cleanly to sequential solo prefill if `n_items <= 1`, any slot has `pos != 0`, `eng->use_alt_wo`
+ * is active, `n_items > 16`, or cumulative `num_tokens > 4096`. */
+int strata_inkling2_gpu_prefill_batch(
+    StrataInkling2GpuEngine*        eng,
+    StrataInkling2PrefillBatchItem* items,
+    uint32_t                        n_items
+);
+
 /* ---- CLI Entrypoints (`src/cli/strata_inkling2_bench.mm`) ---- */
 
 int strata_inkling2_cmd_convert(int argc, char** argv);
+int strata_inkling2_cmd_convert_dflash2(int argc, char** argv);
 int strata_inkling2_cmd_repack(int argc, char** argv);
 int strata_inkling2_cmd_inspect(int argc, char** argv);
 int strata_inkling2_cmd_run(int argc, char** argv);

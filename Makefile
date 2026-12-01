@@ -21,7 +21,7 @@ EMBED_SHADER_ASSETS := \
 	src/gpu/strata_qwen38_kernels.metal include/strata_qwen38.h \
 	src/gpu/strata_qwen_flash_kernels.metal include/strata_qwen_flash.h \
 	src/gpu/strata_glm53_kernels.metal include/strata_glm53.h \
-	src/gpu/strata_inkling2_kernels.metal include/strata_inkling2.h \
+	src/gpu/strata_inkling2_kernels.metal include/strata_inkling2.h include/strata_dflash2.h \
 	src/gpu/strata_inkling2_vision_kernels.metal include/strata_inkling2_vision.h
 
 CORE_OBJS   := \
@@ -50,12 +50,14 @@ CLI_OBJS    := \
 	$(BUILD_DIR)/strata_glm53_gpu.o \
 	$(BUILD_DIR)/strata_glm53_bench.o \
 	$(BUILD_DIR)/strata_inkling2_convert.o \
+	$(BUILD_DIR)/strata_dflash2_convert.o \
+	$(BUILD_DIR)/strata_dflash2_bv_vcap.o \
 	$(BUILD_DIR)/strata_inkling2_gpu.o \
 	$(BUILD_DIR)/strata_inkling2_bench.o \
 	$(BUILD_DIR)/strata_chat_repl.o \
 	$(BUILD_DIR)/strata_openai_server.o
 
-.PHONY: all poc cli test_gpu test_hw test_model test_cli test install uninstall dist clean clean_bench
+.PHONY: all poc cli test_gpu test_hw test_model test_dflash2 test_cli test install uninstall dist clean clean_bench
 
 all: poc cli
 
@@ -131,33 +133,39 @@ $(BUILD_DIR)/strata_glm53_bench.o: src/cli/strata_glm53_bench.mm include/strata_
 $(BUILD_DIR)/strata_inkling2_convert.o: src/model/strata_inkling2_convert.cpp include/strata_inkling2.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $(CURDIR)/src/model/strata_inkling2_convert.cpp -o $@
 
-$(BUILD_DIR)/strata_inkling2_gpu.o: src/gpu/strata_inkling2_gpu.mm src/gpu/strata_inkling2_kernels.metal include/strata_inkling2.h include/strata_metal_cache.h | $(BUILD_DIR)
+$(BUILD_DIR)/strata_dflash2_convert.o: src/model/strata_dflash2_convert.cpp include/strata_dflash2.h include/strata_paths.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $(CURDIR)/src/model/strata_dflash2_convert.cpp -o $@
+
+$(BUILD_DIR)/strata_dflash2_bv_vcap.o: src/model/strata_dflash2_bv_vcap.cpp include/strata_dflash2.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $(CURDIR)/src/model/strata_dflash2_bv_vcap.cpp -o $@
+
+$(BUILD_DIR)/strata_inkling2_gpu.o: src/gpu/strata_inkling2_gpu.mm src/gpu/strata_inkling2_kernels.metal include/strata_inkling2.h include/strata_dflash2.h include/strata_metal_cache.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $(CURDIR)/src/gpu/strata_inkling2_gpu.mm -o $@
 
 $(BUILD_DIR)/strata_inkling2_vision.o: src/model/strata_inkling2_vision.mm src/gpu/strata_inkling2_vision_kernels.metal include/strata_inkling2_vision.h include/strata_metal_cache.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $(CURDIR)/src/model/strata_inkling2_vision.mm -o $@
 
-$(BUILD_DIR)/strata_inkling2_bench.o: src/cli/strata_inkling2_bench.mm include/strata_inkling2.h include/strata_inkling2_vision.h | $(BUILD_DIR)
+$(BUILD_DIR)/strata_inkling2_bench.o: src/cli/strata_inkling2_bench.mm include/strata_inkling2.h include/strata_dflash2.h include/strata_inkling2_vision.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $(CURDIR)/src/cli/strata_inkling2_bench.mm -o $@
 
 $(BUILD_DIR)/strata_chat_repl.o: src/cli/strata_chat_repl.mm include/strata_qwen38.h include/strata_qwen_flash.h include/strata_glm53.h include/strata_inkling2.h include/strata_inkling2_vision.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $(CURDIR)/src/cli/strata_chat_repl.mm -o $@
 
-$(BUILD_DIR)/strata_openai_server.o: src/cli/strata_openai_server.mm include/strata_qwen38.h include/strata_qwen_flash.h include/strata_glm53.h include/strata_inkling2.h include/strata_inkling2_vision.h | $(BUILD_DIR)
+$(BUILD_DIR)/strata_openai_server.o: src/cli/strata_openai_server.mm include/strata_qwen38.h include/strata_qwen_flash.h include/strata_glm53.h include/strata_inkling2.h include/strata_dflash2.h include/strata_inkling2_vision.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $(CURDIR)/src/cli/strata_openai_server.mm -o $@
 
 $(BUILD_DIR)/strata_engine.o: src/strata_engine.mm include/strata_abi.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $(CURDIR)/src/strata_engine.mm -o $@
 
-$(BUILD_DIR)/strata_cli.o: src/cli/strata_cli.mm include/strata_abi.h include/strata_checkpoint.h include/strata_inkling2_vision.h | $(BUILD_DIR)
+$(BUILD_DIR)/strata_cli.o: src/cli/strata_cli.mm include/strata_abi.h include/strata_checkpoint.h include/strata_inkling2.h include/strata_dflash2.h include/strata_inkling2_vision.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $(CURDIR)/src/cli/strata_cli.mm -o $@
 
-$(BUILD_DIR)/test_cli.o: src/cli/test_cli.mm include/strata_abi.h include/strata_checkpoint.h include/strata_qwen_flash.h include/strata_glm53.h include/strata_inkling2.h include/strata_inkling2_vision.h | $(BUILD_DIR)
+$(BUILD_DIR)/test_cli.o: src/cli/test_cli.mm include/strata_abi.h include/strata_checkpoint.h include/strata_qwen_flash.h include/strata_glm53.h include/strata_inkling2.h include/strata_dflash2.h include/strata_inkling2_vision.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $(CURDIR)/src/cli/test_cli.mm -o $@
 
 test_gpu: $(BUILD_DIR)/test_gpu
-$(BUILD_DIR)/test_gpu: $(GPU_SRCS) src/gpu/test_gpu.mm $(BUILD_DIR)/strata_metal_cache.o $(BUILD_DIR)/strata_paths.o $(BUILD_DIR)/strata_embedded_shaders.o include/strata_abi.h include/strata_checkpoint.h include/strata_metal_cache.h | $(BUILD_DIR)
-	$(CXX) $(OBJCXXFLAGS) $(GPU_SRCS) $(CURDIR)/src/gpu/test_gpu.mm $(BUILD_DIR)/strata_metal_cache.o $(BUILD_DIR)/strata_paths.o $(BUILD_DIR)/strata_embedded_shaders.o $(FRAMEWORKS) -o $@
+$(BUILD_DIR)/test_gpu: $(GPU_SRCS) src/gpu/test_gpu.mm $(BUILD_DIR)/strata_inkling2_gpu.o $(BUILD_DIR)/strata_metal_cache.o $(BUILD_DIR)/strata_paths.o $(BUILD_DIR)/strata_embedded_shaders.o $(BUILD_DIR)/strata_dflash2_convert.o $(BUILD_DIR)/strata_dflash2_bv_vcap.o include/strata_abi.h include/strata_checkpoint.h include/strata_inkling2.h include/strata_metal_cache.h include/strata_dflash2.h | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(GPU_SRCS) $(CURDIR)/src/gpu/test_gpu.mm $(BUILD_DIR)/strata_inkling2_gpu.o $(BUILD_DIR)/strata_metal_cache.o $(BUILD_DIR)/strata_paths.o $(BUILD_DIR)/strata_embedded_shaders.o $(BUILD_DIR)/strata_dflash2_convert.o $(BUILD_DIR)/strata_dflash2_bv_vcap.o $(FRAMEWORKS) -o $@
 
 test_hw: $(BUILD_DIR)/test_hw
 $(BUILD_DIR)/test_hw: $(HW_SRCS) src/hw/test_hw.mm include/strata_abi.h | $(BUILD_DIR)
@@ -166,6 +174,10 @@ $(BUILD_DIR)/test_hw: $(HW_SRCS) src/hw/test_hw.mm include/strata_abi.h | $(BUIL
 test_model: $(BUILD_DIR)/test_model
 $(BUILD_DIR)/test_model: $(MODEL_SRCS) src/model/test_model.cpp $(BUILD_DIR)/strata_paths.o include/strata_abi.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(MODEL_SRCS) $(CURDIR)/src/model/test_model.cpp $(BUILD_DIR)/strata_paths.o -o $@
+
+test_dflash2: $(BUILD_DIR)/test_dflash2
+$(BUILD_DIR)/test_dflash2: $(BUILD_DIR)/strata_dflash2_convert.o $(BUILD_DIR)/strata_dflash2_bv_vcap.o $(BUILD_DIR)/strata_paths.o src/model/test_dflash2.cpp include/strata_dflash2.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(CURDIR)/src/model/test_dflash2.cpp $(BUILD_DIR)/strata_dflash2_convert.o $(BUILD_DIR)/strata_dflash2_bv_vcap.o $(BUILD_DIR)/strata_paths.o -framework Accelerate -o $@
 
 poc: $(BUILD_DIR)/strata_poc
 $(BUILD_DIR)/strata_poc: $(BUILD_DIR)/strata_engine.o $(CORE_OBJS) | $(BUILD_DIR) $(BENCH_DIR)
@@ -182,8 +194,9 @@ test_cli: $(BUILD_DIR)/test_cli
 $(BUILD_DIR)/test_cli: $(BUILD_DIR)/test_cli.o $(CLI_OBJS) | $(BUILD_DIR) $(BENCH_DIR)
 	$(CXX) $(OBJCXXFLAGS) $(BUILD_DIR)/test_cli.o $(CLI_OBJS) $(FRAMEWORKS) -o $@
 
-test: $(BUILD_DIR)/test_model $(BUILD_DIR)/test_gpu $(BUILD_DIR)/test_hw $(BUILD_DIR)/test_cli $(BUILD_DIR)/strata_poc
+test: $(BUILD_DIR)/test_model $(BUILD_DIR)/test_dflash2 $(BUILD_DIR)/test_gpu $(BUILD_DIR)/test_hw $(BUILD_DIR)/test_cli $(BUILD_DIR)/strata_poc
 	./$(BUILD_DIR)/test_model
+	./$(BUILD_DIR)/test_dflash2
 	./$(BUILD_DIR)/test_gpu
 	./$(BUILD_DIR)/test_hw
 	./$(BUILD_DIR)/test_cli

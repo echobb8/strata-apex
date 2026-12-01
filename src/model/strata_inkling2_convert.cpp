@@ -267,7 +267,19 @@ static bool check_f16_span_finite(const uint16_t* p, size_t n) {
 }
 
 static bool check_f32_span_finite(const float* p, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
+    size_t i = 0;
+#if defined(__aarch64__)
+    const uint32x4_t v_exp_mask = vdupq_n_u32(0x7F800000u);
+    uint32x4_t bad_acc = vdupq_n_u32(0);
+    for (; i + 8 <= n; i += 8) {
+        uint32x4_t u0 = vreinterpretq_u32_f32(vld1q_f32(p + i));
+        uint32x4_t u1 = vreinterpretq_u32_f32(vld1q_f32(p + i + 4));
+        bad_acc = vorrq_u32(bad_acc, vceqq_u32(vandq_u32(u0, v_exp_mask), v_exp_mask));
+        bad_acc = vorrq_u32(bad_acc, vceqq_u32(vandq_u32(u1, v_exp_mask), v_exp_mask));
+    }
+    if (vmaxvq_u32(bad_acc) != 0u) return false;
+#endif
+    for (; i < n; ++i) {
         if (!std::isfinite(p[i])) return false;
     }
     return true;
@@ -527,7 +539,11 @@ static inline void quantize_group64_fp16_to_q4a(
     quantize_group64_f32_to_q4a(vals, dst_u32, dst_scale, dst_bias);
 }
 
-#if !defined(__aarch64__)
+static constexpr float kE2M1DecodeLut[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
 static inline uint8_t f32_to_e2m1_nibble_scalar(float v) {
     const uint8_t sign = (v < 0.0f) ? 8u : 0u;
     const float a = std::fabs(v);
@@ -543,7 +559,110 @@ static inline uint8_t f32_to_e2m1_nibble_scalar(float v) {
     }
     return static_cast<uint8_t>(sign | mag);
 }
-#endif
+
+static bool dequantize_nvfp4_expert_to_f32(
+    const uint8_t* src_w,
+    const uint8_t* src_s,
+    float          outer_scale,
+    uint32_t       rows,
+    uint32_t       cols,
+    float*         dst_f32
+) {
+    if ((cols % 16u) != 0u || !std::isfinite(outer_scale)) return false;
+    const Fp8LutTables& lut = get_fp8_luts();
+    const uint64_t blk16_total = static_cast<uint64_t>(rows) * (cols / 16u);
+    for (uint64_t b16 = 0; b16 < blk16_total; ++b16) {
+        const uint8_t sc_byte = src_s[b16];
+        if ((sc_byte & 0x7Fu) == 0x7Fu) return false;
+        const float sc = lut.e4m3[sc_byte] * outer_scale;
+        const uint8_t* wp8 = src_w + b16 * 8ULL;
+        float* out16 = dst_f32 + b16 * 16ULL;
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t b = wp8[k];
+            out16[k * 2 + 0] = kE2M1DecodeLut[b & 0xFu] * sc;
+            out16[k * 2 + 1] = kE2M1DecodeLut[(b >> 4) & 0xFu] * sc;
+        }
+    }
+    return true;
+}
+
+static bool dequantize_mxfp8_expert_to_f32(
+    const uint8_t* src_w,
+    const uint8_t* src_s,
+    uint32_t       rows,
+    uint32_t       cols,
+    float*         dst_f32
+) {
+    if ((cols % 32u) != 0u) return false;
+    const Fp8LutTables& lut = get_fp8_luts();
+    const uint64_t blk32_total = static_cast<uint64_t>(rows) * (cols / 32u);
+    for (uint64_t b32 = 0; b32 < blk32_total; ++b32) {
+        const uint8_t ues = src_s[b32];
+        if (ues == 0xFFu) return false;
+        const float sc = lut.ue8m0[ues];
+        const uint8_t* wp32 = src_w + b32 * 32ULL;
+        float* out32 = dst_f32 + b32 * 32ULL;
+        for (int j = 0; j < 32; ++j) {
+            if ((wp32[j] & 0x7Fu) == 0x7Fu) return false;
+            out32[j] = lut.e4m3[wp32[j]] * sc;
+        }
+    }
+    return true;
+}
+
+static bool quantize_f32_expert_to_nvfp4(
+    const float* src_f32,
+    uint32_t     rows,
+    uint32_t     cols,
+    uint8_t*     dst_w,
+    uint8_t*     dst_s,
+    float*       dst_outer_scale
+) {
+    if ((cols % 16u) != 0u) return false;
+    const Fp8LutTables& lut = get_fp8_luts();
+    const uint64_t total = static_cast<uint64_t>(rows) * cols;
+    float expert_amax = 0.0f;
+    for (uint64_t i = 0; i < total; ++i) {
+        const float v = src_f32[i];
+        if (!std::isfinite(v)) return false;
+        const float a = std::fabs(v);
+        if (a > expert_amax) expert_amax = a;
+    }
+    if (!(expert_amax > 0.0f)) {
+        *dst_outer_scale = 0.0f;
+        std::memset(dst_w, 0, static_cast<size_t>(rows) * (cols / 2u));
+        std::memset(dst_s, 0, static_cast<size_t>(rows) * (cols / 16u));
+        return true;
+    }
+    const float outer_scale = expert_amax / (6.0f * 448.0f);
+    if (!std::isfinite(outer_scale) || !(outer_scale > 0.0f)) return false;
+    *dst_outer_scale = outer_scale;
+    const float inv_6_outer = 1.0f / (6.0f * outer_scale);
+
+    const uint64_t blk16_total = static_cast<uint64_t>(rows) * (cols / 16u);
+    for (uint64_t b16 = 0; b16 < blk16_total; ++b16) {
+        const float* vp16 = src_f32 + b16 * 16ULL;
+        uint8_t*     dw8  = dst_w + b16 * 8ULL;
+        float blk_amax = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const float a = std::fabs(vp16[j]);
+            if (a > blk_amax) blk_amax = a;
+        }
+        const uint8_t sc_byte = f32_to_e4m3fn_pos(blk_amax * inv_6_outer);
+        dst_s[b16] = sc_byte;
+        if (sc_byte == 0u) {
+            std::memset(dw8, 0, 8);
+            continue;
+        }
+        const float inv_sc = 1.0f / (lut.e4m3[sc_byte] * outer_scale);
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t n0 = f32_to_e2m1_nibble_scalar(vp16[k * 2 + 0] * inv_sc);
+            const uint8_t n1 = f32_to_e2m1_nibble_scalar(vp16[k * 2 + 1] * inv_sc);
+            dw8[k] = static_cast<uint8_t>((n0 & 0xFu) | ((n1 & 0xFu) << 4));
+        }
+    }
+    return true;
+}
 
 static bool repack_mxfp8_expert_to_nvfp4(
     const uint8_t* src_w,
@@ -4044,19 +4163,52 @@ enum RepackTaskKind {
     RTASK_COPY_RAW = 0,
     RTASK_F16_TO_Q8,
     RTASK_F16_TO_Q4A,
-    RTASK_MXFP8_TO_NVFP4
+    RTASK_MXFP8_TO_NVFP4,
+    RTASK_F16_LORA_COPY,
+    RTASK_F32_LORA_COPY,
+    RTASK_NVFP4_LORA_REQUANT
 };
 
-struct Inkling2WoLoraAdapter {
-    bool               loaded          = false;
-    uint32_t           rank            = 0;
-    uint32_t           num_layers      = 0;
-    float              effective_scale = 1.0f; /* (lora_alpha / r) * user_scale */
-    bool               has_layer[STRATA_INKLING2_MAX_PHYS_LAYERS]{};
-    uint32_t           rows[STRATA_INKLING2_MAX_PHYS_LAYERS]{};
-    uint32_t           cols[STRATA_INKLING2_MAX_PHYS_LAYERS]{};
-    std::vector<float> a_mat[STRATA_INKLING2_MAX_PHYS_LAYERS]; /* [rank, cols] */
-    std::vector<float> b_mat[STRATA_INKLING2_MAX_PHYS_LAYERS]; /* [rows, rank] */
+struct Lora2DDelta {
+    uint32_t           rank  = 0;
+    uint32_t           rows  = 0;
+    uint32_t           cols  = 0;
+    float              scale = 1.0f;
+    std::vector<float> a; /* [rank, cols] */
+    std::vector<float> b; /* [rows, rank] */
+};
+
+struct LoraExpertDelta {
+    uint32_t           rank          = 0;
+    uint32_t           num_experts_a = 0; /* 1 (shared-outer) or E */
+    uint32_t           num_experts_b = 0; /* 1 (shared-outer) or E */
+    int32_t            single_expert = -1;/* >= 0 iff 2D per-expert LoRA targeting one expert */
+    uint32_t           rows          = 0; /* rows affected per expert (I for w1/w3, 2I for w13, H for w2) */
+    uint32_t           cols          = 0;
+    uint32_t           row_offset    = 0; /* 0 for w1/w13/w2, I for w3 inside w13 */
+    float              scale         = 1.0f;
+    std::vector<float> a; /* [num_experts_a, rank, cols] */
+    std::vector<float> b; /* [num_experts_b, rows, rank] */
+};
+
+struct Inkling2LoraBundle {
+    bool                                                            loaded         = false;
+    uint32_t                                                        num_adapters   = 0;
+    uint32_t                                                        num_linear_ops = 0;
+    uint32_t                                                        num_expert_ops = 0;
+    std::unordered_map<std::string, std::vector<Lora2DDelta>>       linear_deltas;
+    std::unordered_map<std::string, std::vector<LoraExpertDelta>>   expert_deltas;
+
+    const std::vector<Lora2DDelta>* find_linear(const std::string& key) const {
+        if (!loaded) return nullptr;
+        auto it = linear_deltas.find(key);
+        return (it != linear_deltas.end() && !it->second.empty()) ? &it->second : nullptr;
+    }
+    const std::vector<LoraExpertDelta>* find_expert(const std::string& key) const {
+        if (!loaded) return nullptr;
+        auto it = expert_deltas.find(key);
+        return (it != expert_deltas.end() && !it->second.empty()) ? &it->second : nullptr;
+    }
 };
 
 static bool read_safetensor_as_f32(const SafetensorEntry& ent, std::vector<float>& out) {
@@ -4082,13 +4234,202 @@ static bool read_safetensor_as_f32(const SafetensorEntry& ent, std::vector<float
     return true;
 }
 
-static bool load_inkling2_wo_lora(
+static bool resolve_inkling2_lora_key(
+    const std::string& raw_key,
+    const StrataInkling2Header& src_hdr,
+    std::string& out_target,
+    bool& out_is_expert,
+    int32_t& out_single_expert,
+    uint32_t& out_row_offset,
+    uint32_t& out_exp_rows,
+    uint32_t& out_exp_cols,
+    uint32_t& out_exp_n,
+    bool& out_is_b,
+    bool& out_is_embed_transposed
+) {
+    out_target.clear();
+    out_is_expert           = false;
+    out_single_expert       = -1;
+    out_row_offset          = 0u;
+    out_exp_rows            = 0u;
+    out_exp_cols            = 0u;
+    out_exp_n               = 0u;
+    out_is_b                = false;
+    out_is_embed_transposed = false;
+
+    std::string base = raw_key;
+    auto strip_suffix = [&](const char* suf) -> bool {
+        const size_t n = std::strlen(suf);
+        if (base.size() > n && base.compare(base.size() - n, n, suf) == 0) {
+            base.resize(base.size() - n);
+            return true;
+        }
+        return false;
+    };
+
+    if (strip_suffix(".lora_A.weight") || strip_suffix(".lora_A")) {
+        out_is_b = false;
+    } else if (strip_suffix(".lora_B.weight") || strip_suffix(".lora_B")) {
+        out_is_b = true;
+    } else if (strip_suffix(".lora_embedding_A")) {
+        out_is_b = false;
+        out_is_embed_transposed = true;
+    } else if (strip_suffix(".lora_embedding_B")) {
+        out_is_b = true;
+        out_is_embed_transposed = true;
+    } else {
+        return false;
+    }
+
+    /* Strip optional PEFT / Tinker / HF wrapper prefixes */
+    auto strip_prefix = [&](const char* pre) -> bool {
+        const size_t n = std::strlen(pre);
+        if (base.size() >= n && base.compare(0, n, pre) == 0) {
+            base.erase(0, n);
+            return true;
+        }
+        return false;
+    };
+    (void)strip_prefix("base_model.model.");
+    (void)strip_prefix("model.");
+    (void)strip_prefix("language_model.");
+    (void)strip_prefix("llm.");
+
+    /* Global projections */
+    if (base == "embed" || base == "embed_tokens") {
+        out_target   = "embed_tokens";
+        out_exp_rows = src_hdr.embed_tokens.shape0;
+        out_exp_cols = src_hdr.embed_tokens.shape1;
+        return src_hdr.embed_tokens.dtype != STRATA_INKLING2_DTYPE_NONE;
+    }
+    if (base == "unembed" || base == "unembed_tokens" || base == "lm_head") {
+        out_target   = "unembed";
+        out_exp_rows = src_hdr.unembed.shape0;
+        out_exp_cols = src_hdr.unembed.shape1;
+        return src_hdr.unembed.dtype != STRATA_INKLING2_DTYPE_NONE;
+    }
+
+    /* Per-layer projections: `layers.<L>.<subpath>` */
+    if (base.compare(0, 7, "layers.") != 0) return false;
+    size_t pos = 7;
+    size_t num_end = pos;
+    while (num_end < base.size() && base[num_end] >= '0' && base[num_end] <= '9') ++num_end;
+    if (num_end == pos || num_end >= base.size() || base[num_end] != '.') return false;
+    const unsigned long lidx = std::strtoul(base.substr(pos, num_end - pos).c_str(), nullptr, 10);
+    if (lidx >= src_hdr.cfg.num_phys_layers) return false;
+    const StrataInkling2LayerDesc& sl = src_hdr.layers[lidx];
+    const std::string lp = "L" + std::to_string(lidx) + ".";
+    const std::string sub = base.substr(num_end + 1);
+
+    auto match_slice = [&](const StrataInkling2TensorSlice& s, const std::string& canon) -> bool {
+        if (s.dtype == STRATA_INKLING2_DTYPE_NONE) return false;
+        out_target   = canon;
+        out_exp_rows = s.shape0;
+        out_exp_cols = s.shape1;
+        return true;
+    };
+
+    /* Attention linear slices */
+    if (sub == "attn.wq_du" || sub == "self_attn.q_proj" || sub == "attn.q_proj") return match_slice(sl.wq, lp + "wq");
+    if (sub == "attn.wk_dv" || sub == "self_attn.k_proj" || sub == "attn.k_proj") return match_slice(sl.wk, lp + "wk");
+    if (sub == "attn.wv_dv" || sub == "self_attn.v_proj" || sub == "attn.v_proj") return match_slice(sl.wv, lp + "wv");
+    if (sub == "attn.wo_ud" || sub == "self_attn.o_proj" || sub == "attn.o_proj") return match_slice(sl.wo, lp + "wo");
+    if (sub == "attn.gate_attn" || sub == "self_attn.gate_attn")                  return match_slice(sl.gate_attn, lp + "gate_attn");
+    if (sub == "attn.wr_du" || sub == "self_attn.wr_du")                          return match_slice(sl.wr, lp + "wr");
+    if (sub == "attn.attn_sink_proj" || sub == "self_attn.attn_sink_proj")        return match_slice(sl.attn_sink_proj, lp + "attn_sink_proj");
+    if (sub == "attn.k_sconv.weight_proj")                                        return match_slice(sl.k_sconv_proj, lp + "k_sconv_proj");
+    if (sub == "attn.v_sconv.weight_proj")                                        return match_slice(sl.v_sconv_proj, lp + "v_sconv_proj");
+
+    /* Router gate */
+    if (sub == "mlp.gate" || sub == "mlp.router") return match_slice(sl.moe_gate_weight, lp + "moe_gate_weight");
+
+    /* Loop-core controllers (`layers.{6..17}.controllers.{attn,k,v,mlp}.{down,gain,forget}[_weight]`) */
+    if (sl.in_loop_core && sub.compare(0, 12, "controllers.") == 0) {
+        const size_t dot = sub.find('.', 12);
+        if (dot == std::string::npos) return false;
+        const std::string cmod = sub.substr(12, dot - 12);
+        const std::string cproj = sub.substr(dot + 1);
+        int mi = -1;
+        if (cmod == "attn")     mi = 0;
+        else if (cmod == "k")   mi = 1;
+        else if (cmod == "v")   mi = 2;
+        else if (cmod == "mlp") mi = 3;
+        if (mi < 0) return false;
+        const std::string cp = lp + "ctrl" + std::to_string(mi) + ".";
+        if (cproj == "down_weight" || cproj == "down")     return match_slice(sl.controllers[mi].down_weight,   cp + "down");
+        if (cproj == "gain_weight" || cproj == "gain")     return match_slice(sl.controllers[mi].gain_weight,   cp + "gain");
+        if (cproj == "forget_weight" || cproj == "forget") return match_slice(sl.controllers[mi].forget_weight, cp + "forget");
+        return false;
+    }
+
+    /* MoE experts: 3D (`mlp.experts.{w1,w3,w13,w2,gate_proj,up_proj,gate_up_proj,down_proj}`)
+     * or per-expert 2D (`mlp.experts.<E>.{w1,w3,w13,w2,gate_proj,up_proj,gate_up_proj,down_proj}`). */
+    if (sub.compare(0, 12, "mlp.experts.") == 0) {
+        std::string esub = sub.substr(12);
+        int32_t eidx = -1;
+        if (!esub.empty() && esub[0] >= '0' && esub[0] <= '9') {
+            size_t ed = 0;
+            while (ed < esub.size() && esub[ed] >= '0' && esub[ed] <= '9') ++ed;
+            if (ed == 0 || ed >= esub.size() || esub[ed] != '.') return false;
+            const unsigned long ev = std::strtoul(esub.substr(0, ed).c_str(), nullptr, 10);
+            if (ev >= sl.experts_w13.num_experts) return false;
+            eidx = static_cast<int32_t>(ev);
+            esub = esub.substr(ed + 1);
+        }
+        const uint32_t inter = sl.experts_w13.rows_per_expert / 2u;
+        out_is_expert     = true;
+        out_single_expert = eidx;
+        if (esub == "w13" || esub == "w13_weight" || esub == "gate_up_proj") {
+            out_target     = lp + "experts_w13";
+            out_row_offset = 0u;
+            out_exp_rows   = sl.experts_w13.rows_per_expert;
+            out_exp_cols   = sl.experts_w13.cols;
+            out_exp_n      = sl.experts_w13.num_experts;
+            return true;
+        }
+        if (esub == "w1" || esub == "gate_proj") {
+            out_target     = lp + "experts_w13";
+            out_row_offset = 0u;
+            out_exp_rows   = inter;
+            out_exp_cols   = sl.experts_w13.cols;
+            out_exp_n      = sl.experts_w13.num_experts;
+            return true;
+        }
+        if (esub == "w3" || esub == "up_proj") {
+            out_target     = lp + "experts_w13";
+            out_row_offset = inter;
+            out_exp_rows   = inter;
+            out_exp_cols   = sl.experts_w13.cols;
+            out_exp_n      = sl.experts_w13.num_experts;
+            return true;
+        }
+        if (esub == "w2" || esub == "w2_weight" || esub == "down_proj") {
+            out_target     = lp + "experts_w2";
+            out_row_offset = 0u;
+            out_exp_rows   = sl.experts_w2.rows_per_expert;
+            out_exp_cols   = sl.experts_w2.cols;
+            out_exp_n      = sl.experts_w2.num_experts;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool load_inkling2_lora_dir(
     const std::string& lora_dir,
     float user_scale,
     const StrataInkling2Header& src_hdr,
-    Inkling2WoLoraAdapter& out
+    Inkling2LoraBundle& out,
+    uint32_t& loaded_linear_out,
+    uint32_t& loaded_expert_out,
+    uint32_t& rank_out,
+    float& scale_out
 ) {
-    out = Inkling2WoLoraAdapter{};
+    loaded_linear_out = 0u;
+    loaded_expert_out = 0u;
+    rank_out          = 0u;
+    scale_out         = 1.0f;
+
     std::string cfg_raw;
     if (!read_whole_file(lora_dir + "/adapter_config.json", cfg_raw)) {
         std::fprintf(stderr, "[inkling2-repack] ERROR: failed reading '%s/adapter_config.json'\n", lora_dir.c_str());
@@ -4099,23 +4440,23 @@ static bool load_inkling2_wo_lora(
         std::fprintf(stderr, "[inkling2-repack] ERROR: invalid JSON in '%s/adapter_config.json'\n", lora_dir.c_str());
         return false;
     }
-    double r_val = 0.0, alpha_val = 0.0;
-    const SmallJson* rj = cfg_json.get("r");
-    const SmallJson* aj = cfg_json.get("lora_alpha");
+    const SmallJson* rj   = cfg_json.get("r");
+    const SmallJson* aj   = cfg_json.get("lora_alpha");
+    const SmallJson* rslj = cfg_json.get("use_rslora");
     if (!rj || rj->type != SmallJson::J_NUM || rj->d_val < 1.0) {
         std::fprintf(stderr, "[inkling2-repack] ERROR: invalid LoRA rank `r` in adapter_config.json\n");
         return false;
     }
-    r_val     = rj->d_val;
-    alpha_val = (aj && aj->type == SmallJson::J_NUM) ? aj->d_val : r_val;
-    const uint32_t rank = static_cast<uint32_t>(std::llround(r_val));
-    if (rank == 0u || rank > 256u) {
-        std::fprintf(stderr, "[inkling2-repack] ERROR: unsupported LoRA rank %u\n", rank);
+    const double r_cfg      = rj->d_val;
+    const double alpha_cfg  = (aj && aj->type == SmallJson::J_NUM) ? aj->d_val : r_cfg;
+    const bool   use_rslora = (rslj && rslj->type == SmallJson::J_BOOL && rslj->b_val);
+    const uint32_t base_rank = static_cast<uint32_t>(std::llround(r_cfg));
+    if (base_rank == 0u || base_rank > 512u) {
+        std::fprintf(stderr, "[inkling2-repack] ERROR: unsupported LoRA rank %u\n", base_rank);
         return false;
     }
     const float mult = (user_scale > 0.0f) ? user_scale : 1.0f;
-    out.rank            = rank;
-    out.effective_scale = static_cast<float>(alpha_val / r_val) * mult;
+    const float base_scale = static_cast<float>(use_rslora ? (alpha_cfg / std::sqrt(r_cfg)) : (alpha_cfg / r_cfg)) * mult;
 
     const std::string st_path = lora_dir + "/adapter_model.safetensors";
     int lfd = open(st_path.c_str(), O_RDONLY);
@@ -4137,93 +4478,235 @@ static bool load_inkling2_wo_lora(
         return false;
     }
 
-    bool has_a[STRATA_INKLING2_MAX_PHYS_LAYERS]{};
-    bool has_b[STRATA_INKLING2_MAX_PHYS_LAYERS]{};
+    struct PendingPair {
+        std::string target;
+        bool        is_expert     = false;
+        int32_t     single_expert = -1;
+        uint32_t    row_offset    = 0u;
+        uint32_t    exp_rows      = 0u;
+        uint32_t    exp_cols      = 0u;
+        uint32_t    exp_n         = 0u;
+        bool        has_a         = false;
+        bool        has_b         = false;
+        bool        embed_t_a     = false;
+        bool        embed_t_b     = false;
+        SafetensorEntry ent_a{};
+        SafetensorEntry ent_b{};
+    };
+    std::unordered_map<std::string, PendingPair> pairs;
+    std::vector<std::string> unknown_keys;
+
     for (const auto& kv : lmap) {
         const SafetensorEntry& ent = kv.second;
-        const std::string& raw = ent.raw_name;
-        const size_t lp = raw.find("layers.");
-        if (lp == std::string::npos) continue;
-        const size_t num_start = lp + 7u;
-        size_t num_end = num_start;
-        while (num_end < raw.size() && raw[num_end] >= '0' && raw[num_end] <= '9') ++num_end;
-        if (num_end == num_start || num_end >= raw.size() || raw[num_end] != '.') continue;
-        const unsigned long lidx = std::strtoul(raw.substr(num_start, num_end - num_start).c_str(), nullptr, 10);
-        if (lidx >= src_hdr.cfg.num_phys_layers) {
-            std::fprintf(stderr, "[inkling2-repack] ERROR: LoRA layer index %lu out of range\n", lidx);
+        std::string target;
+        bool is_expert = false, is_b = false, is_embed_t = false;
+        int32_t single_expert = -1;
+        uint32_t row_off = 0u, exp_r = 0u, exp_c = 0u, exp_n = 0u;
+        if (!resolve_inkling2_lora_key(ent.raw_name, src_hdr, target, is_expert, single_expert,
+                                       row_off, exp_r, exp_c, exp_n, is_b, is_embed_t)) {
+            std::string desc = ent.raw_name + " [";
+            for (size_t di = 0; di < ent.shape.size(); ++di) {
+                if (di > 0) desc += ",";
+                desc += std::to_string(ent.shape[di]);
+            }
+            desc += "]";
+            unknown_keys.push_back(std::move(desc));
+            continue;
+        }
+        const std::string pkey = target + "|" + std::to_string(single_expert) + "|" + std::to_string(row_off);
+        PendingPair& pp = pairs[pkey];
+        pp.target        = target;
+        pp.is_expert     = is_expert;
+        pp.single_expert = single_expert;
+        pp.row_offset    = row_off;
+        pp.exp_rows      = exp_r;
+        pp.exp_cols      = exp_c;
+        pp.exp_n         = exp_n;
+        if (!is_b) {
+            pp.has_a     = true;
+            pp.embed_t_a = is_embed_t;
+            pp.ent_a     = ent;
+        } else {
+            pp.has_b     = true;
+            pp.embed_t_b = is_embed_t;
+            pp.ent_b     = ent;
+        }
+    }
+
+    if (!unknown_keys.empty()) {
+        std::sort(unknown_keys.begin(), unknown_keys.end());
+        std::fprintf(stderr, "[inkling2-repack] ERROR: %zu unsupported LoRA tensor(s) in '%s':\n",
+                     unknown_keys.size(), st_path.c_str());
+        for (size_t i = 0; i < std::min<size_t>(unknown_keys.size(), 16u); ++i) {
+            std::fprintf(stderr, "    %s\n", unknown_keys[i].c_str());
+        }
+        if (unknown_keys.size() > 16u) {
+            std::fprintf(stderr, "    ... (%zu more)\n", unknown_keys.size() - 16u);
+        }
+        close(lfd);
+        return false;
+    }
+
+    for (const auto& kv : pairs) {
+        const PendingPair& pp = kv.second;
+        if (!pp.has_a || !pp.has_b) {
+            std::fprintf(stderr, "[inkling2-repack] ERROR: mismatched lora_A/lora_B pair on '%s'\n", pp.target.c_str());
             close(lfd);
             return false;
         }
-        const std::string suffix = raw.substr(num_end + 1u);
-        const StrataInkling2TensorSlice& wo_sl = src_hdr.layers[lidx].wo;
-        if (suffix == "attn.wo_ud.lora_A.weight" || suffix == "self_attn.o_proj.lora_A.weight") {
-            if (ent.shape.size() != 2u || ent.shape[0] != rank || ent.shape[1] != wo_sl.shape1) {
-                std::fprintf(stderr, "[inkling2-repack] ERROR: unexpected lora_A shape on '%s'\n", raw.c_str());
+
+        if (!pp.is_expert) {
+            if (pp.ent_a.shape.size() != 2u || pp.ent_b.shape.size() != 2u) {
+                std::fprintf(stderr, "[inkling2-repack] ERROR: expected 2D LoRA tensors for '%s'\n", pp.target.c_str());
                 close(lfd);
                 return false;
             }
-            if (!read_safetensor_as_f32(ent, out.a_mat[lidx])) {
-                std::fprintf(stderr, "[inkling2-repack] ERROR: failed reading '%s'\n", raw.c_str());
+            const bool is_unembed = (pp.target == "unembed");
+            std::vector<float> raw_a, raw_b;
+            if (!read_safetensor_as_f32(pp.ent_a, raw_a) || !read_safetensor_as_f32(pp.ent_b, raw_b)) {
+                std::fprintf(stderr, "[inkling2-repack] ERROR: failed reading LoRA tensors for '%s'\n", pp.target.c_str());
                 close(lfd);
                 return false;
             }
-            has_a[lidx] = true;
-            out.cols[lidx] = wo_sl.shape1;
-        } else if (suffix == "attn.wo_ud.lora_B.weight" || suffix == "self_attn.o_proj.lora_B.weight") {
-            if (ent.shape.size() != 2u || ent.shape[0] != wo_sl.shape0 || ent.shape[1] != rank) {
-                std::fprintf(stderr, "[inkling2-repack] ERROR: unexpected lora_B shape on '%s'\n", raw.c_str());
-                close(lfd);
-                return false;
+            Lora2DDelta d{};
+            d.rows = pp.exp_rows;
+            d.cols = pp.exp_cols;
+            if (pp.embed_t_a && pp.embed_t_b) {
+                /* PEFT embedding convention: A is [r, V], B is [H, r] -> delta = A^T @ B^T = [V, H] */
+                const uint64_t r_a = pp.ent_a.shape[0];
+                const uint64_t v_a = pp.ent_a.shape[1];
+                const uint64_t h_b = pp.ent_b.shape[0];
+                const uint64_t r_b = pp.ent_b.shape[1];
+                if (r_a == 0u || r_a != r_b || h_b != d.cols ||
+                    (v_a != d.rows && !(is_unembed && v_a == src_hdr.cfg.vocab_size_padded))) {
+                    std::fprintf(stderr, "[inkling2-repack] ERROR: unexpected embedding LoRA shapes on '%s'\n", pp.target.c_str());
+                    close(lfd);
+                    return false;
+                }
+                d.rank = static_cast<uint32_t>(r_a);
+                d.a.resize(static_cast<size_t>(d.rank) * d.cols);
+                d.b.resize(static_cast<size_t>(d.rows) * d.rank);
+                for (uint32_t h = 0; h < d.cols; ++h) {
+                    for (uint32_t k = 0; k < d.rank; ++k) {
+                        d.a[static_cast<size_t>(k) * d.cols + h] = raw_b[static_cast<size_t>(h) * d.rank + k];
+                    }
+                }
+                for (uint32_t v = 0; v < d.rows; ++v) {
+                    for (uint32_t k = 0; k < d.rank; ++k) {
+                        d.b[static_cast<size_t>(v) * d.rank + k] = raw_a[static_cast<size_t>(k) * v_a + v];
+                    }
+                }
+            } else {
+                const uint64_t r_a = pp.ent_a.shape[0];
+                const uint64_t c_a = pp.ent_a.shape[1];
+                const uint64_t m_b = pp.ent_b.shape[0];
+                const uint64_t r_b = pp.ent_b.shape[1];
+                if (r_a == 0u || r_a != r_b || c_a != d.cols ||
+                    (m_b != d.rows && !(is_unembed && m_b == src_hdr.cfg.vocab_size_padded))) {
+                    std::fprintf(stderr,
+                                 "[inkling2-repack] ERROR: shape mismatch on '%s' (A=[%llu,%llu] B=[%llu,%llu], want [%u,%u])\n",
+                                 pp.target.c_str(),
+                                 static_cast<unsigned long long>(r_a), static_cast<unsigned long long>(c_a),
+                                 static_cast<unsigned long long>(m_b), static_cast<unsigned long long>(r_b),
+                                 d.rows, d.cols);
+                    close(lfd);
+                    return false;
+                }
+                d.rank = static_cast<uint32_t>(r_a);
+                d.a    = std::move(raw_a);
+                if (m_b == d.rows) {
+                    d.b = std::move(raw_b);
+                } else {
+                    d.b.assign(raw_b.begin(), raw_b.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(d.rows) * d.rank));
+                }
             }
-            if (!read_safetensor_as_f32(ent, out.b_mat[lidx])) {
-                std::fprintf(stderr, "[inkling2-repack] ERROR: failed reading '%s'\n", raw.c_str());
-                close(lfd);
-                return false;
-            }
-            has_b[lidx] = true;
-            out.rows[lidx] = wo_sl.shape0;
+            d.scale = base_scale;
+            out.linear_deltas[pp.target].push_back(std::move(d));
+            ++loaded_linear_out;
         } else {
-            std::fprintf(stderr, "[inkling2-repack] ERROR: unsupported LoRA target tensor '%s' (only attn.wo_ud supported)\n",
-                         raw.c_str());
-            close(lfd);
-            return false;
+            LoraExpertDelta ed{};
+            ed.single_expert = pp.single_expert;
+            ed.rows          = pp.exp_rows;
+            ed.cols          = pp.exp_cols;
+            ed.row_offset    = pp.row_offset;
+            ed.scale         = base_scale;
+            if (pp.single_expert >= 0) {
+                if (pp.ent_a.shape.size() != 2u || pp.ent_b.shape.size() != 2u ||
+                    pp.ent_a.shape[0] == 0u || pp.ent_a.shape[0] != pp.ent_b.shape[1] ||
+                    pp.ent_a.shape[1] != ed.cols || pp.ent_b.shape[0] != ed.rows) {
+                    std::fprintf(stderr, "[inkling2-repack] ERROR: invalid per-expert 2D LoRA shapes on '%s'\n", pp.target.c_str());
+                    close(lfd);
+                    return false;
+                }
+                ed.rank          = static_cast<uint32_t>(pp.ent_a.shape[0]);
+                ed.num_experts_a = 1u;
+                ed.num_experts_b = 1u;
+            } else {
+                if (pp.ent_a.shape.size() != 3u || pp.ent_b.shape.size() != 3u) {
+                    std::fprintf(stderr, "[inkling2-repack] ERROR: expected 3D expert LoRA tensors on '%s'\n", pp.target.c_str());
+                    close(lfd);
+                    return false;
+                }
+                const uint64_t ea = pp.ent_a.shape[0], ra = pp.ent_a.shape[1], ca = pp.ent_a.shape[2];
+                const uint64_t eb = pp.ent_b.shape[0], mb = pp.ent_b.shape[1], rb = pp.ent_b.shape[2];
+                const bool ea_ok = (ea == 1u || ea == pp.exp_n);
+                const bool eb_ok = (eb == 1u || eb == pp.exp_n);
+                if (!ea_ok || !eb_ok || (ea == 1u && eb == 1u && pp.exp_n > 1u) ||
+                    ra == 0u || ra != rb || ca != ed.cols || mb != ed.rows) {
+                    std::fprintf(stderr,
+                                 "[inkling2-repack] ERROR: invalid 3D expert LoRA shapes on '%s' "
+                                 "(A=[%llu,%llu,%llu] B=[%llu,%llu,%llu], want E=%u [%u,%u])\n",
+                                 pp.target.c_str(),
+                                 static_cast<unsigned long long>(ea), static_cast<unsigned long long>(ra), static_cast<unsigned long long>(ca),
+                                 static_cast<unsigned long long>(eb), static_cast<unsigned long long>(mb), static_cast<unsigned long long>(rb),
+                                 pp.exp_n, ed.rows, ed.cols);
+                    close(lfd);
+                    return false;
+                }
+                ed.rank          = static_cast<uint32_t>(ra);
+                ed.num_experts_a = static_cast<uint32_t>(ea);
+                ed.num_experts_b = static_cast<uint32_t>(eb);
+            }
+            if (!read_safetensor_as_f32(pp.ent_a, ed.a) || !read_safetensor_as_f32(pp.ent_b, ed.b)) {
+                std::fprintf(stderr, "[inkling2-repack] ERROR: failed reading expert LoRA tensors on '%s'\n", pp.target.c_str());
+                close(lfd);
+                return false;
+            }
+            out.expert_deltas[pp.target].push_back(std::move(ed));
+            ++loaded_expert_out;
         }
     }
     close(lfd);
 
-    for (uint32_t l = 0; l < src_hdr.cfg.num_phys_layers; ++l) {
-        if (has_a[l] != has_b[l]) {
-            std::fprintf(stderr, "[inkling2-repack] ERROR: mismatched lora_A/lora_B pair on layer %u\n", l);
-            return false;
-        }
-        if (has_a[l]) {
-            out.has_layer[l] = true;
-            ++out.num_layers;
-        }
-    }
-    if (out.num_layers == 0u) {
-        std::fprintf(stderr, "[inkling2-repack] ERROR: no attn.wo_ud LoRA tensors found in '%s'\n", st_path.c_str());
+    if (loaded_linear_out == 0u && loaded_expert_out == 0u) {
+        std::fprintf(stderr, "[inkling2-repack] ERROR: no Inkling-2 LoRA tensors found in '%s'\n", st_path.c_str());
         return false;
     }
-    out.loaded = true;
+    out.loaded          = true;
+    out.num_adapters   += 1u;
+    out.num_linear_ops += loaded_linear_out;
+    out.num_expert_ops += loaded_expert_out;
+    rank_out            = base_rank;
+    scale_out           = base_scale;
     return true;
 }
 
 struct RepackTask {
-    RepackTaskKind kind       = RTASK_COPY_RAW;
-    uint64_t       src_off    = 0;
-    uint64_t       src_off2   = 0; /* MXFP8 scales_off */
-    uint64_t       dst_off    = 0;
-    uint64_t       dst_off2   = 0; /* scales_off */
-    uint64_t       dst_off3   = 0; /* biases_off (Q4_A) or expert_scale_off (NVFP4) */
-    uint64_t       bytes      = 0; /* raw copy byte count */
-    uint32_t       dim0       = 0; /* rows in chunk or experts in chunk */
-    uint32_t       dim1       = 0; /* cols or rows_per_expert */
-    uint32_t       dim2       = 0; /* cols (for MXFP8->NVFP4) */
-    uint32_t       row_start  = 0; /* starting row offset within parent 2D matrix */
-    int32_t        lora_layer = -1;/* >= 0 iff `wo` LoRA delta applies to this task */
-    uint64_t       pad_w      = 0; /* trailing zero-pad bytes after quants (last chunk) */
-    uint64_t       pad_s      = 0; /* trailing zero-pad bytes after scales (last chunk) */
+    RepackTaskKind kind         = RTASK_COPY_RAW;
+    uint64_t       src_off      = 0;
+    uint64_t       src_off2     = 0; /* MXFP8 / NVFP4 scales_off */
+    uint64_t       src_off3     = 0; /* NVFP4 expert_scale_off */
+    uint64_t       dst_off      = 0;
+    uint64_t       dst_off2     = 0; /* scales_off */
+    uint64_t       dst_off3     = 0; /* biases_off (Q4_A) or expert_scale_off (NVFP4) */
+    uint64_t       bytes        = 0; /* raw copy byte count */
+    uint32_t       dim0         = 0; /* rows in chunk or experts in chunk */
+    uint32_t       dim1         = 0; /* cols or rows_per_expert */
+    uint32_t       dim2         = 0; /* cols (for expert tasks) */
+    uint32_t       row_start    = 0; /* starting row offset within parent 2D matrix */
+    uint32_t       expert_start = 0; /* starting expert index for expert tasks */
+    uint64_t       pad_w        = 0; /* trailing zero-pad bytes after quants (last chunk) */
+    uint64_t       pad_s        = 0; /* trailing zero-pad bytes after scales (last chunk) */
     std::string    name;
 };
 
@@ -4253,6 +4736,7 @@ static bool enqueue_repack_slice(
     const StrataInkling2TensorSlice& ss,
     const StrataInkling2TensorSlice& ds,
     const std::string& name,
+    const Inkling2LoraBundle* lora,
     std::vector<RepackTask>& tasks
 ) {
     if (ss.dtype == STRATA_INKLING2_DTYPE_NONE && ds.dtype == STRATA_INKLING2_DTYPE_NONE) return true;
@@ -4260,10 +4744,35 @@ static bool enqueue_repack_slice(
         std::fprintf(stderr, "[inkling2-repack] ERROR: shape mismatch on '%s'\n", name.c_str());
         return false;
     }
+    const bool has_lora = (lora && lora->find_linear(name) != nullptr);
     if (ss.dtype == ds.dtype) {
         if (ss.bytes != ds.bytes) return false;
-        enqueue_raw_copy(ss.offset, ds.offset, ss.bytes, name, tasks);
-        return true;
+        if (!has_lora) {
+            enqueue_raw_copy(ss.offset, ds.offset, ss.bytes, name, tasks);
+            return true;
+        }
+        if (ss.dtype == STRATA_INKLING2_DTYPE_F16 || ss.dtype == STRATA_INKLING2_DTYPE_F32) {
+            constexpr uint32_t kRowsPerTask = 4096u;
+            const uint32_t rows = ds.shape0;
+            const uint32_t cols = ds.shape1;
+            const uint64_t elem_b = (ss.dtype == STRATA_INKLING2_DTYPE_F16) ? 2ULL : 4ULL;
+            for (uint32_t r0 = 0; r0 < rows; r0 += kRowsPerTask) {
+                const uint32_t cnt = std::min<uint32_t>(kRowsPerTask, rows - r0);
+                RepackTask t;
+                t.kind      = (ss.dtype == STRATA_INKLING2_DTYPE_F16) ? RTASK_F16_LORA_COPY : RTASK_F32_LORA_COPY;
+                t.src_off   = ss.offset + static_cast<uint64_t>(r0) * cols * elem_b;
+                t.dst_off   = ds.offset + static_cast<uint64_t>(r0) * cols * elem_b;
+                t.dim0      = cnt;
+                t.dim1      = cols;
+                t.row_start = r0;
+                t.name      = name;
+                tasks.push_back(std::move(t));
+            }
+            return true;
+        }
+        std::fprintf(stderr, "[inkling2-repack] ERROR: cannot apply LoRA to non-float slice '%s' (%s)\n",
+                     name.c_str(), dtype_name(ss.dtype));
+        return false;
     }
     if (ss.dtype != STRATA_INKLING2_DTYPE_F16) {
         std::fprintf(stderr, "[inkling2-repack] ERROR: source '%s' must be FP16 (got %s)\n",
@@ -4337,20 +4846,45 @@ static bool enqueue_repack_experts(
     const StrataInkling2ExpertMatrix& sm,
     const StrataInkling2ExpertMatrix& dm,
     const std::string& name,
+    const Inkling2LoraBundle* lora,
     std::vector<RepackTask>& tasks
 ) {
     if (sm.num_experts != dm.num_experts || sm.rows_per_expert != dm.rows_per_expert ||
         sm.cols != dm.cols || dm.dtype != STRATA_INKLING2_DTYPE_NVFP4) {
         return false;
     }
+    const bool has_exp_lora = (lora && lora->find_expert(name) != nullptr);
     if (sm.dtype == STRATA_INKLING2_DTYPE_NVFP4) {
         if (sm.weight_bytes != dm.weight_bytes || sm.scales_bytes != dm.scales_bytes ||
             sm.expert_scale_bytes != dm.expert_scale_bytes) {
             return false;
         }
-        enqueue_raw_copy(sm.weight_off,       dm.weight_off,       sm.weight_bytes,       name + ".w", tasks);
-        enqueue_raw_copy(sm.scales_off,       dm.scales_off,       sm.scales_bytes,       name + ".s", tasks);
-        enqueue_raw_copy(sm.expert_scale_off, dm.expert_scale_off, sm.expert_scale_bytes, name + ".es", tasks);
+        if (!has_exp_lora) {
+            enqueue_raw_copy(sm.weight_off,       dm.weight_off,       sm.weight_bytes,       name + ".w", tasks);
+            enqueue_raw_copy(sm.scales_off,       dm.scales_off,       sm.scales_bytes,       name + ".s", tasks);
+            enqueue_raw_copy(sm.expert_scale_off, dm.expert_scale_off, sm.expert_scale_bytes, name + ".es", tasks);
+            return true;
+        }
+        const uint64_t w_exp = static_cast<uint64_t>(sm.rows_per_expert) * (sm.cols / 2u);
+        const uint64_t s_exp = static_cast<uint64_t>(sm.rows_per_expert) * (sm.cols / 16u);
+        constexpr uint32_t kExpPerTask = 4u;
+        for (uint32_t e0 = 0; e0 < sm.num_experts; e0 += kExpPerTask) {
+            const uint32_t cnt = std::min<uint32_t>(kExpPerTask, sm.num_experts - e0);
+            RepackTask t;
+            t.kind         = RTASK_NVFP4_LORA_REQUANT;
+            t.src_off      = sm.weight_off + static_cast<uint64_t>(e0) * w_exp;
+            t.src_off2     = sm.scales_off + static_cast<uint64_t>(e0) * s_exp;
+            t.src_off3     = sm.expert_scale_off + static_cast<uint64_t>(e0) * sizeof(float);
+            t.dst_off      = dm.weight_off + static_cast<uint64_t>(e0) * w_exp;
+            t.dst_off2     = dm.scales_off + static_cast<uint64_t>(e0) * s_exp;
+            t.dst_off3     = dm.expert_scale_off + static_cast<uint64_t>(e0) * sizeof(float);
+            t.dim0         = cnt;
+            t.dim1         = sm.rows_per_expert;
+            t.dim2         = sm.cols;
+            t.expert_start = e0;
+            t.name         = name;
+            tasks.push_back(std::move(t));
+        }
         return true;
     }
     if (sm.dtype == STRATA_INKLING2_DTYPE_MXFP8) {
@@ -4362,16 +4896,17 @@ static bool enqueue_repack_experts(
         for (uint32_t e0 = 0; e0 < sm.num_experts; e0 += kExpPerTask) {
             const uint32_t cnt = std::min<uint32_t>(kExpPerTask, sm.num_experts - e0);
             RepackTask t;
-            t.kind     = RTASK_MXFP8_TO_NVFP4;
-            t.src_off  = sm.weight_off + static_cast<uint64_t>(e0) * sw_exp;
-            t.src_off2 = sm.scales_off + static_cast<uint64_t>(e0) * ss_exp;
-            t.dst_off  = dm.weight_off + static_cast<uint64_t>(e0) * dw_exp;
-            t.dst_off2 = dm.scales_off + static_cast<uint64_t>(e0) * ds_exp;
-            t.dst_off3 = dm.expert_scale_off + static_cast<uint64_t>(e0) * sizeof(float);
-            t.dim0     = cnt;
-            t.dim1     = sm.rows_per_expert;
-            t.dim2     = sm.cols;
-            t.name     = name;
+            t.kind         = RTASK_MXFP8_TO_NVFP4;
+            t.src_off      = sm.weight_off + static_cast<uint64_t>(e0) * sw_exp;
+            t.src_off2     = sm.scales_off + static_cast<uint64_t>(e0) * ss_exp;
+            t.dst_off      = dm.weight_off + static_cast<uint64_t>(e0) * dw_exp;
+            t.dst_off2     = dm.scales_off + static_cast<uint64_t>(e0) * ds_exp;
+            t.dst_off3     = dm.expert_scale_off + static_cast<uint64_t>(e0) * sizeof(float);
+            t.dim0         = cnt;
+            t.dim1         = sm.rows_per_expert;
+            t.dim2         = sm.cols;
+            t.expert_start = e0;
+            t.name         = name;
             tasks.push_back(std::move(t));
         }
         return true;
@@ -4379,35 +4914,134 @@ static bool enqueue_repack_experts(
     return false;
 }
 
-static bool apply_wo_lora_to_fp16_chunk(
-    const Inkling2WoLoraAdapter* lora,
-    int32_t layer_idx,
+static inline void axpy_lora_row_f32(
+    float* __restrict__ w_row,
+    const float* __restrict__ b_row,
+    const float* __restrict__ A,
+    uint32_t rank,
+    uint32_t cols,
+    float sc
+) {
+    uint32_t k = 0;
+    for (; k + 4 <= rank; k += 4) {
+        const float b0 = sc * b_row[k + 0];
+        const float b1 = sc * b_row[k + 1];
+        const float b2 = sc * b_row[k + 2];
+        const float b3 = sc * b_row[k + 3];
+        const float* __restrict__ a0 = A + static_cast<size_t>(k + 0) * cols;
+        const float* __restrict__ a1 = A + static_cast<size_t>(k + 1) * cols;
+        const float* __restrict__ a2 = A + static_cast<size_t>(k + 2) * cols;
+        const float* __restrict__ a3 = A + static_cast<size_t>(k + 3) * cols;
+        for (uint32_t c = 0; c < cols; ++c) {
+            float v = w_row[c];
+            v += b0 * a0[c];
+            v += b1 * a1[c];
+            v += b2 * a2[c];
+            v += b3 * a3[c];
+            w_row[c] = v;
+        }
+    }
+    for (; k < rank; ++k) {
+        const float bk = sc * b_row[k];
+        const float* __restrict__ a_row = A + static_cast<size_t>(k) * cols;
+        for (uint32_t c = 0; c < cols; ++c) {
+            w_row[c] += bk * a_row[c];
+        }
+    }
+}
+
+static bool apply_linear_lora_to_fp16_chunk(
+    const std::vector<Lora2DDelta>* deltas,
     uint32_t row_start,
     uint32_t rows,
     uint32_t cols,
     uint16_t* dst_h
 ) {
-    if (!lora || !lora->loaded || layer_idx < 0) return true;
-    const uint32_t l = static_cast<uint32_t>(layer_idx);
-    if (l >= STRATA_INKLING2_MAX_PHYS_LAYERS || !lora->has_layer[l]) return true;
-    if (cols != lora->cols[l] || row_start + rows > lora->rows[l]) return false;
-
-    const uint32_t rank = lora->rank;
-    const float    sc   = lora->effective_scale;
-    const float*   A    = lora->a_mat[l].data(); /* [rank, cols] */
-    const float*   B    = lora->b_mat[l].data(); /* [rows_full, rank] */
-
-    for (uint32_t r = 0; r < rows; ++r) {
-        const float* b_row = B + static_cast<size_t>(row_start + r) * rank;
-        uint16_t*    w_row = dst_h + static_cast<size_t>(r) * cols;
-        for (uint32_t c = 0; c < cols; ++c) {
-            float delta = 0.0f;
-            for (uint32_t k = 0; k < rank; ++k) {
-                delta += b_row[k] * A[static_cast<size_t>(k) * cols + c];
+    if (!deltas || deltas->empty()) return true;
+    std::vector<float> row_f32(cols);
+    for (const Lora2DDelta& d : *deltas) {
+        if (cols != d.cols || row_start + rows > d.rows) return false;
+        const uint32_t rank = d.rank;
+        const float    sc   = d.scale;
+        const float*   A    = d.a.data();
+        const float*   B    = d.b.data();
+        for (uint32_t r = 0; r < rows; ++r) {
+            const float* b_row = B + static_cast<size_t>(row_start + r) * rank;
+            uint16_t*    w_row = dst_h + static_cast<size_t>(r) * cols;
+            float*       acc   = row_f32.data();
+            uint32_t c = 0;
+#if defined(__aarch64__)
+            for (; c + 8 <= cols; c += 8) {
+                float16x8_t f16 = vreinterpretq_f16_u16(vld1q_u16(w_row + c));
+                vst1q_f32(acc + c,     vcvt_f32_f16(vget_low_f16(f16)));
+                vst1q_f32(acc + c + 4, vcvt_f32_f16(vget_high_f16(f16)));
             }
-            const float v = fp16_to_f32_fast(w_row[c]) + sc * delta;
-            if (!std::isfinite(v)) return false;
-            w_row[c] = f32_to_fp16_fast(v);
+#endif
+            for (; c < cols; ++c) {
+                acc[c] = fp16_to_f32_fast(w_row[c]);
+            }
+            axpy_lora_row_f32(acc, b_row, A, rank, cols, sc);
+            if (!convert_f32_to_fp16_span_checked(acc, w_row, cols)) return false;
+        }
+    }
+    return true;
+}
+
+static bool apply_linear_lora_to_f32_chunk(
+    const std::vector<Lora2DDelta>* deltas,
+    uint32_t row_start,
+    uint32_t rows,
+    uint32_t cols,
+    float* dst_f
+) {
+    if (!deltas || deltas->empty()) return true;
+    for (const Lora2DDelta& d : *deltas) {
+        if (cols != d.cols || row_start + rows > d.rows) return false;
+        const uint32_t rank = d.rank;
+        const float    sc   = d.scale;
+        const float*   A    = d.a.data();
+        const float*   B    = d.b.data();
+        for (uint32_t r = 0; r < rows; ++r) {
+            const float* b_row = B + static_cast<size_t>(row_start + r) * rank;
+            float*       w_row = dst_f + static_cast<size_t>(r) * cols;
+            axpy_lora_row_f32(w_row, b_row, A, rank, cols, sc);
+            if (!check_f32_span_finite(w_row, cols)) return false;
+        }
+    }
+    return true;
+}
+
+static bool expert_has_any_delta(const std::vector<LoraExpertDelta>* deltas, uint32_t expert_idx) {
+    if (!deltas || deltas->empty()) return false;
+    for (const LoraExpertDelta& d : *deltas) {
+        if (d.single_expert < 0 || static_cast<uint32_t>(d.single_expert) == expert_idx) return true;
+    }
+    return false;
+}
+
+static bool apply_expert_lora_to_f32(
+    const std::vector<LoraExpertDelta>* deltas,
+    uint32_t expert_idx,
+    uint32_t total_rows,
+    uint32_t cols,
+    float*   dst_f32
+) {
+    if (!deltas || deltas->empty()) return true;
+    for (const LoraExpertDelta& d : *deltas) {
+        if (d.single_expert >= 0 && static_cast<uint32_t>(d.single_expert) != expert_idx) continue;
+        if (cols != d.cols || d.row_offset + d.rows > total_rows) return false;
+        const uint32_t ea = (d.single_expert >= 0 || d.num_experts_a == 1u) ? 0u : expert_idx;
+        const uint32_t eb = (d.single_expert >= 0 || d.num_experts_b == 1u) ? 0u : expert_idx;
+        if (ea >= d.num_experts_a || eb >= d.num_experts_b) return false;
+        const uint32_t rank = d.rank;
+        const float    sc   = d.scale;
+        const float*   A    = d.a.data() + static_cast<size_t>(ea) * rank * cols;
+        const float*   B    = d.b.data() + static_cast<size_t>(eb) * d.rows * rank;
+        for (uint32_t r = 0; r < d.rows; ++r) {
+            const float* b_row = B + static_cast<size_t>(r) * rank;
+            float*       w_row = dst_f32 + static_cast<size_t>(d.row_offset + r) * cols;
+            axpy_lora_row_f32(w_row, b_row, A, rank, cols, sc);
+            if (!check_f32_span_finite(w_row, cols)) return false;
         }
     }
     return true;
@@ -4417,7 +5051,7 @@ static bool execute_repack_task(
     int src_fd,
     int out_fd,
     const RepackTask& t,
-    const Inkling2WoLoraAdapter* lora,
+    const Inkling2LoraBundle* lora,
     std::vector<uint8_t>& buf_in,
     std::vector<uint8_t>& buf_in2,
     std::vector<uint8_t>& buf_w,
@@ -4430,6 +5064,36 @@ static bool execute_repack_task(
             if (buf_in.size() < n) buf_in.resize(n);
             if (!pread_exact(src_fd, buf_in.data(), n, t.src_off)) return false;
             return pwrite_exact(out_fd, buf_in.data(), n, t.dst_off);
+        }
+
+        case RTASK_F16_LORA_COPY: {
+            const uint32_t rows = t.dim0;
+            const uint32_t cols = t.dim1;
+            const size_t in_bytes = static_cast<size_t>(rows) * cols * sizeof(uint16_t);
+            if (buf_in.size() < in_bytes) buf_in.resize(in_bytes);
+            if (!pread_exact(src_fd, buf_in.data(), in_bytes, t.src_off)) return false;
+            uint16_t* src_h = reinterpret_cast<uint16_t*>(buf_in.data());
+            if (!check_f16_span_finite(src_h, static_cast<size_t>(rows) * cols)) return false;
+            if (!apply_linear_lora_to_fp16_chunk(lora ? lora->find_linear(t.name) : nullptr, t.row_start, rows, cols, src_h)) {
+                std::fprintf(stderr, "[inkling2-repack] ERROR: FP16 LoRA merge failed on '%s'\n", t.name.c_str());
+                return false;
+            }
+            return pwrite_exact(out_fd, buf_in.data(), in_bytes, t.dst_off);
+        }
+
+        case RTASK_F32_LORA_COPY: {
+            const uint32_t rows = t.dim0;
+            const uint32_t cols = t.dim1;
+            const size_t in_bytes = static_cast<size_t>(rows) * cols * sizeof(float);
+            if (buf_in.size() < in_bytes) buf_in.resize(in_bytes);
+            if (!pread_exact(src_fd, buf_in.data(), in_bytes, t.src_off)) return false;
+            float* src_f = reinterpret_cast<float*>(buf_in.data());
+            if (!check_f32_span_finite(src_f, static_cast<size_t>(rows) * cols)) return false;
+            if (!apply_linear_lora_to_f32_chunk(lora ? lora->find_linear(t.name) : nullptr, t.row_start, rows, cols, src_f)) {
+                std::fprintf(stderr, "[inkling2-repack] ERROR: F32 LoRA merge failed on '%s'\n", t.name.c_str());
+                return false;
+            }
+            return pwrite_exact(out_fd, buf_in.data(), in_bytes, t.dst_off);
         }
 
         case RTASK_F16_TO_Q8: {
@@ -4450,7 +5114,7 @@ static bool execute_repack_task(
                 std::fprintf(stderr, "[inkling2-repack] ERROR: NaN/Inf in FP16 source '%s'\n", t.name.c_str());
                 return false;
             }
-            if (!apply_wo_lora_to_fp16_chunk(lora, t.lora_layer, t.row_start, rows, cols, src_h)) {
+            if (!apply_linear_lora_to_fp16_chunk(lora ? lora->find_linear(t.name) : nullptr, t.row_start, rows, cols, src_h)) {
                 std::fprintf(stderr, "[inkling2-repack] ERROR: LoRA merge failed on '%s'\n", t.name.c_str());
                 return false;
             }
@@ -4492,7 +5156,7 @@ static bool execute_repack_task(
                 std::fprintf(stderr, "[inkling2-repack] ERROR: NaN/Inf in FP16 source '%s'\n", t.name.c_str());
                 return false;
             }
-            if (!apply_wo_lora_to_fp16_chunk(lora, t.lora_layer, t.row_start, rows, cols, src_h)) {
+            if (!apply_linear_lora_to_fp16_chunk(lora ? lora->find_linear(t.name) : nullptr, t.row_start, rows, cols, src_h)) {
                 std::fprintf(stderr, "[inkling2-repack] ERROR: LoRA merge failed on '%s'\n", t.name.c_str());
                 return false;
             }
@@ -4536,23 +5200,88 @@ static bool execute_repack_task(
                 return false;
             }
 
+            const std::vector<LoraExpertDelta>* edeltas = lora ? lora->find_expert(t.name) : nullptr;
+            std::vector<float> exp_f32;
             std::vector<float> outer_scales(cnt, 0.0f);
             for (uint32_t e = 0; e < cnt; ++e) {
-                if (!repack_mxfp8_expert_to_nvfp4(
-                        buf_in.data()  + e * sw_exp,
-                        buf_in2.data() + e * ss_exp,
-                        rows, cols,
-                        buf_w.data()   + e * dw_exp,
-                        buf_s.data()   + e * ds_exp,
-                        &outer_scales[e])) {
-                    std::fprintf(stderr, "[inkling2-repack] ERROR: MXFP8->NVFP4 NaN/invalid on '%s'\n",
-                                 t.name.c_str());
-                    return false;
+                const uint32_t gexp = t.expert_start + e;
+                if (expert_has_any_delta(edeltas, gexp)) {
+                    exp_f32.resize(static_cast<size_t>(rows) * cols);
+                    if (!dequantize_mxfp8_expert_to_f32(buf_in.data() + e * sw_exp,
+                                                        buf_in2.data() + e * ss_exp,
+                                                        rows, cols, exp_f32.data()) ||
+                        !apply_expert_lora_to_f32(edeltas, gexp, rows, cols, exp_f32.data()) ||
+                        !quantize_f32_expert_to_nvfp4(exp_f32.data(), rows, cols,
+                                                      buf_w.data() + e * dw_exp,
+                                                      buf_s.data() + e * ds_exp,
+                                                      &outer_scales[e])) {
+                        std::fprintf(stderr, "[inkling2-repack] ERROR: MXFP8+LoRA->NVFP4 failed on '%s' expert %u\n",
+                                     t.name.c_str(), gexp);
+                        return false;
+                    }
+                } else {
+                    if (!repack_mxfp8_expert_to_nvfp4(
+                            buf_in.data()  + e * sw_exp,
+                            buf_in2.data() + e * ss_exp,
+                            rows, cols,
+                            buf_w.data()   + e * dw_exp,
+                            buf_s.data()   + e * ds_exp,
+                            &outer_scales[e])) {
+                        std::fprintf(stderr, "[inkling2-repack] ERROR: MXFP8->NVFP4 NaN/invalid on '%s'\n",
+                                     t.name.c_str());
+                        return false;
+                    }
                 }
             }
-            return pwrite_exact(out_fd, buf_w.data(),        cnt * dw_exp,               t.dst_off) &&
-                   pwrite_exact(out_fd, buf_s.data(),        cnt * ds_exp,               t.dst_off2) &&
-                   pwrite_exact(out_fd, outer_scales.data(), cnt * sizeof(float),        t.dst_off3);
+            return pwrite_exact(out_fd, buf_w.data(),        cnt * dw_exp,        t.dst_off) &&
+                   pwrite_exact(out_fd, buf_s.data(),        cnt * ds_exp,        t.dst_off2) &&
+                   pwrite_exact(out_fd, outer_scales.data(), cnt * sizeof(float), t.dst_off3);
+        }
+
+        case RTASK_NVFP4_LORA_REQUANT: {
+            const uint32_t cnt  = t.dim0;
+            const uint32_t rows = t.dim1;
+            const uint32_t cols = t.dim2;
+            const size_t w_exp  = static_cast<size_t>(rows) * (cols / 2u);
+            const size_t s_exp  = static_cast<size_t>(rows) * (cols / 16u);
+
+            if (buf_in.size()  < cnt * w_exp) buf_in.resize(cnt * w_exp);
+            if (buf_in2.size() < cnt * s_exp) buf_in2.resize(cnt * s_exp);
+            if (buf_w.size()   < cnt * w_exp) buf_w.resize(cnt * w_exp);
+            if (buf_s.size()   < cnt * s_exp) buf_s.resize(cnt * s_exp);
+            std::vector<float> outer_scales(cnt, 0.0f);
+            if (!pread_exact(src_fd, buf_in.data(),       cnt * w_exp,         t.src_off) ||
+                !pread_exact(src_fd, buf_in2.data(),      cnt * s_exp,         t.src_off2) ||
+                !pread_exact(src_fd, outer_scales.data(), cnt * sizeof(float), t.src_off3)) {
+                return false;
+            }
+
+            const std::vector<LoraExpertDelta>* edeltas = lora ? lora->find_expert(t.name) : nullptr;
+            std::vector<float> exp_f32;
+            for (uint32_t e = 0; e < cnt; ++e) {
+                const uint32_t gexp = t.expert_start + e;
+                if (expert_has_any_delta(edeltas, gexp)) {
+                    exp_f32.resize(static_cast<size_t>(rows) * cols);
+                    if (!dequantize_nvfp4_expert_to_f32(buf_in.data() + e * w_exp,
+                                                        buf_in2.data() + e * s_exp,
+                                                        outer_scales[e], rows, cols, exp_f32.data()) ||
+                        !apply_expert_lora_to_f32(edeltas, gexp, rows, cols, exp_f32.data()) ||
+                        !quantize_f32_expert_to_nvfp4(exp_f32.data(), rows, cols,
+                                                      buf_w.data() + e * w_exp,
+                                                      buf_s.data() + e * s_exp,
+                                                      &outer_scales[e])) {
+                        std::fprintf(stderr, "[inkling2-repack] ERROR: NVFP4+LoRA requant failed on '%s' expert %u\n",
+                                     t.name.c_str(), gexp);
+                        return false;
+                    }
+                } else {
+                    std::memcpy(buf_w.data() + e * w_exp, buf_in.data()  + e * w_exp, w_exp);
+                    std::memcpy(buf_s.data() + e * s_exp, buf_in2.data() + e * s_exp, s_exp);
+                }
+            }
+            return pwrite_exact(out_fd, buf_w.data(),        cnt * w_exp,         t.dst_off) &&
+                   pwrite_exact(out_fd, buf_s.data(),        cnt * s_exp,         t.dst_off2) &&
+                   pwrite_exact(out_fd, outer_scales.data(), cnt * sizeof(float), t.dst_off3);
         }
     }
     return false;
@@ -4563,6 +5292,7 @@ static bool build_frspec_tables(
     int out_fd,
     const StrataInkling2Header& src_hdr,
     const StrataInkling2Header& dst_hdr,
+    const Inkling2LoraBundle* lora,
     uint32_t num_threads
 ) {
     const StrataInkling2FrSpecDesc& fr = dst_hdr.mtp.frspec;
@@ -4653,11 +5383,16 @@ static bool build_frspec_tables(
         constexpr uint32_t kStreamRows = 8192u;
         std::vector<uint16_t> chunk_buf(static_cast<size_t>(kStreamRows) * H);
         const size_t row_bytes = static_cast<size_t>(H) * sizeof(uint16_t);
+        const std::vector<Lora2DDelta>* unembed_deltas = lora ? lora->find_linear("unembed") : nullptr;
         for (uint32_t v0 = 0; v0 < V_unpad; v0 += kStreamRows) {
             const uint32_t cnt = std::min<uint32_t>(kStreamRows, V_unpad - v0);
             if (!pread_exact(src_fd, chunk_buf.data(), static_cast<size_t>(cnt) * row_bytes,
                              src_hdr.unembed.offset + static_cast<uint64_t>(v0) * row_bytes)) {
                 std::fprintf(stderr, "[inkling2-repack] ERROR: failed streaming unembed for FR-Spec\n");
+                return false;
+            }
+            if (unembed_deltas && !apply_linear_lora_to_fp16_chunk(unembed_deltas, v0, cnt, H, chunk_buf.data())) {
+                std::fprintf(stderr, "[inkling2-repack] ERROR: failed applying unembed LoRA for FR-Spec\n");
                 return false;
             }
             for (uint32_t i = 0; i < cnt; ++i) {
@@ -5527,19 +6262,31 @@ int strata_inkling2_repack_fast(const StrataInkling2RepackConfig* cfg_in) {
         return -1;
     }
 
-    Inkling2WoLoraAdapter wo_lora{};
-    const std::string lora_dir = (cfg_in && cfg_in->lora_dir && cfg_in->lora_dir[0] != '\0')
-        ? std::string(cfg_in->lora_dir) : std::string();
-    const float lora_scale = (cfg_in && cfg_in->lora_scale > 0.0f) ? cfg_in->lora_scale : 1.0f;
-    if (!lora_dir.empty()) {
-        if (!load_inkling2_wo_lora(lora_dir, lora_scale, src_hdr, wo_lora)) {
+    Inkling2LoraBundle lora_bundle{};
+    std::vector<std::pair<std::string, float>> lora_specs;
+    if (cfg_in && cfg_in->lora_dir && cfg_in->lora_dir[0] != '\0') {
+        lora_specs.emplace_back(std::string(cfg_in->lora_dir), (cfg_in->lora_scale > 0.0f) ? cfg_in->lora_scale : 1.0f);
+    }
+    if (cfg_in && cfg_in->extra_lora_dirs && cfg_in->num_extra_loras > 0u) {
+        for (uint32_t li = 0; li < cfg_in->num_extra_loras; ++li) {
+            if (!cfg_in->extra_lora_dirs[li] || cfg_in->extra_lora_dirs[li][0] == '\0') continue;
+            const float sc = (cfg_in->extra_lora_scales && cfg_in->extra_lora_scales[li] > 0.0f)
+                ? cfg_in->extra_lora_scales[li] : 1.0f;
+            lora_specs.emplace_back(std::string(cfg_in->extra_lora_dirs[li]), sc);
+        }
+    }
+    for (const auto& lspec : lora_specs) {
+        uint32_t n_lin = 0u, n_exp = 0u, r_base = 0u;
+        float eff_sc = 1.0f;
+        if (!load_inkling2_lora_dir(lspec.first, lspec.second, src_hdr, lora_bundle, n_lin, n_exp, r_base, eff_sc)) {
             close(src_fd);
             return -1;
         }
         std::fprintf(stdout,
-                     "[inkling2-repack] Loaded wo LoRA '%s': %u layers, rank=%u, effective_scale=%.4f\n",
-                     lora_dir.c_str(), wo_lora.num_layers, wo_lora.rank, wo_lora.effective_scale);
+                     "[inkling2-repack] Loaded LoRA '%s': %u linear + %u expert ops, rank=%u, effective_scale=%.4f\n",
+                     lspec.first.c_str(), n_lin, n_exp, r_base, eff_sc);
     }
+    const Inkling2LoraBundle* lora_ptr = lora_bundle.loaded ? &lora_bundle : nullptr;
 
     auto dst_hdr_ptr = std::make_unique<StrataInkling2Header>();
     StrataInkling2Header& dst_hdr = *dst_hdr_ptr;
@@ -5550,61 +6297,53 @@ int strata_inkling2_repack_fast(const StrataInkling2RepackConfig* cfg_in) {
     tasks.reserve(4096);
     bool plan_ok = true;
 
-    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.embed_tokens,          dst_hdr.embed_tokens,          "embed_tokens",          tasks);
-    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.embed_norm,            dst_hdr.embed_norm,            "embed_norm",            tasks);
-    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.final_norm,            dst_hdr.final_norm,            "final_norm",            tasks);
-    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.output_res_query,      dst_hdr.output_res_query,      "output_res_query",      tasks);
-    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.unembed,               dst_hdr.unembed,               "unembed",               tasks);
-    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.cross_pass_queries,    dst_hdr.cross_pass_queries,    "cross_pass_queries",    tasks);
-    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.cross_pass_kv_queries, dst_hdr.cross_pass_kv_queries, "cross_pass_kv_queries", tasks);
+    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.embed_tokens,          dst_hdr.embed_tokens,          "embed_tokens",          lora_ptr, tasks);
+    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.embed_norm,            dst_hdr.embed_norm,            "embed_norm",            lora_ptr, tasks);
+    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.final_norm,            dst_hdr.final_norm,            "final_norm",            lora_ptr, tasks);
+    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.output_res_query,      dst_hdr.output_res_query,      "output_res_query",      lora_ptr, tasks);
+    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.unembed,               dst_hdr.unembed,               "unembed",               lora_ptr, tasks);
+    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.cross_pass_queries,    dst_hdr.cross_pass_queries,    "cross_pass_queries",    lora_ptr, tasks);
+    plan_ok = plan_ok && enqueue_repack_slice(src_hdr.cross_pass_kv_queries, dst_hdr.cross_pass_kv_queries, "cross_pass_kv_queries", lora_ptr, tasks);
 
     for (uint32_t i = 0; i < src_hdr.cfg.num_phys_layers && plan_ok; ++i) {
         const StrataInkling2LayerDesc& sl = src_hdr.layers[i];
         const StrataInkling2LayerDesc& dl = dst_hdr.layers[i];
         const std::string lp = "L" + std::to_string(i) + ".";
 
-        plan_ok = plan_ok && enqueue_repack_slice(sl.attn_res_query,    dl.attn_res_query,    lp + "attn_res_query",    tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.mlp_res_query,     dl.mlp_res_query,     lp + "mlp_res_query",     tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.attn_norm,         dl.attn_norm,         lp + "attn_norm",         tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.q_input_norm,      dl.q_input_norm,      lp + "q_input_norm",      tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.k_input_norm,      dl.k_input_norm,      lp + "k_input_norm",      tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.v_input_norm,      dl.v_input_norm,      lp + "v_input_norm",      tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.mlp_norm,          dl.mlp_norm,          lp + "mlp_norm",          tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.wq,                dl.wq,                lp + "wq",                tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.wk,                dl.wk,                lp + "wk",                tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.wv,                dl.wv,                lp + "wv",                tasks);
-        {
-            const size_t t_before = tasks.size();
-            plan_ok = plan_ok && enqueue_repack_slice(sl.wo,            dl.wo,                lp + "wo",                tasks);
-            if (plan_ok && wo_lora.loaded && wo_lora.has_layer[i]) {
-                for (size_t ti = t_before; ti < tasks.size(); ++ti) {
-                    tasks[ti].lora_layer = static_cast<int32_t>(i);
-                }
-            }
-        }
-        plan_ok = plan_ok && enqueue_repack_slice(sl.gate_attn,         dl.gate_attn,         lp + "gate_attn",         tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.wr,                dl.wr,                lp + "wr",                tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.attn_sink_proj,    dl.attn_sink_proj,    lp + "attn_sink_proj",    tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.q_l2_clip_scale,   dl.q_l2_clip_scale,   lp + "q_l2_clip_scale",   tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.rel_l2_clip_scale, dl.rel_l2_clip_scale, lp + "rel_l2_clip_scale", tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.rel_logits_proj,   dl.rel_logits_proj,   lp + "rel_logits_proj",   tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.k_sconv_w,         dl.k_sconv_w,         lp + "k_sconv_w",         tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.v_sconv_w,         dl.v_sconv_w,         lp + "v_sconv_w",         tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.k_sconv_proj,      dl.k_sconv_proj,      lp + "k_sconv_proj",      tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.v_sconv_proj,      dl.v_sconv_proj,      lp + "v_sconv_proj",      tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.attn_sconv_w,      dl.attn_sconv_w,      lp + "attn_sconv_w",      tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.mlp_sconv_w,       dl.mlp_sconv_w,       lp + "mlp_sconv_w",       tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.moe_gate_weight,   dl.moe_gate_weight,   lp + "moe_gate_weight",   tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sl.moe_gate_bias,     dl.moe_gate_bias,     lp + "moe_gate_bias",     tasks);
-        plan_ok = plan_ok && enqueue_repack_experts(sl.experts_w13,     dl.experts_w13,       lp + "experts_w13",       tasks);
-        plan_ok = plan_ok && enqueue_repack_experts(sl.experts_w2,      dl.experts_w2,        lp + "experts_w2",        tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.attn_res_query,    dl.attn_res_query,    lp + "attn_res_query",    lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.mlp_res_query,     dl.mlp_res_query,     lp + "mlp_res_query",     lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.attn_norm,         dl.attn_norm,         lp + "attn_norm",         lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.q_input_norm,      dl.q_input_norm,      lp + "q_input_norm",      lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.k_input_norm,      dl.k_input_norm,      lp + "k_input_norm",      lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.v_input_norm,      dl.v_input_norm,      lp + "v_input_norm",      lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.mlp_norm,          dl.mlp_norm,          lp + "mlp_norm",          lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.wq,                dl.wq,                lp + "wq",                lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.wk,                dl.wk,                lp + "wk",                lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.wv,                dl.wv,                lp + "wv",                lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.wo,                dl.wo,                lp + "wo",                lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.gate_attn,         dl.gate_attn,         lp + "gate_attn",         lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.wr,                dl.wr,                lp + "wr",                lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.attn_sink_proj,    dl.attn_sink_proj,    lp + "attn_sink_proj",    lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.q_l2_clip_scale,   dl.q_l2_clip_scale,   lp + "q_l2_clip_scale",   lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.rel_l2_clip_scale, dl.rel_l2_clip_scale, lp + "rel_l2_clip_scale", lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.rel_logits_proj,   dl.rel_logits_proj,   lp + "rel_logits_proj",   lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.k_sconv_w,         dl.k_sconv_w,         lp + "k_sconv_w",         lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.v_sconv_w,         dl.v_sconv_w,         lp + "v_sconv_w",         lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.k_sconv_proj,      dl.k_sconv_proj,      lp + "k_sconv_proj",      lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.v_sconv_proj,      dl.v_sconv_proj,      lp + "v_sconv_proj",      lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.attn_sconv_w,      dl.attn_sconv_w,      lp + "attn_sconv_w",      lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.mlp_sconv_w,       dl.mlp_sconv_w,       lp + "mlp_sconv_w",       lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.moe_gate_weight,   dl.moe_gate_weight,   lp + "moe_gate_weight",   lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sl.moe_gate_bias,     dl.moe_gate_bias,     lp + "moe_gate_bias",     lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_experts(sl.experts_w13,     dl.experts_w13,       lp + "experts_w13",       lora_ptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_experts(sl.experts_w2,      dl.experts_w2,        lp + "experts_w2",        lora_ptr, tasks);
 
         if (sl.in_loop_core) {
             for (uint32_t m = 0; m < 4u && plan_ok; ++m) {
                 const std::string cp = lp + "ctrl" + std::to_string(m) + ".";
-                plan_ok = plan_ok && enqueue_repack_slice(sl.controllers[m].down_weight,   dl.controllers[m].down_weight,   cp + "down",   tasks);
-                plan_ok = plan_ok && enqueue_repack_slice(sl.controllers[m].gain_weight,   dl.controllers[m].gain_weight,   cp + "gain",   tasks);
-                plan_ok = plan_ok && enqueue_repack_slice(sl.controllers[m].forget_weight, dl.controllers[m].forget_weight, cp + "forget", tasks);
+                plan_ok = plan_ok && enqueue_repack_slice(sl.controllers[m].down_weight,   dl.controllers[m].down_weight,   cp + "down",   lora_ptr, tasks);
+                plan_ok = plan_ok && enqueue_repack_slice(sl.controllers[m].gain_weight,   dl.controllers[m].gain_weight,   cp + "gain",   lora_ptr, tasks);
+                plan_ok = plan_ok && enqueue_repack_slice(sl.controllers[m].forget_weight, dl.controllers[m].forget_weight, cp + "forget", lora_ptr, tasks);
             }
         }
     }
@@ -5612,35 +6351,35 @@ int strata_inkling2_repack_fast(const StrataInkling2RepackConfig* cfg_in) {
     if (src_hdr.mtp.enabled && plan_ok) {
         const StrataInkling2MtpDesc& sm = src_hdr.mtp;
         const StrataInkling2MtpDesc& dm = dst_hdr.mtp;
-        plan_ok = plan_ok && enqueue_repack_slice(sm.fuse_alpha,         dm.fuse_alpha,         "mtp.fuse_alpha",         tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sm.mask_embed,         dm.mask_embed,         "mtp.mask_embed",         tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sm.final_norm,         dm.final_norm,         "mtp.final_norm",         tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sm.markov_dflare_norm, dm.markov_dflare_norm, "mtp.markov_dflare_norm", tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sm.markov_w1,          dm.markov_w1,          "mtp.markov_w1",          tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sm.markov_rnn_weight,  dm.markov_rnn_weight,  "mtp.markov_rnn_weight",  tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sm.markov_rnn_bias,    dm.markov_rnn_bias,    "mtp.markov_rnn_bias",    tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sm.markov_hidden_out,  dm.markov_hidden_out,  "mtp.markov_hidden_out",  tasks);
-        plan_ok = plan_ok && enqueue_repack_slice(sm.markov_hidden_bias, dm.markov_hidden_bias, "mtp.markov_hidden_bias", tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sm.fuse_alpha,         dm.fuse_alpha,         "mtp.fuse_alpha",         nullptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sm.mask_embed,         dm.mask_embed,         "mtp.mask_embed",         nullptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sm.final_norm,         dm.final_norm,         "mtp.final_norm",         nullptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sm.markov_dflare_norm, dm.markov_dflare_norm, "mtp.markov_dflare_norm", nullptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sm.markov_w1,          dm.markov_w1,          "mtp.markov_w1",          nullptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sm.markov_rnn_weight,  dm.markov_rnn_weight,  "mtp.markov_rnn_weight",  nullptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sm.markov_rnn_bias,    dm.markov_rnn_bias,    "mtp.markov_rnn_bias",    nullptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sm.markov_hidden_out,  dm.markov_hidden_out,  "mtp.markov_hidden_out",  nullptr, tasks);
+        plan_ok = plan_ok && enqueue_repack_slice(sm.markov_hidden_bias, dm.markov_hidden_bias, "mtp.markov_hidden_bias", nullptr, tasks);
 
         for (uint32_t l = 0; l < sm.num_layers && plan_ok; ++l) {
             const StrataInkling2MtpLayerDesc& sml = sm.layers[l];
             const StrataInkling2MtpLayerDesc& dml = dm.layers[l];
             const std::string mp = "mtp.L" + std::to_string(l) + ".";
-            plan_ok = plan_ok && enqueue_repack_slice(sml.dflare_norm,     dml.dflare_norm,     mp + "dflare_norm",     tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.input_layernorm, dml.input_layernorm, mp + "input_layernorm", tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.post_attn_norm,  dml.post_attn_norm,  mp + "post_attn_norm",  tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.q_norm,          dml.q_norm,          mp + "q_norm",          tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.k_norm,          dml.k_norm,          mp + "k_norm",          tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.k_norm_ctx,      dml.k_norm_ctx,      mp + "k_norm_ctx",      tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.q_proj,          dml.q_proj,          mp + "q_proj",          tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.k_proj,          dml.k_proj,          mp + "k_proj",          tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.v_proj,          dml.v_proj,          mp + "v_proj",          tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.k_proj_ctx,      dml.k_proj_ctx,      mp + "k_proj_ctx",      tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.v_proj_ctx,      dml.v_proj_ctx,      mp + "v_proj_ctx",      tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.o_proj,          dml.o_proj,          mp + "o_proj",          tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.gate_proj,       dml.gate_proj,       mp + "gate_proj",       tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.up_proj,         dml.up_proj,         mp + "up_proj",         tasks);
-            plan_ok = plan_ok && enqueue_repack_slice(sml.down_proj,       dml.down_proj,       mp + "down_proj",       tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.dflare_norm,     dml.dflare_norm,     mp + "dflare_norm",     nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.input_layernorm, dml.input_layernorm, mp + "input_layernorm", nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.post_attn_norm,  dml.post_attn_norm,  mp + "post_attn_norm",  nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.q_norm,          dml.q_norm,          mp + "q_norm",          nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.k_norm,          dml.k_norm,          mp + "k_norm",          nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.k_norm_ctx,      dml.k_norm_ctx,      mp + "k_norm_ctx",      nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.q_proj,          dml.q_proj,          mp + "q_proj",          nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.k_proj,          dml.k_proj,          mp + "k_proj",          nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.v_proj,          dml.v_proj,          mp + "v_proj",          nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.k_proj_ctx,      dml.k_proj_ctx,      mp + "k_proj_ctx",      nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.v_proj_ctx,      dml.v_proj_ctx,      mp + "v_proj_ctx",      nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.o_proj,          dml.o_proj,          mp + "o_proj",          nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.gate_proj,       dml.gate_proj,       mp + "gate_proj",       nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.up_proj,         dml.up_proj,         mp + "up_proj",         nullptr, tasks);
+            plan_ok = plan_ok && enqueue_repack_slice(sml.down_proj,       dml.down_proj,       mp + "down_proj",       nullptr, tasks);
         }
     }
 
@@ -5707,7 +6446,7 @@ int strata_inkling2_repack_fast(const StrataInkling2RepackConfig* cfg_in) {
         while (!any_failed.load(std::memory_order_relaxed)) {
             size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
             if (idx >= tasks.size()) break;
-            if (!execute_repack_task(src_fd, out_fd, tasks[idx], wo_lora.loaded ? &wo_lora : nullptr,
+            if (!execute_repack_task(src_fd, out_fd, tasks[idx], lora_ptr,
                                      buf_in, buf_in2, buf_w, buf_s, buf_b)) {
                 any_failed.store(true, std::memory_order_relaxed);
                 return;
@@ -5724,7 +6463,7 @@ int strata_inkling2_repack_fast(const StrataInkling2RepackConfig* cfg_in) {
 
     /* Phase 2: Build 32K weight-intrinsic FR-Spec folded Markov tables */
     if (!any_failed.load(std::memory_order_relaxed)) {
-        if (!build_frspec_tables(src_fd, out_fd, src_hdr, dst_hdr, num_threads)) {
+        if (!build_frspec_tables(src_fd, out_fd, src_hdr, dst_hdr, lora_ptr, num_threads)) {
             any_failed.store(true, std::memory_order_relaxed);
         }
     }

@@ -32,6 +32,7 @@
 
 #include "../../include/strata_glm53.h"
 #include "../../include/strata_inkling2.h"
+#include "../../include/strata_dflash2.h"
 #include "../../include/strata_inkling2_vision.h"
 #include "../../include/strata_qwen38.h"
 #include "../../include/strata_qwen_flash.h"
@@ -256,6 +257,13 @@ struct ServeConfig {
     bool                 bitplane_head_set     = false;
     bool                 int8_prefill          = false;
     bool                 int8_prefill_set      = false;
+    std::string          dflash2_path;
+    bool                 dflash2_explicit      = false;
+    bool                 no_dflash2            = false;
+    bool                 vcap                  = true;
+    bool                 vcap_set              = false;
+    bool                 dflash2_bv            = true;
+    bool                 dflash2_bv_set        = false;
     bool                 spec_tree             = false;
     bool                 mtp_kv_sync           = true;
     bool                 enable_thinking       = true;
@@ -263,10 +271,18 @@ struct ServeConfig {
     uint32_t             default_max_tokens    = 16384U;
     uint32_t             max_seq_len           = 0U;
     size_t               ple_cache_mib         = 0U;
+    float                default_temperature        = 0.6f;
+    bool                 default_temperature_set    = false;
+    float                default_top_p              = 0.95f;
+    bool                 default_top_p_set          = false;
+    uint32_t             default_top_k              = 20U;
+    bool                 default_top_k_set          = false;
     float                default_presence_penalty   = 0.0f;
     float                default_frequency_penalty  = 0.0f;
     float                default_repetition_penalty = 1.0f;
     uint32_t             default_penalty_window     = 0U;
+    uint32_t             default_penalty_seed_tokens = 0U;
+    uint32_t             max_think_tokens           = 0U;
     bool                 no_refusal                 = false;
     std::string          no_refusal_bundle_dir;
     std::string          alt_model_name;
@@ -333,11 +349,14 @@ static void print_serve_help(const char* prog) {
         "           [--mode adaptive|lossless] [--hot-cache-gib 76.0] [--gate-tau 0.20] [--cold-cap 2]\n"
         "           [--compact-mode off|paged] [--compact-pool 32768] [--kv-cache f16|q8]\n"
         "           [--draft-k 0..7] [--adaptive-k | --no-adaptive-k] [--frspec | --no-frspec]\n"
+        "           [--dflash2 [path] | --no-dflash2] [--vcap | --no-vcap] [--dflash2-bv | --no-dflash2-bv]\n"
         "           [--tree-spec | --no-tree-spec] [--bitplane-head | --no-bitplane-head]\n"
         "           [--int8-prefill] [--tree | --no-tree] [--mtp-sync | --no-mtp-sync]\n"
-        "           [--think | --no-think] [--effort none|minimal|low|medium|high|xhigh|max]\n"
+        "           [--think | --no-think] [--effort none|minimal|low|medium|high|xhigh|max|0.0..0.99]\n"
+        "           [--temperature 0..2] [--top-p 0..1] [--top-k 0|1..65536]\n"
         "           [--presence-penalty -2..2] [--frequency-penalty -2..2] [--repetition-penalty 0.5..2]\n"
-        "           [--penalty-window 0|8..65536] [--no-refusal] [--no-refusal-bundle <dir>]\n"
+        "           [--penalty-window 0|8..65536] [--penalty-seed-tokens 0|8..65536] [--max-think-tokens 0|16..524288]\n"
+        "           [--no-refusal] [--no-refusal-bundle <dir>]\n"
         "           [--max-batch 1..64] [--max-tokens 16384] [--max-seq-len <N>] [--verbose]\n"
         "\n"
         "Subcommand Aliases:\n"
@@ -493,6 +512,28 @@ static int parse_serve_cli_args(int argc, char** argv, ServeConfig* out, std::st
         } else if (a == "--no-frspec" || a == "--no-fr-spec") {
             cfg.frspec     = false;
             cfg.frspec_set = true;
+        } else if (a == "--dflash2") {
+            cfg.dflash2_explicit = true;
+            cfg.no_dflash2       = false;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                cfg.dflash2_path = argv[++i];
+            }
+        } else if (a == "--no-dflash2") {
+            cfg.no_dflash2       = true;
+            cfg.dflash2_explicit = false;
+            cfg.dflash2_path.clear();
+        } else if (a == "--vcap") {
+            cfg.vcap     = true;
+            cfg.vcap_set = true;
+        } else if (a == "--no-vcap") {
+            cfg.vcap     = false;
+            cfg.vcap_set = true;
+        } else if (a == "--dflash2-bv") {
+            cfg.dflash2_bv     = true;
+            cfg.dflash2_bv_set = true;
+        } else if (a == "--no-dflash2-bv") {
+            cfg.dflash2_bv     = false;
+            cfg.dflash2_bv_set = true;
         } else if (a == "--tree-spec" || a == "--beam-tree") {
             cfg.tree_spec     = true;
             cfg.tree_spec_set = true;
@@ -524,15 +565,48 @@ static int parse_serve_cli_args(int argc, char** argv, ServeConfig* out, std::st
         } else if (a == "--no-think" || a == "--nothink") {
             cfg.enable_thinking = false;
         } else if (a == "--effort" && i + 1 < argc) {
-            const std::string e = srv_lower_ascii(argv[++i]);
-            if (e != "none" && e != "off" && e != "minimal" && e != "low" &&
-                e != "medium" && e != "high" && e != "xhigh" && e != "max") {
-                return fail("Invalid --effort `" + e + "` (expected none, minimal, low, medium, high, xhigh, or max)");
+            const std::string e = srv_lower_ascii(srv_trim_ascii(argv[++i]));
+            const bool named_ok = (e == "none" || e == "off" || e == "minimal" || e == "low" ||
+                                   e == "medium" || e == "high" || e == "xhigh" || e == "max");
+            bool num_ok = false;
+            double num_v = 0.0;
+            if (!named_ok && !e.empty()) {
+                char* ep = nullptr;
+                num_v = std::strtod(e.c_str(), &ep);
+                num_ok = (ep && *ep == '\0' && std::isfinite(num_v) && num_v >= 0.0 && num_v <= 0.99);
             }
-            if (e == "none" || e == "off") {
+            if (!named_ok && !num_ok) {
+                return fail("Invalid --effort `" + e + "` (expected none, minimal, low, medium, high, xhigh, max, or 0.0..0.99)");
+            }
+            if (e == "none" || e == "off" || (num_ok && num_v == 0.0)) {
                 cfg.enable_thinking = false;
             }
             cfg.effort = e;
+        } else if ((a == "--temperature" || a == "--temp") && i + 1 < argc) {
+            char* ep = nullptr;
+            float v = std::strtof(argv[++i], &ep);
+            if (!ep || *ep != '\0' || std::isnan(v) || v < 0.0f || v > 2.0f) {
+                return fail("Invalid --temperature (expected 0.0..2.0)");
+            }
+            cfg.default_temperature     = v;
+            cfg.default_temperature_set = true;
+        } else if (a == "--top-p" && i + 1 < argc) {
+            char* ep = nullptr;
+            float v = std::strtof(argv[++i], &ep);
+            if (!ep || *ep != '\0' || std::isnan(v) || v <= 0.0f || v > 1.0f) {
+                return fail("Invalid --top-p (expected (0.0, 1.0])");
+            }
+            cfg.default_top_p     = v;
+            cfg.default_top_p_set = true;
+        } else if (a == "--top-k" && i + 1 < argc) {
+            const char* raw = argv[++i];
+            char* ep = nullptr;
+            unsigned long v = std::strtoul(raw, &ep, 10);
+            if (!raw || raw[0] == '-' || raw[0] == '\0' || !ep || *ep != '\0' || v > 65536UL) {
+                return fail("Invalid --top-k (expected 0 or 1..65536)");
+            }
+            cfg.default_top_k     = static_cast<uint32_t>(v);
+            cfg.default_top_k_set = true;
         } else if (a == "--presence-penalty" && i + 1 < argc) {
             char* ep = nullptr;
             float v = std::strtof(argv[++i], &ep);
@@ -561,6 +635,22 @@ static int parse_serve_cli_args(int argc, char** argv, ServeConfig* out, std::st
                 return fail("Invalid --penalty-window (expected 0 or 8..65536)");
             }
             cfg.default_penalty_window = static_cast<uint32_t>(v);
+        } else if (a == "--penalty-seed-tokens" && i + 1 < argc) {
+            const char* raw = argv[++i];
+            char* ep = nullptr;
+            unsigned long v = std::strtoul(raw, &ep, 10);
+            if (!raw || raw[0] == '-' || raw[0] == '\0' || !ep || *ep != '\0' || (v > 0UL && v < 8UL) || v > 65536UL) {
+                return fail("Invalid --penalty-seed-tokens (expected 0 or 8..65536)");
+            }
+            cfg.default_penalty_seed_tokens = static_cast<uint32_t>(v);
+        } else if (a == "--max-think-tokens" && i + 1 < argc) {
+            const char* raw = argv[++i];
+            char* ep = nullptr;
+            unsigned long v = std::strtoul(raw, &ep, 10);
+            if (!raw || raw[0] == '-' || raw[0] == '\0' || !ep || *ep != '\0' || (v > 0UL && v < 16UL) || v > 524288UL) {
+                return fail("Invalid --max-think-tokens (expected 0 or 16..524288)");
+            }
+            cfg.max_think_tokens = static_cast<uint32_t>(v);
         } else if (a == "--max-tokens" && i + 1 < argc) {
             char* ep = nullptr;
             unsigned long v = std::strtoul(argv[++i], &ep, 10);
@@ -624,6 +714,10 @@ static int parse_serve_cli_args(int argc, char** argv, ServeConfig* out, std::st
         else if (cfg.engine == ServeEngineKind::kGlm53) cfg.effort = "high";
         else if (cfg.engine == ServeEngineKind::kQwen38) cfg.effort = "medium";
         else cfg.effort = "xhigh";
+    }
+    if (cfg.engine == ServeEngineKind::kInkling2) {
+        if (!cfg.default_temperature_set) cfg.default_temperature = 0.85f;
+        if (!cfg.default_top_k_set)       cfg.default_top_k       = 64U;
     }
     if (cfg.max_seq_len == 0U) {
         if (cfg.engine == ServeEngineKind::kInkling2) cfg.max_seq_len = STRATA_INKLING2_DEFAULT_MAX_SEQ_LEN;
@@ -923,9 +1017,11 @@ static bool parse_openai_chat_request(const std::string& body, OpenAIChatRequest
             out->top_p     = [req[@"top_p"] floatValue];
         }
         if ([req[@"top_k"] isKindOfClass:[NSNumber class]]) {
-            out->has_top_k = true;
             const long v = [req[@"top_k"] longValue];
-            out->top_k = (v > 0L) ? static_cast<uint32_t>(v) : 20U;
+            if (v >= 0L) {
+                out->has_top_k = true;
+                out->top_k     = (v == 0L) ? 0U : static_cast<uint32_t>(std::min<long>(v, 65536L));
+            }
         }
         if ([req[@"seed"] isKindOfClass:[NSNumber class]]) {
             out->has_seed = true;
@@ -1161,8 +1257,10 @@ struct PromptPiece {
 
 struct FormattedPromptPieces {
     std::vector<PromptPiece> pieces;
-    size_t                   sys_tools_piece_end = 0U; /* pieces[0..sys_tools_piece_end) = System + Tools */
-    size_t                   pre_think_piece_end = 0U; /* pieces[0..pre_think_piece_end) = up to before `<think>` */
+    size_t                   sys_tools_piece_end   = 0U; /* pieces[0..sys_tools_piece_end) = System + Tools */
+    size_t                   pre_think_piece_end   = 0U; /* pieces[0..pre_think_piece_end) = up to before `<think>` */
+    size_t                   last_asst_piece_begin = 0U; /* piece span of last assistant turn (for cross-turn penalty seeding) */
+    size_t                   last_asst_piece_end   = 0U;
 };
 
 static FormattedPromptPieces format_qwen38_prompt_pieces(
@@ -1274,6 +1372,7 @@ static FormattedPromptPieces format_qwen38_prompt_pieces(
             push_sp("<|im_end|>");
             push_pl("\n");
         } else if (m.role == "assistant") {
+            const size_t asst_pb = out.pieces.size();
             std::string content = srv_trim_ascii(m.content);
             std::string rc      = srv_trim_ascii(m.reasoning_content);
             if (rc.empty()) {
@@ -1313,6 +1412,8 @@ static FormattedPromptPieces format_qwen38_prompt_pieces(
             }
             push_sp("<|im_end|>");
             push_pl("\n");
+            out.last_asst_piece_begin = asst_pb;
+            out.last_asst_piece_end   = out.pieces.size();
         } else if (m.role == "tool") {
             const bool first_in_run = (i == 0U || req.messages[i - 1U].role != "tool");
             const bool last_in_run  = (i + 1U == n_msgs || req.messages[i + 1U].role != "tool");
@@ -1399,6 +1500,7 @@ static FormattedPromptPieces format_glm53_prompt_pieces(
             push_sp("<|user|>");
             push_pl(m.content);
         } else if (m.role == "assistant") {
+            const size_t asst_pb = out.pieces.size();
             std::string content = m.content;
             std::string rc      = m.reasoning_content;
             if (rc.empty()) {
@@ -1428,6 +1530,8 @@ static FormattedPromptPieces format_glm53_prompt_pieces(
                 }
                 push_sp("</tool_call>");
             }
+            out.last_asst_piece_begin = asst_pb;
+            out.last_asst_piece_end   = out.pieces.size();
         } else if (m.role == "tool") {
             if (i > 0U && req.messages[i - 1U].role == "tool") continue; /* handled in group */
             size_t j = i;
@@ -1505,6 +1609,41 @@ static std::string canonicalize_inkling2_args_json(const std::string& args_json)
         }
     }
     return "{}";
+}
+
+/* Counts trailing consecutive assistant turns (ignoring intervening tool-response messages) that emitted the
+ * exact same tool-call signature or identical non-empty text content. Stops at any intervening user/system turn. */
+static uint32_t srv_count_consecutive_dup_assistant_turns(const std::vector<OpenAIMessage>& msgs) {
+    std::string ref_sig;
+    uint32_t    streak = 0U;
+    for (size_t i = msgs.size(); i > 0U; --i) {
+        const OpenAIMessage& m = msgs[i - 1U];
+        if (m.role == "tool") continue;
+        if (m.role != "assistant") break;
+        std::string sig;
+        if (!m.tool_calls.empty()) {
+            sig = "T:";
+            for (const OpenAIToolCall& tc : m.tool_calls) {
+                sig += tc.name;
+                sig += "=";
+                sig += canonicalize_inkling2_args_json(tc.arguments_json);
+                sig += ";";
+            }
+        } else {
+            const std::string c = srv_trim_ascii(m.content);
+            if (!c.empty()) sig = "C:" + c;
+        }
+        if (sig.empty()) break;
+        if (streak == 0U) {
+            ref_sig = std::move(sig);
+            streak  = 1U;
+        } else if (sig == ref_sig) {
+            ++streak;
+        } else {
+            break;
+        }
+    }
+    return streak;
 }
 
 static FormattedPromptPieces format_inkling2_prompt_pieces(
@@ -1618,6 +1757,7 @@ static FormattedPromptPieces format_inkling2_prompt_pieces(
                 }
             }
         } else if (m.role == "assistant") {
+            const size_t asst_pb = out.pieces.size();
             auto push_model_hdr = [&]() {
                 push_sp("<|message_model|>");
                 if (!m.name.empty()) push_pl(m.name);
@@ -1645,6 +1785,8 @@ static FormattedPromptPieces format_inkling2_prompt_pieces(
                 push_sp("<|end_message|>");
             }
             push_sp("<|content_model_end_sampling|>");
+            out.last_asst_piece_begin = asst_pb;
+            out.last_asst_piece_end   = out.pieces.size();
         }
     }
 
@@ -1838,7 +1980,275 @@ static bool parse_single_tool_call_body(
     }
 }
 
-/* Parses Inkling-2 `<|content_invoke_tool_json|>` payload `{"name":"...","args":{...}}`. */
+/* Lightweight JSON repair for Inkling-2 tool payloads containing raw unescaped newlines/tabs inside strings
+ * or trailing commas before `}`/`]`. Only invoked when strict JSON parsing fails. */
+static std::string repair_inkling2_json_payload(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size() + 32U);
+    bool in_str  = false;
+    bool escaped = false;
+    int  braces  = 0;
+    for (size_t i = 0U; i < raw.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (in_str) {
+            if (escaped) {
+                out.push_back(static_cast<char>(c));
+                escaped = false;
+            } else if (c == '\\') {
+                out.push_back('\\');
+                escaped = true;
+            } else if (c == '"') {
+                out.push_back('"');
+                in_str = false;
+            } else if (c == '\n') {
+                out += "\\n";
+            } else if (c == '\r') {
+                out += "\\r";
+            } else if (c == '\t') {
+                out += "\\t";
+            } else if (c < 0x20U) {
+                char ub[8];
+                std::snprintf(ub, sizeof(ub), "\\u%04x", static_cast<unsigned>(c));
+                out += ub;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+            out.push_back('"');
+            continue;
+        }
+        if (c == ',') {
+            size_t j = i + 1U;
+            while (j < raw.size() && std::isspace(static_cast<unsigned char>(raw[j]))) ++j;
+            if (j < raw.size() && (raw[j] == '}' || raw[j] == ']')) {
+                continue;
+            }
+        }
+        if (c == '{') ++braces;
+        else if (c == '}') --braces;
+        out.push_back(static_cast<char>(c));
+    }
+    if (!in_str && braces > 0 && braces <= 2) {
+        out.append(static_cast<size_t>(braces), '}');
+    }
+    return out;
+}
+
+static std::string trim_blank_edges_preserve_indent(const std::string& s) {
+    size_t start = 0U;
+    while (start < s.size()) {
+        size_t nl = s.find('\n', start);
+        size_t end_line = (nl == std::string::npos) ? s.size() : nl;
+        bool all_ws = true;
+        for (size_t i = start; i < end_line; ++i) {
+            if (!std::isspace(static_cast<unsigned char>(s[i]))) { all_ws = false; break; }
+        }
+        if (!all_ws) break;
+        if (nl == std::string::npos) return {};
+        start = nl + 1U;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1U] == '\n' || s[end - 1U] == '\r' || s[end - 1U] == ' ' || s[end - 1U] == '\t')) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+static bool looks_like_orphaned_ink_header(const std::string& raw) {
+    const std::string t = srv_trim_ascii(raw);
+    if (t.empty()) return true;
+    if (t.size() > 40U) return false;
+    for (unsigned char c : t) {
+        const bool ok = std::isalnum(c) || c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool looks_like_code_payload(const std::string& s) {
+    if (s.empty()) return false;
+    static constexpr const char* kStarts[] = {
+        "import ", "from ", "def ", "class ", "async def ", "function ", "const ", "let ", "var ",
+        "#include", "<!DOCTYPE", "<html", "<script", "fn ", "pub ", "package ", "SELECT ", "#!/",
+        "export ", "interface ", "struct ", "template<", "using ", "echo ", "cd ", "mkdir ", "curl ",
+        "python ", "python3 ", "npm ", "git "
+    };
+    const std::string lead = srv_trim_ascii(s);
+    for (const char* p : kStarts) {
+        const size_t n = std::strlen(p);
+        if (lead.size() >= n && lead.compare(0U, n, p) == 0) return true;
+    }
+    if (s.find('\n') != std::string::npos) {
+        if (s.find("def ") != std::string::npos || s.find("import ") != std::string::npos ||
+            s.find("return ") != std::string::npos || s.find("function ") != std::string::npos ||
+            s.find("print(") != std::string::npos || s.find("console.") != std::string::npos ||
+            s.find("=>") != std::string::npos || s.find("::") != std::string::npos ||
+            s.find("->") != std::string::npos || s.find("{\n") != std::string::npos ||
+            s.find(";\n") != std::string::npos || s.find(" = ") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::string infer_ink_fence_lang(const std::string& tool_name, const std::string& path_hint) {
+    if (!path_hint.empty()) {
+        const size_t dot = path_hint.rfind('.');
+        if (dot != std::string::npos && dot + 1U < path_hint.size()) {
+            const std::string ext = srv_lower_ascii(path_hint.substr(dot + 1U));
+            if (ext == "py") return "python";
+            if (ext == "js" || ext == "mjs" || ext == "cjs") return "javascript";
+            if (ext == "ts" || ext == "tsx") return "typescript";
+            if (ext == "jsx") return "jsx";
+            if (ext == "html" || ext == "htm") return "html";
+            if (ext == "css") return "css";
+            if (ext == "sh" || ext == "bash" || ext == "zsh") return "bash";
+            if (ext == "c" || ext == "h") return "c";
+            if (ext == "cpp" || ext == "cc" || ext == "cxx" || ext == "hpp" || ext == "mm" || ext == "metal") return "cpp";
+            if (ext == "rs") return "rust";
+            if (ext == "go") return "go";
+            if (ext == "sql") return "sql";
+            if (ext == "json") return "json";
+            if (ext == "yaml" || ext == "yml") return "yaml";
+            if (ext == "xml") return "xml";
+            if (ext == "md") return "markdown";
+        }
+    }
+    const std::string tn = srv_lower_ascii(srv_trim_ascii(tool_name));
+    if (tn == "python" || tn == "python3" || tn == "py" || tn == "exec_python" || tn == "run_python") return "python";
+    if (tn == "bash" || tn == "sh" || tn == "shell" || tn == "zsh" || tn == "terminal" ||
+        tn == "exec_bash" || tn == "run_shell" || tn == "command") return "bash";
+    if (tn == "javascript" || tn == "js" || tn == "node") return "javascript";
+    if (tn == "typescript" || tn == "ts") return "typescript";
+    if (tn == "html") return "html";
+    if (tn == "css") return "css";
+    if (tn == "sql") return "sql";
+    if (tn == "cpp" || tn == "c++") return "cpp";
+    if (tn == "rust") return "rust";
+    if (tn == "go") return "go";
+    if (tn == "json") return "json";
+    return {};
+}
+
+static std::string format_recovered_ink_block(
+    const std::string& raw_body,
+    const std::string& lang_hint,
+    bool has_prior_content,
+    char prior_last_char,
+    bool force_fence
+) {
+    const std::string body = trim_blank_edges_preserve_indent(raw_body);
+    if (body.empty()) return {};
+    const std::string sep = has_prior_content ? ((prior_last_char == '\n') ? "\n" : "\n\n") : std::string();
+    if (body.find("```") != std::string::npos) {
+        return sep + body;
+    }
+    if (force_fence || !lang_hint.empty() || looks_like_code_payload(body)) {
+        return sep + "```" + lang_hint + "\n" + body + "\n```";
+    }
+    return sep + body;
+}
+
+static std::string extract_code_from_broken_ink_json(const std::string& body) {
+    static constexpr const char* kKeys[] = {
+        "\"code\"", "\"content\"", "\"command\"", "\"cmd\"", "\"script\"", "\"source\"", "\"text\""
+    };
+    const std::string t = trim_blank_edges_preserve_indent(body);
+    if (t.empty()) return {};
+    if (t[0] != '{') return t;
+    for (const char* key : kKeys) {
+        const size_t kp = t.find(key);
+        if (kp == std::string::npos) continue;
+        size_t pos = kp + std::strlen(key);
+        while (pos < t.size() && std::isspace(static_cast<unsigned char>(t[pos]))) ++pos;
+        if (pos >= t.size() || t[pos] != ':') continue;
+        ++pos;
+        while (pos < t.size() && std::isspace(static_cast<unsigned char>(t[pos]))) ++pos;
+        if (pos >= t.size() || t[pos] != '"') continue;
+        ++pos;
+        std::string val;
+        bool esc = false;
+        for (; pos < t.size(); ++pos) {
+            const char c = t[pos];
+            if (esc) {
+                if (c == 'n') val.push_back('\n');
+                else if (c == 'r') val.push_back('\r');
+                else if (c == 't') val.push_back('\t');
+                else val.push_back(c);
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                break;
+            } else {
+                val.push_back(c);
+            }
+        }
+        if (!srv_trim_ascii(val).empty()) return val;
+    }
+    return t;
+}
+
+static std::string salvage_inkling2_tool_as_content(
+    const std::string& raw_body,
+    const ParsedToolCall* parsed_opt,
+    const std::string& hdr_name,
+    bool has_prior_content,
+    char prior_last_char
+) {
+    const std::string eff_name = (parsed_opt && !parsed_opt->name.empty()) ? parsed_opt->name : hdr_name;
+    if (parsed_opt && !parsed_opt->arguments_json.empty()) {
+        @autoreleasepool {
+            NSData* data = [NSData dataWithBytes:parsed_opt->arguments_json.data()
+                                          length:parsed_opt->arguments_json.size()];
+            NSError* err = nil;
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+            if (obj && !err && [obj isKindOfClass:[NSDictionary class]]) {
+                NSDictionary* ad = static_cast<NSDictionary*>(obj);
+                std::string path_hint;
+                for (NSString* pk in @[@"path", @"file_path", @"filename", @"file", @"target"]) {
+                    if ([ad[pk] isKindOfClass:[NSString class]]) {
+                        path_hint = nsstr_to_std(ad[pk]);
+                        if (!path_hint.empty()) break;
+                    }
+                }
+                const std::string lang = infer_ink_fence_lang(eff_name, path_hint);
+                for (NSString* ck in @[@"code", @"content", @"command", @"cmd", @"script", @"source", @"program", @"text", @"body"]) {
+                    if ([ad[ck] isKindOfClass:[NSString class]]) {
+                        const std::string code_str = nsstr_to_std(ad[ck]);
+                        if (!srv_trim_ascii(code_str).empty()) {
+                            return format_recovered_ink_block(code_str, lang, has_prior_content, prior_last_char, true);
+                        }
+                    }
+                }
+                if ([ad count] == 1U) {
+                    id sole = [[ad allValues] firstObject];
+                    if ([sole isKindOfClass:[NSString class]]) {
+                        const std::string sole_str = nsstr_to_std(sole);
+                        if (!srv_trim_ascii(sole_str).empty()) {
+                            return format_recovered_ink_block(sole_str, lang, has_prior_content, prior_last_char, true);
+                        }
+                    }
+                }
+                if ([ad count] > 0U) {
+                    return format_recovered_ink_block(parsed_opt->arguments_json, "json", has_prior_content, prior_last_char, true);
+                }
+            }
+        }
+    }
+    const std::string extracted = extract_code_from_broken_ink_json(raw_body);
+    if (extracted.empty()) return {};
+    const std::string lang = infer_ink_fence_lang(eff_name, {});
+    const bool force_fence = (extracted != trim_blank_edges_preserve_indent(raw_body)) || !lang.empty() ||
+                             looks_like_code_payload(extracted);
+    return format_recovered_ink_block(extracted, lang, has_prior_content, prior_last_char, force_fence);
+}
+
+/* Parses Inkling-2 `<|content_invoke_tool_json|>` payload `{"name":"...","args":{...}}`.
+ * Falls back to lightweight control-char/trailing-comma repair only if strict JSON fails. */
 static bool parse_inkling2_tool_json_body(
     const std::string& body_raw,
     const std::string& fallback_name,
@@ -1851,6 +2261,15 @@ static bool parse_inkling2_tool_json_body(
         NSData* data = [NSData dataWithBytes:body.data() length:body.size()];
         NSError* err = nil;
         id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+        if (!obj || err || ![obj isKindOfClass:[NSDictionary class]]) {
+            const std::string repaired = repair_inkling2_json_payload(body);
+            if (repaired != body) {
+                NSData* rdata = [NSData dataWithBytes:repaired.data() length:repaired.size()];
+                NSError* rerr = nil;
+                obj = [NSJSONSerialization JSONObjectWithData:rdata options:0 error:&rerr];
+                err = rerr;
+            }
+        }
         if (!obj || err || ![obj isKindOfClass:[NSDictionary class]]) return false;
         NSDictionary* d = static_cast<NSDictionary*>(obj);
         std::string name;
@@ -1975,7 +2394,7 @@ public:
         return feed_tool_call(piece);
     }
 
-    DeltaOut finish() {
+    DeltaOut finish(bool allow_salvage = true) {
         DeltaOut d;
         if (inkling2_mode_) {
             if (state_ == State::kInkThinking && !think_buf_.empty()) {
@@ -1988,16 +2407,42 @@ public:
                 content_buf_.clear();
             } else if (state_ == State::kInkToolJson && !tool_buf_.empty()) {
                 ParsedToolCall ptc;
-                if (parse_inkling2_tool_json_body(tool_buf_, ink_last_hdr_name_, next_call_id(), &ptc)) {
+                const bool parsed = parse_inkling2_tool_json_body(tool_buf_, ink_last_hdr_name_, next_call_id(), &ptc);
+                const bool tool_allowed = parsed && tools_enabled_ &&
+                    (schemas_.empty() || schemas_.find(ptc.name) != schemas_.end());
+                if (tool_allowed) {
                     all_tool_calls_.push_back(ptc);
                     d.tool_calls_delta.push_back(std::move(ptc));
+                } else if (allow_salvage) {
+                    const char prev_ch = full_content_.empty() ? '\0' : full_content_.back();
+                    const std::string recovered = salvage_inkling2_tool_as_content(
+                        tool_buf_, parsed ? &ptc : nullptr, ink_last_hdr_name_, !full_content_.empty(), prev_ch);
+                    if (!recovered.empty()) {
+                        d.content_delta += recovered;
+                        full_content_   += recovered;
+                    } else {
+                        aborted_mid_tool_ = true;
+                    }
+                } else {
+                    aborted_mid_tool_ = true;
                 }
+                ink_last_hdr_name_.clear();
                 tool_buf_.clear();
             } else if (state_ == State::kInkHeader && !ink_hdr_buf_.empty()) {
-                if (ink_hdr_buf_.find("<|") == std::string::npos &&
-                    full_reasoning_.empty() && full_content_.empty() && all_tool_calls_.empty()) {
-                    d.content_delta += ink_hdr_buf_;
-                    full_content_   += ink_hdr_buf_;
+                if (allow_salvage) {
+                    static constexpr const char* kTagMsgMod = "<|message_model|>";
+                    std::string rem = ink_hdr_buf_;
+                    const size_t mm = rem.rfind(kTagMsgMod);
+                    if (mm != std::string::npos) rem = rem.substr(mm + std::strlen(kTagMsgMod));
+                    if (rem.find("<|") == std::string::npos && !looks_like_orphaned_ink_header(rem)) {
+                        const char prev_ch = full_content_.empty() ? '\0' : full_content_.back();
+                        const std::string recovered = format_recovered_ink_block(
+                            rem, {}, !full_content_.empty(), prev_ch, false);
+                        if (!recovered.empty()) {
+                            d.content_delta += recovered;
+                            full_content_   += recovered;
+                        }
+                    }
                 }
                 ink_hdr_buf_.clear();
             }
@@ -2024,8 +2469,19 @@ public:
             if (parse_single_tool_call_body(body, schemas_, next_call_id(), &ptc)) {
                 all_tool_calls_.push_back(ptc);
                 d.tool_calls_delta.push_back(std::move(ptc));
+            } else {
+                aborted_mid_tool_ = true;
             }
             tool_buf_.clear();
+        }
+        return d;
+    }
+
+    DeltaOut append_system_notice(const std::string& msg) {
+        DeltaOut d;
+        if (!msg.empty()) {
+            d.content_delta += msg;
+            full_content_   += msg;
         }
         return d;
     }
@@ -2035,6 +2491,7 @@ public:
     const std::vector<ParsedToolCall>& tool_calls() const { return all_tool_calls_; }
     bool                               hit_stop() const { return hit_stop_; }
     bool                               saw_think_end() const { return saw_think_end_; }
+    bool                               aborted_mid_tool() const { return aborted_mid_tool_; }
 
 private:
     enum class State {
@@ -2060,6 +2517,7 @@ private:
         static constexpr const char* kTagMsgMod  = "<|message_model|>";
         static constexpr const char* kTagThink   = "<|content_thinking|>";
         static constexpr const char* kTagText    = "<|content_text|>";
+        static constexpr const char* kTagXml     = "<|content_xml|>";
         static constexpr const char* kTagToolErr = "<|content_tool_error|>";
         static constexpr const char* kTagInvTxt  = "<|content_invoke_tool_text|>";
         static constexpr const char* kTagInvJson = "<|content_invoke_tool_json|>";
@@ -2075,7 +2533,7 @@ private:
                 struct HdrMatch {
                     size_t      pos = std::string::npos;
                     size_t      len = 0U;
-                    int         kind = 0; /* 1=eos, 2=think, 3=content, 4=tool_json, 5=end_msg */
+                    int         kind = 0; /* 1=eos, 2=think, 3=content, 4=tool_json, 5=end_msg, 6=inv_txt_or_xml */
                 };
                 HdrMatch best{};
                 auto check_tag = [&](const char* tag, int kind) {
@@ -2090,7 +2548,8 @@ private:
                 check_tag(kTagThink,   2);
                 check_tag(kTagText,    3);
                 check_tag(kTagToolErr, 3);
-                check_tag(kTagInvTxt,  3);
+                check_tag(kTagXml,     6);
+                check_tag(kTagInvTxt,  6);
                 check_tag(kTagInvJson, 4);
                 check_tag(kTagEndMsg,  5);
 
@@ -2100,18 +2559,39 @@ private:
 
                 const std::string hdr_prefix = ink_hdr_buf_.substr(0U, best.pos);
                 const size_t mm = hdr_prefix.rfind(kTagMsgMod);
-                ink_last_hdr_name_ = srv_trim_ascii(
-                    (mm != std::string::npos) ? hdr_prefix.substr(mm + std::strlen(kTagMsgMod)) : hdr_prefix);
+                const std::string hdr_after_mod =
+                    (mm != std::string::npos) ? hdr_prefix.substr(mm + std::strlen(kTagMsgMod)) : hdr_prefix;
+                ink_last_hdr_name_ = srv_trim_ascii(hdr_after_mod);
                 cur = ink_hdr_buf_.substr(best.pos + best.len);
                 ink_hdr_buf_.clear();
 
-                if (best.kind == 1) {
-                    hit_stop_  = true;
-                    d.hit_stop = true;
-                    return d;
+                if (best.kind == 1 || best.kind == 5) {
+                    /* Kintsugi Form A recovery: Inkling-2 often emits `<|message_model|>\n<code><|end_message|>`
+                     * with no `<|content_text|>` tag; recover non-header payloads into content instead of dropping. */
+                    if (!looks_like_orphaned_ink_header(hdr_after_mod) &&
+                        hdr_after_mod.find("<|") == std::string::npos) {
+                        const char prev_ch = full_content_.empty() ? '\0' : full_content_.back();
+                        const std::string recovered = format_recovered_ink_block(
+                            hdr_after_mod, {}, !full_content_.empty(), prev_ch, false);
+                        if (!recovered.empty()) {
+                            d.content_delta += recovered;
+                            full_content_   += recovered;
+                        }
+                    }
+                    ink_last_hdr_name_.clear();
+                    if (best.kind == 1) {
+                        hit_stop_  = true;
+                        d.hit_stop = true;
+                        return d;
+                    }
+                    state_ = State::kInkHeader;
                 } else if (best.kind == 2) {
                     state_ = State::kInkThinking;
-                } else if (best.kind == 3) {
+                } else if (best.kind == 3 || best.kind == 6) {
+                    if (best.kind == 6 && !full_content_.empty() && full_content_.back() != '\n') {
+                        d.content_delta += "\n\n";
+                        full_content_   += "\n\n";
+                    }
                     state_ = State::kInkContent;
                 } else if (best.kind == 4) {
                     tool_buf_.clear();
@@ -2226,9 +2706,21 @@ private:
                     const size_t pos = eos_first ? p_eos : p_end;
                     const std::string body = tool_buf_.substr(0U, pos);
                     ParsedToolCall ptc;
-                    if (parse_inkling2_tool_json_body(body, ink_last_hdr_name_, next_call_id(), &ptc)) {
+                    const bool parsed = parse_inkling2_tool_json_body(body, ink_last_hdr_name_, next_call_id(), &ptc);
+                    const bool tool_allowed = parsed && tools_enabled_ &&
+                        (schemas_.empty() || schemas_.find(ptc.name) != schemas_.end());
+                    if (tool_allowed) {
                         all_tool_calls_.push_back(ptc);
                         d.tool_calls_delta.push_back(std::move(ptc));
+                    } else {
+                        /* Kintsugi Form B / broken-JSON recovery: never drop code from undeclared or malformed tool blocks. */
+                        const char prev_ch = full_content_.empty() ? '\0' : full_content_.back();
+                        const std::string recovered = salvage_inkling2_tool_as_content(
+                            body, parsed ? &ptc : nullptr, ink_last_hdr_name_, !full_content_.empty(), prev_ch);
+                        if (!recovered.empty()) {
+                            d.content_delta += recovered;
+                            full_content_   += recovered;
+                        }
                     }
                     ink_last_hdr_name_.clear();
                     if (eos_first) {
@@ -2355,6 +2847,7 @@ private:
     bool                     strip_leading_ws_ = false;
     bool                     saw_think_end_    = false;
     bool                     hit_stop_         = false;
+    bool                     aborted_mid_tool_ = false;
     ToolParamSchemas         schemas_;
     std::vector<std::string> stop_seqs_;
     uint64_t                 req_id_           = 0ULL;
@@ -2382,6 +2875,7 @@ struct ServeSamplingSpec {
     float    frequency_penalty  = 0.0f;
     float    repetition_penalty = 1.0f;
     uint32_t penalty_window     = 0U;
+    bool     mask_tool_invoke   = false;
 };
 
 struct ServeStreamDecoder {
@@ -2396,6 +2890,34 @@ struct ServeBatchItem {
     bool              use_alt_wo     = false;
     ServeSamplingSpec sampling{};
     uint32_t          next_token_out = 0U;
+};
+
+struct ServeSpecBatchItem {
+    void*             slot            = nullptr;
+    uint32_t          token_id        = 0U;
+    uint32_t          max_draft_k     = 0U;
+    uint32_t          max_emit_tokens = 0U;
+    bool              use_alt_wo      = false;
+    bool              stop_on_eos     = true;
+    ServeSamplingSpec sampling{};
+    uint32_t          emitted_tokens[kServeMaxSpecDraftK + 2U]{};
+    uint32_t          num_emitted     = 0U;
+    uint32_t          num_accepted    = 0U;
+    uint32_t          num_drafted     = 0U;
+};
+
+static constexpr uint32_t kServeMaxPrefillBatchItems      = 16U;
+static constexpr uint32_t kServeMaxColdBatchPromptLen     = 512U;
+static constexpr uint32_t kServeMaxColdBatchTotalTokens   = 4096U;
+static constexpr uint32_t kServeChunkedPrefillTriggerToks = 1024U;
+static constexpr uint32_t kServeChunkedPrefillChunkToks   = 1024U;
+
+struct ServePrefillBatchItem {
+    void*             slot            = nullptr;
+    const uint32_t*   token_ids       = nullptr;
+    uint32_t          num_tokens      = 0U;
+    ServeSamplingSpec sampling{};
+    uint32_t          first_token_out = 0U;
 };
 
 class IServeBackend {
@@ -2413,6 +2935,10 @@ public:
     virtual uint32_t    frspec_shortlist_size() const { return 0U; }
     virtual bool        tree_spec_enabled() const { return false; }
     virtual bool        bitplane_head_enabled() const { return false; }
+    virtual bool        has_dflash2() const { return false; }
+    virtual bool        vcap_enabled() const { return false; }
+    virtual bool        dflash2_bv_enabled() const { return false; }
+    virtual double      dflash2_mapped_mib() const { return 0.0; }
     virtual bool        has_vision() const { return false; }
     virtual bool        vision_metal_cache_hit() const { return false; }
     virtual double      vision_pso_load_ms() const { return 0.0; }
@@ -2450,6 +2976,7 @@ public:
 
     virtual void reset() = 0;
     virtual void penalties_reset() {}
+    virtual void penalties_record(const uint32_t* /*toks*/, uint32_t /*n*/) {}
     virtual int  prefill(const uint32_t* ids, uint32_t n, const ServeSamplingSpec& sp, uint32_t* next_tok) = 0;
     virtual int  prefill_with_images(
         const uint32_t* ids,
@@ -2476,8 +3003,15 @@ public:
     virtual size_t   slot_memory_bytes() const { return 0U; }
     virtual uint32_t slot_seq_pos(void* /*s*/) const { return seq_pos(); }
     virtual bool     slot_mtp_synced(void* /*s*/) const { return false; }
+    virtual bool     slot_dflash2_synced(void* /*s*/) const { return false; }
+    virtual bool     spec_batch_supported() const { return false; }
+    virtual bool     prefill_batch_supported() const { return false; }
     virtual double   base_model_gib() const { return 0.0; }
+    virtual int      prefill_batch(ServePrefillBatchItem* /*items*/, uint32_t /*n*/) { return -1; }
     virtual int      decode_batch(ServeBatchItem* /*items*/, uint32_t /*n*/) { return -1; }
+    virtual int      spec_decode_batch(ServeSpecBatchItem* /*items*/, uint32_t /*n*/) { return -1; }
+    virtual void     set_vcap(bool /*enable*/) {}
+    virtual void     reset_vcap() {}
 };
 
 class FlashServeBackend final : public IServeBackend {
@@ -2579,6 +3113,9 @@ public:
     }
     void reset() override { strata_qwen_flash_gpu_reset(eng_); }
     void penalties_reset() override { strata_qwen_flash_gpu_penalties_reset(eng_); }
+    void penalties_record(const uint32_t* toks, uint32_t n) override {
+        if (toks && n > 0U) strata_qwen_flash_gpu_penalties_record(eng_, toks, n);
+    }
     int prefill(const uint32_t* ids, uint32_t n, const ServeSamplingSpec& sp, uint32_t* next_tok) override {
         StrataQwenFlashSamplingParams p{};
         p.greedy             = sp.greedy;
@@ -2750,6 +3287,9 @@ public:
     }
     void reset() override { strata_glm53_gpu_reset(eng_); }
     void penalties_reset() override { strata_glm53_gpu_penalties_reset(eng_); }
+    void penalties_record(const uint32_t* toks, uint32_t n) override {
+        if (toks && n > 0U) strata_glm53_gpu_penalties_record(eng_, toks, n);
+    }
     int prefill(const uint32_t* ids, uint32_t n, const ServeSamplingSpec& sp, uint32_t* next_tok) override {
         StrataGlm53SamplingParams p{};
         p.greedy             = sp.greedy;
@@ -2939,13 +3479,32 @@ public:
         }
         bundle_loaded_ = true;
         const uint32_t req_seq = std::min<uint32_t>(cfg.max_seq_len, STRATA_INKLING2_MAX_SEQ_LEN_CAP);
-        eng_ = strata_inkling2_gpu_create_ex(&bdl_, req_seq, cfg.kv_dtype);
+        std::string resolved_df2_path;
+        if (!cfg.no_dflash2) {
+            if (!cfg.dflash2_path.empty()) {
+                resolved_df2_path = cfg.dflash2_path;
+            } else {
+                char df2_buf[512] = {};
+                if (strata_dflash2_resolve_path(cfg.bundle_dir.c_str(), df2_buf, sizeof(df2_buf)) == 1) {
+                    resolved_df2_path = df2_buf;
+                } else if (cfg.dflash2_explicit) {
+                    std::fprintf(stderr, "[serve] ERROR: --dflash2 requested but `%s` not found\n", STRATA_DFLASH2_FILENAME);
+                    return false;
+                }
+            }
+        }
+        eng_ = strata_inkling2_gpu_create_v2(
+            &bdl_, req_seq, cfg.kv_dtype, resolved_df2_path.empty() ? nullptr : resolved_df2_path.c_str());
         if (!eng_) return false;
         if (cfg.int8_prefill_set) strata_inkling2_gpu_set_int8_prefill(eng_, cfg.int8_prefill);
         strata_inkling2_gpu_set_adaptive_k(eng_, cfg.adaptive_k && cfg.draft_k > 0U);
         strata_inkling2_gpu_set_frspec(eng_, cfg.frspec);
         strata_inkling2_gpu_set_beam_tree(eng_, cfg.tree_spec);
         strata_inkling2_gpu_set_bitplane_head(eng_, cfg.bitplane_head);
+        if (strata_inkling2_gpu_has_dflash2(eng_)) {
+            if (cfg.vcap_set)       strata_inkling2_gpu_set_vcap(eng_, cfg.vcap);
+            if (cfg.dflash2_bv_set) strata_inkling2_gpu_set_dflash2_bv(eng_, cfg.dflash2_bv);
+        }
         if (cfg.no_refusal) {
             if (strata_inkling2_gpu_load_alt_wo_bundle(eng_, cfg.no_refusal_bundle_dir.c_str()) != 0) {
                 std::fprintf(stderr,
@@ -3006,7 +3565,7 @@ public:
             uint32_t nt1 = 0U, nt2 = 0U;
             (void)strata_inkling2_gpu_prefill(eng_, warm_ids, 8U, &greedy, &nt1, nullptr);
             (void)strata_inkling2_gpu_decode_step(eng_, nt1, &greedy, &nt2, nullptr);
-            if (info_.mtp_enabled && bdl_.hdr.mtp.enabled) {
+            if (info_.dflash2_enabled != 0U || (info_.mtp_enabled && bdl_.hdr.mtp.enabled)) {
                 uint32_t em[STRATA_INKLING2_MAX_SPEC_DRAFT_K + 2U] = {};
                 uint32_t ne = 0U, na = 0U;
                 (void)strata_inkling2_gpu_spec_decode_step(
@@ -3019,7 +3578,11 @@ public:
         strata_inkling2_stream_decoder_init(&sdec_);
         return true;
     }
-    const char* engine_name() const override { return "Inkling-2-Mini (26B Looped NVFP4/MXFP8 + 3L DSpark MTP)"; }
+    const char* engine_name() const override {
+        return (info_.dflash2_enabled != 0U)
+            ? "Inkling-2-Mini (26B Looped NVFP4/MXFP8 + 5L DFlash2 + VCAP + Exact BV)"
+            : "Inkling-2-Mini (26B Looped NVFP4/MXFP8 + 3L DSpark MTP)";
+    }
     const char* device_name() const override { return info_.device_name; }
     bool        is_glm53() const override { return false; }
     bool        is_inkling2() const override { return true; }
@@ -3034,6 +3597,12 @@ public:
     }
     bool        tree_spec_enabled() const override { return eng_ && strata_inkling2_gpu_get_beam_tree(eng_); }
     bool        bitplane_head_enabled() const override { return eng_ && strata_inkling2_gpu_get_bitplane_head(eng_); }
+    bool        has_dflash2() const override { return eng_ && strata_inkling2_gpu_has_dflash2(eng_); }
+    bool        vcap_enabled() const override { return has_dflash2() && strata_inkling2_gpu_get_vcap(eng_); }
+    bool        dflash2_bv_enabled() const override { return has_dflash2() && strata_inkling2_gpu_get_dflash2_bv(eng_); }
+    double      dflash2_mapped_mib() const override {
+        return has_dflash2() ? (static_cast<double>(info_.dflash2_mapped_bytes) / (1024.0 * 1024.0)) : 0.0;
+    }
     bool        has_vision() const override { return vision_eng_ != nullptr && vision_info_.ready != 0U; }
     bool        vision_metal_cache_hit() const override { return has_vision() && vision_info_.metal_cache_hit != 0U; }
     double      vision_pso_load_ms() const override { return has_vision() ? vision_info_.pso_load_ms : 0.0; }
@@ -3047,7 +3616,9 @@ public:
     double      alt_variant_mib() const override {
         return eng_ ? (static_cast<double>(strata_inkling2_gpu_alt_wo_bytes(eng_)) / (1024.0 * 1024.0)) : 0.0;
     }
-    bool        has_mtp() const override { return info_.mtp_enabled && bdl_.hdr.mtp.enabled != 0U; }
+    bool        has_mtp() const override {
+        return (info_.dflash2_enabled != 0U) || (info_.mtp_enabled && bdl_.hdr.mtp.enabled != 0U);
+    }
     uint32_t    max_draft_k() const override { return STRATA_INKLING2_MAX_SPEC_DRAFT_K; }
     uint32_t    max_seq_len() const override { return info_.max_seq_len; }
     uint32_t    seq_pos() const override { return strata_inkling2_gpu_seq_pos(eng_); }
@@ -3144,6 +3715,9 @@ public:
     }
     void reset() override { strata_inkling2_gpu_reset(eng_); }
     void penalties_reset() override { strata_inkling2_gpu_penalties_reset(eng_); }
+    void penalties_record(const uint32_t* toks, uint32_t n) override {
+        if (toks && n > 0U) strata_inkling2_gpu_penalties_record(eng_, toks, n);
+    }
     int prefill(const uint32_t* ids, uint32_t n, const ServeSamplingSpec& sp, uint32_t* next_tok) override {
         return prefill_with_images(ids, n, nullptr, 0U, sp, next_tok);
     }
@@ -3163,8 +3737,9 @@ public:
         p.rng_seed           = sp.rng_seed;
         p.presence_penalty   = sp.presence_penalty;
         p.frequency_penalty  = sp.frequency_penalty;
-        p.repetition_penalty = sp.repetition_penalty;
-        p.penalty_window     = sp.penalty_window;
+        p.repetition_penalty      = sp.repetition_penalty;
+        p.penalty_window          = sp.penalty_window;
+        p.mask_tool_invoke_tokens = sp.mask_tool_invoke;
         @autoreleasepool {
             if (spans && num_spans > 0U) {
                 return strata_inkling2_gpu_prefill_with_images(eng_, ids, n, spans, num_spans, &p, next_tok, nullptr);
@@ -3175,15 +3750,16 @@ public:
     int decode_step(uint32_t pending, uint32_t draft_k, const ServeSamplingSpec& sp,
                     uint32_t* emitted, uint32_t* n_emitted) override {
         StrataInkling2SamplingParams p{};
-        p.greedy             = sp.greedy;
-        p.temperature        = sp.temperature;
-        p.top_k              = sp.top_k;
-        p.top_p              = sp.top_p;
-        p.rng_seed           = sp.rng_seed;
-        p.presence_penalty   = sp.presence_penalty;
-        p.frequency_penalty  = sp.frequency_penalty;
-        p.repetition_penalty = sp.repetition_penalty;
-        p.penalty_window     = sp.penalty_window;
+        p.greedy                  = sp.greedy;
+        p.temperature             = sp.temperature;
+        p.top_k                   = sp.top_k;
+        p.top_p                   = sp.top_p;
+        p.rng_seed                = sp.rng_seed;
+        p.presence_penalty        = sp.presence_penalty;
+        p.frequency_penalty       = sp.frequency_penalty;
+        p.repetition_penalty      = sp.repetition_penalty;
+        p.penalty_window          = sp.penalty_window;
+        p.mask_tool_invoke_tokens = sp.mask_tool_invoke;
         @autoreleasepool {
             if (draft_k == 0U || !has_mtp()) {
                 uint32_t nxt = 0U;
@@ -3212,14 +3788,108 @@ public:
     bool     slot_mtp_synced(void* s) const override {
         return s ? strata_inkling2_slot_mtp_synced(static_cast<const StrataInkling2ContextSlot*>(s)) : false;
     }
+    bool     slot_dflash2_synced(void* s) const override {
+        return s ? strata_inkling2_slot_dflash2_synced(static_cast<const StrataInkling2ContextSlot*>(s)) : false;
+    }
+    bool     spec_batch_supported() const override { return has_dflash2(); }
+    bool     prefill_batch_supported() const override { return eng_ != nullptr; }
+    int      prefill_batch(ServePrefillBatchItem* items, uint32_t n) override {
+        if (!eng_ || !items || n == 0U || n > kServeMaxPrefillBatchItems) return -1;
+        StrataInkling2SamplingParams   sp_arr[kServeMaxPrefillBatchItems];
+        StrataInkling2PrefillBatchItem pi_arr[kServeMaxPrefillBatchItems];
+        for (uint32_t i = 0U; i < n; ++i) {
+            const ServeSamplingSpec& s = items[i].sampling;
+            StrataInkling2SamplingParams& p = sp_arr[i];
+            p = StrataInkling2SamplingParams{};
+            p.greedy                  = s.greedy;
+            p.temperature             = s.temperature;
+            p.top_k                   = s.top_k;
+            p.top_p                   = s.top_p;
+            p.rng_seed                = s.rng_seed;
+            p.presence_penalty        = s.presence_penalty;
+            p.frequency_penalty       = s.frequency_penalty;
+            p.repetition_penalty      = s.repetition_penalty;
+            p.penalty_window          = s.penalty_window;
+            p.mask_tool_invoke_tokens = s.mask_tool_invoke;
+
+            StrataInkling2PrefillBatchItem& pi = pi_arr[i];
+            pi = StrataInkling2PrefillBatchItem{};
+            pi.slot            = static_cast<StrataInkling2ContextSlot*>(items[i].slot);
+            pi.token_ids       = items[i].token_ids;
+            pi.num_tokens      = items[i].num_tokens;
+            pi.sampling        = &sp_arr[i];
+            pi.first_token_out = 0U;
+        }
+        int rc = 0;
+        @autoreleasepool {
+            rc = strata_inkling2_gpu_prefill_batch(eng_, pi_arr, n);
+        }
+        if (rc == 0) {
+            for (uint32_t i = 0U; i < n; ++i) {
+                items[i].first_token_out = pi_arr[i].first_token_out;
+            }
+        }
+        return rc;
+    }
     double   base_model_gib() const override {
         if (!eng_) return 0.0;
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
         const uint64_t alt_b  = strata_inkling2_gpu_alt_wo_bytes(eng_);
-        const uint64_t base_b = info_.uma_mapped_bytes + info_.workspace_bytes +
+        const uint64_t base_b = info_.uma_mapped_bytes + info_.dflash2_mapped_bytes + info_.workspace_bytes +
                                 info_.swa_kv_bytes_allocated + info_.global_kv_bytes_allocated +
-                                info_.sconv_state_bytes + alt_b;
+                                info_.sconv_state_bytes + info_.dflash2_kv_ring_bytes_per_slot + alt_b;
         return static_cast<double>(base_b) / kGiB;
+    }
+    void     set_vcap(bool enable) override {
+        if (eng_) strata_inkling2_gpu_set_vcap(eng_, enable);
+    }
+    void     reset_vcap() override {
+        if (eng_) strata_inkling2_gpu_reset_vcap(eng_);
+    }
+    int      spec_decode_batch(ServeSpecBatchItem* items, uint32_t n) override {
+        if (!eng_ || !items || n == 0U || n > STRATA_DFLASH2_VCAP_MAX_STREAMS || !has_dflash2()) return -1;
+        StrataInkling2SamplingParams sp_arr[STRATA_DFLASH2_VCAP_MAX_STREAMS];
+        StrataInkling2SpecBatchItem  si_arr[STRATA_DFLASH2_VCAP_MAX_STREAMS];
+        for (uint32_t i = 0U; i < n; ++i) {
+            const ServeSamplingSpec& s = items[i].sampling;
+            StrataInkling2SamplingParams& p = sp_arr[i];
+            p = StrataInkling2SamplingParams{};
+            p.greedy             = s.greedy;
+            p.temperature        = s.temperature;
+            p.top_k              = s.top_k;
+            p.top_p              = s.top_p;
+            p.rng_seed           = s.rng_seed;
+            p.presence_penalty   = s.presence_penalty;
+            p.frequency_penalty  = s.frequency_penalty;
+            p.repetition_penalty      = s.repetition_penalty;
+            p.penalty_window          = s.penalty_window;
+            p.mask_tool_invoke_tokens = s.mask_tool_invoke;
+
+            StrataInkling2SpecBatchItem& si = si_arr[i];
+            si = StrataInkling2SpecBatchItem{};
+            si.slot            = static_cast<StrataInkling2ContextSlot*>(items[i].slot);
+            si.token_id        = items[i].token_id;
+            si.max_draft_k     = items[i].max_draft_k;
+            si.max_emit_tokens = items[i].max_emit_tokens;
+            si.use_alt_wo      = items[i].use_alt_wo;
+            si.stop_on_eos     = items[i].stop_on_eos;
+            si.sampling        = &sp_arr[i];
+        }
+        int rc = 0;
+        @autoreleasepool {
+            rc = strata_inkling2_gpu_spec_decode_batch(eng_, si_arr, n);
+        }
+        if (rc == 0) {
+            for (uint32_t i = 0U; i < n; ++i) {
+                items[i].num_emitted  = si_arr[i].num_emitted;
+                items[i].num_accepted = si_arr[i].num_accepted;
+                items[i].num_drafted  = si_arr[i].num_drafted;
+                for (uint32_t k = 0U; k < si_arr[i].num_emitted; ++k) {
+                    items[i].emitted_tokens[k] = si_arr[i].emitted_tokens[k];
+                }
+            }
+        }
+        return rc;
     }
     int      decode_batch(ServeBatchItem* items, uint32_t n) override {
         if (!eng_ || !items || n == 0U || n > STRATA_INKLING2_MAX_BATCH_SIZE) return -1;
@@ -3236,8 +3906,9 @@ public:
             p.rng_seed           = s.rng_seed;
             p.presence_penalty   = s.presence_penalty;
             p.frequency_penalty  = s.frequency_penalty;
-            p.repetition_penalty = s.repetition_penalty;
-            p.penalty_window     = s.penalty_window;
+            p.repetition_penalty      = s.repetition_penalty;
+            p.penalty_window          = s.penalty_window;
+            p.mask_tool_invoke_tokens = s.mask_tool_invoke;
 
             StrataInkling2BatchItem& bi = bi_arr[i];
             bi = StrataInkling2BatchItem{};
@@ -3277,17 +3948,24 @@ static bool encode_prompt_pieces(
     std::vector<uint32_t>* prompt_ids,
     size_t* sys_end_out,
     size_t* pre_think_end_out,
-    std::vector<std::pair<uint32_t, int>>* image_locs_out = nullptr
+    std::vector<std::pair<uint32_t, int>>* image_locs_out = nullptr,
+    std::pair<size_t, size_t>* last_asst_span_out = nullptr
 ) {
     if (!backend || !prompt_ids) return false;
     prompt_ids->clear();
     if (image_locs_out) image_locs_out->clear();
     size_t sys_end       = 0U;
     size_t pre_think_end = 0U;
+    size_t asst_beg      = 0U;
+    size_t asst_end      = 0U;
+    const bool track_asst = (fp.last_asst_piece_end > fp.last_asst_piece_begin &&
+                             fp.last_asst_piece_end <= fp.pieces.size());
     std::vector<uint32_t> tmp;
     for (size_t pi = 0U; pi < fp.pieces.size(); ++pi) {
         if (pi == fp.sys_tools_piece_end) sys_end = prompt_ids->size();
         if (pi == fp.pre_think_piece_end) pre_think_end = prompt_ids->size();
+        if (track_asst && pi == fp.last_asst_piece_begin) asst_beg = prompt_ids->size();
+        if (track_asst && pi == fp.last_asst_piece_end)   asst_end = prompt_ids->size();
         if (fp.pieces[pi].image_index >= 0) {
             if (image_locs_out) {
                 image_locs_out->push_back({static_cast<uint32_t>(prompt_ids->size()), fp.pieces[pi].image_index});
@@ -3302,9 +3980,40 @@ static bool encode_prompt_pieces(
     }
     if (fp.sys_tools_piece_end == fp.pieces.size()) sys_end = prompt_ids->size();
     if (fp.pre_think_piece_end == fp.pieces.size()) pre_think_end = prompt_ids->size();
+    if (track_asst && fp.last_asst_piece_end == fp.pieces.size()) asst_end = prompt_ids->size();
     if (sys_end_out) *sys_end_out = sys_end;
     if (pre_think_end_out) *pre_think_end_out = pre_think_end;
+    if (last_asst_span_out) *last_asst_span_out = track_asst ? std::make_pair(asst_beg, asst_end) : std::make_pair(size_t{0U}, size_t{0U});
     return !prompt_ids->empty();
+}
+
+/* Extracts up to `max_seed_toks` trailing non-control lexical tokens from the previous assistant turn so
+ * cross-turn penalty seeding discourages verbatim turn copying without ever penalizing EOS/header control tokens. */
+static void srv_extract_penalty_seed_ids(
+    const IServeBackend* backend,
+    const std::vector<uint32_t>& prompt_ids,
+    std::pair<size_t, size_t> last_asst_span,
+    uint32_t max_seed_toks,
+    std::vector<uint32_t>* out
+) {
+    if (!out) return;
+    out->clear();
+    if (!backend || max_seed_toks == 0U || last_asst_span.second <= last_asst_span.first ||
+        last_asst_span.second > prompt_ids.size()) {
+        return;
+    }
+    const bool     is_ink    = backend->is_inkling2();
+    const uint32_t think_end = backend->token_think_end();
+    const size_t   beg       = last_asst_span.first;
+    const size_t   end       = last_asst_span.second;
+    out->reserve(std::min<size_t>(end - beg, max_seed_toks));
+    for (size_t i = end; i > beg && out->size() < max_seed_toks; --i) {
+        const uint32_t tok = prompt_ids[i - 1U];
+        if (backend->is_eos(tok) || tok == think_end) continue;
+        if (is_ink && tok >= STRATA_INKLING2_TOKEN_ENDOFTEXT) continue;
+        out->push_back(tok);
+    }
+    std::reverse(out->begin(), out->end());
 }
 
 /* Multi-Checkpoint + Dual-Slot KV/Recurrent Prefix Cache Manager */
@@ -3329,6 +4038,8 @@ public:
     }
 
     ~ServePrefixCache() {
+        if (cp_alt_sys_.handle) backend_->checkpoint_destroy(cp_alt_sys_.handle);
+        if (cp_alt_turn_.handle) backend_->checkpoint_destroy(cp_alt_turn_.handle);
         if (cp_sys_.handle) backend_->checkpoint_destroy(cp_sys_.handle);
         for (auto& c : cp_turns_) {
             if (c.handle) backend_->checkpoint_destroy(c.handle);
@@ -3340,6 +4051,7 @@ public:
 
     struct PrepareResult {
         bool     used_scratch   = false;
+        bool     used_alt_cache = false;
         size_t   cached_tokens  = 0U;
         size_t   prefill_tokens = 0U;
         uint32_t first_tok      = 0U;
@@ -3353,9 +4065,11 @@ public:
         std::vector<uint32_t>* prompt_ids,
         size_t* sys_end_out,
         size_t* pre_think_end_out,
-        std::vector<std::pair<uint32_t, int>>* image_locs_out = nullptr
+        std::vector<std::pair<uint32_t, int>>* image_locs_out = nullptr,
+        std::pair<size_t, size_t>* last_asst_span_out = nullptr
     ) const {
-        return encode_prompt_pieces(backend_, fp, prompt_ids, sys_end_out, pre_think_end_out, image_locs_out);
+        return encode_prompt_pieces(
+            backend_, fp, prompt_ids, sys_end_out, pre_think_end_out, image_locs_out, last_asst_span_out);
     }
 
     /* Prepares the optimal slot (primary append / checkpoint rewind / scratch side-slot) and prefills ONLY the delta! */
@@ -3367,10 +4081,18 @@ public:
         const ServeSamplingSpec& samp,
         bool force_scratch = false,
         const std::vector<StrataInkling2ImageSpan>* image_spans = nullptr,
-        const std::vector<uint64_t>* prefix_keys = nullptr
+        const std::vector<uint64_t>* prefix_keys = nullptr,
+        const std::vector<uint32_t>* penalty_seed_ids = nullptr
     ) {
         PrepareResult res{};
         const auto t0 = SteadyClock::now();
+        auto apply_penalties_for_final = [&]() {
+            backend_->penalties_reset();
+            if (penalty_seed_ids && !penalty_seed_ids->empty()) {
+                backend_->penalties_record(
+                    penalty_seed_ids->data(), static_cast<uint32_t>(penalty_seed_ids->size()));
+            }
+        };
 
         const StrataInkling2ImageSpan* spans_ptr =
             (image_spans && !image_spans->empty()) ? image_spans->data() : nullptr;
@@ -3388,19 +4110,151 @@ public:
         }
         const std::vector<uint64_t>& keys = *keys_ptr;
 
+        auto lcp_len = [](const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) -> size_t {
+            const size_t lim = std::min(a.size(), b.size());
+            size_t k = 0U;
+            while (k < lim && a[k] == b[k]) ++k;
+            return k;
+        };
+
         /* 0. Forced isolation (e.g. `--no-refusal` alt-wo overlay): run cleanly on `scratch_slot_`
-         *    without ever mutating or polluting the stock `primary_slot_` KV cache or checkpoints. */
+         *    without ever mutating or polluting the stock `primary_slot_` KV cache or checkpoints.
+         *    Maintains dedicated alt-only checkpoints (`cp_alt_sys_`, `cp_alt_turn_`) on `scratch_slot_`
+         *    so consecutive multi-turn `--no-refusal` sessions reuse prefix KV even when thinking is stripped. */
         if (force_scratch) {
             if (scratch_slot_) {
                 res.used_scratch = true;
                 backend_->slot_bind(scratch_slot_);
-                backend_->reset();
-                res.rc = backend_->prefill_with_images(
-                    prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()),
-                    spans_ptr, num_spans, samp, &res.first_tok);
-                res.cached_tokens  = 0U;
-                res.prefill_tokens = prompt_ids.size();
-                res.prefill_ms     = srv_elapsed_ms(t0, SteadyClock::now());
+                if (!cp_alt_sys_.handle)  cp_alt_sys_.handle  = backend_->checkpoint_create();
+                if (!cp_alt_turn_.handle) cp_alt_turn_.handle = backend_->checkpoint_create();
+
+                size_t pos_done = 0U;
+                if (scratch_is_alt_) {
+                    const size_t live_lcp = lcp_len(scratch_keys_, keys);
+                    const bool   live_exact = (live_lcp == scratch_keys_.size() && live_lcp > 0U &&
+                                               live_lcp < keys.size() && backend_->seq_pos() == scratch_keys_.size());
+                    int    best_cp     = -2; /* -2=none, -1=cp_alt_sys_, 0=cp_alt_turn_ */
+                    size_t best_cp_len = 0U;
+                    auto consider_alt_cp = [&](int id, const CkptEntry& cp) {
+                        if (!cp.valid || !cp.handle || cp.keys.empty() || cp.keys.size() >= keys.size()) return;
+                        if (lcp_len(cp.keys, keys) == cp.keys.size() && cp.keys.size() > best_cp_len) {
+                            best_cp     = id;
+                            best_cp_len = cp.keys.size();
+                        }
+                    };
+                    consider_alt_cp(-1, cp_alt_sys_);
+                    consider_alt_cp(0,  cp_alt_turn_);
+
+                    if (live_exact && live_lcp >= best_cp_len) {
+                        pos_done = scratch_keys_.size();
+                    } else if (best_cp != -2) {
+                        const CkptEntry& cp = (best_cp == -1) ? cp_alt_sys_ : cp_alt_turn_;
+                        if (backend_->checkpoint_restore(cp.handle) == 0 && backend_->seq_pos() == cp.keys.size()) {
+                            scratch_keys_ = cp.keys;
+                            pos_done      = cp.keys.size();
+                        } else {
+                            backend_->reset();
+                            scratch_keys_.clear();
+                            pos_done = 0U;
+                        }
+                    } else {
+                        backend_->reset();
+                        scratch_keys_.clear();
+                        pos_done = 0U;
+                    }
+                } else {
+                    backend_->reset();
+                    invalidate_alt_cache();
+                    pos_done = 0U;
+                }
+
+                if (pos_done > 0U && spans_ptr) {
+                    for (uint32_t si = 0U; si < num_spans; ++si) {
+                        const StrataInkling2ImageSpan& sp = spans_ptr[si];
+                        if (sp.token_offset < pos_done && pos_done < sp.token_offset + sp.num_tokens) {
+                            backend_->reset();
+                            scratch_keys_.clear();
+                            pos_done = 0U;
+                            break;
+                        }
+                    }
+                }
+                invalidate_alt_checkpoints_after(pos_done);
+                scratch_is_alt_   = true;
+                res.cached_tokens = pos_done;
+
+                ServeSamplingSpec dummy_sp{};
+                dummy_sp.greedy = true;
+                auto prefill_alt_range = [&](size_t target_end, bool is_final) -> int {
+                    if (target_end <= pos_done) return 0;
+                    const uint32_t cnt = static_cast<uint32_t>(target_end - pos_done);
+                    std::vector<StrataInkling2ImageSpan> sub_spans;
+                    if (spans_ptr) {
+                        for (uint32_t si = 0U; si < num_spans; ++si) {
+                            const StrataInkling2ImageSpan& sp = spans_ptr[si];
+                            if (sp.token_offset >= pos_done && sp.token_offset + sp.num_tokens <= target_end) {
+                                StrataInkling2ImageSpan adj = sp;
+                                adj.token_offset = static_cast<uint32_t>(sp.token_offset - pos_done);
+                                sub_spans.push_back(adj);
+                            }
+                        }
+                    }
+                    uint32_t tok_out = 0U;
+                    if (is_final) {
+                        apply_penalties_for_final();
+                    } else {
+                        backend_->penalties_reset();
+                    }
+                    const int rc = backend_->prefill_with_images(
+                        prompt_ids.data() + pos_done, cnt,
+                        sub_spans.empty() ? nullptr : sub_spans.data(),
+                        static_cast<uint32_t>(sub_spans.size()),
+                        is_final ? samp : dummy_sp, &tok_out);
+                    if (rc != 0) return rc;
+                    scratch_keys_.insert(scratch_keys_.end(), keys.begin() + static_cast<ptrdiff_t>(pos_done),
+                                         keys.begin() + static_cast<ptrdiff_t>(target_end));
+                    pos_done = target_end;
+                    res.prefill_tokens += cnt;
+                    if (is_final) res.first_tok = tok_out;
+                    return 0;
+                };
+
+                if (sys_end >= 64U && sys_end < prompt_ids.size() && pos_done < sys_end) {
+                    res.rc = prefill_alt_range(sys_end, false);
+                    if (res.rc != 0) {
+                        invalidate_alt_cache();
+                        res.prefill_ms = srv_elapsed_ms(t0, SteadyClock::now());
+                        return res;
+                    }
+                    if (cp_alt_sys_.handle && backend_->checkpoint_save(cp_alt_sys_.handle) == 0) {
+                        cp_alt_sys_.keys  = scratch_keys_;
+                        cp_alt_sys_.valid = true;
+                    }
+                }
+                if (pre_think_end > pos_done && pre_think_end < prompt_ids.size()) {
+                    res.rc = prefill_alt_range(pre_think_end, false);
+                    if (res.rc != 0) {
+                        invalidate_alt_cache();
+                        res.prefill_ms = srv_elapsed_ms(t0, SteadyClock::now());
+                        return res;
+                    }
+                    if (cp_alt_turn_.handle && backend_->checkpoint_save(cp_alt_turn_.handle) == 0) {
+                        cp_alt_turn_.keys  = scratch_keys_;
+                        cp_alt_turn_.valid = true;
+                    }
+                }
+                res.rc = prefill_alt_range(prompt_ids.size(), true);
+                if (res.rc == 0) {
+                    if (pre_think_end == prompt_ids.size() && cp_alt_turn_.handle &&
+                        backend_->checkpoint_save(cp_alt_turn_.handle) == 0) {
+                        cp_alt_turn_.keys  = scratch_keys_;
+                        cp_alt_turn_.valid = true;
+                    }
+                    res.used_alt_cache = true;
+                } else {
+                    invalidate_alt_cache();
+                }
+                res.prefill_ms = srv_elapsed_ms(t0, SteadyClock::now());
                 return res;
             }
             /* Slot-less fallback: invalidate primary cache so stock & alt KV states never mix. */
@@ -3408,6 +4262,7 @@ public:
             slot0_keys_.clear();
             invalidate_checkpoints_after(0U);
             sync_metrics();
+            apply_penalties_for_final();
             res.rc = backend_->prefill_with_images(
                 prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()),
                 spans_ptr, num_spans, samp, &res.first_tok);
@@ -3416,13 +4271,6 @@ public:
             res.prefill_ms     = srv_elapsed_ms(t0, SteadyClock::now());
             return res;
         }
-
-        auto lcp_len = [](const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) -> size_t {
-            const size_t lim = std::min(a.size(), b.size());
-            size_t k = 0U;
-            while (k < lim && a[k] == b[k]) ++k;
-            return k;
-        };
 
         /* 1. Check longest reusable prefix on Slot 0 (either live tail append or a saved GPU checkpoint) */
         const size_t live_lcp = lcp_len(slot0_keys_, keys);
@@ -3447,8 +4295,10 @@ public:
         if (scratch_slot_ && !tools_on && best_reuse < 64U && slot0_keys_.size() >= 256U &&
             prompt_ids.size() < slot0_keys_.size() && prompt_ids.size() <= 2048U) {
             res.used_scratch = true;
+            invalidate_alt_cache();
             backend_->slot_bind(scratch_slot_);
             backend_->reset();
+            apply_penalties_for_final();
             res.rc = backend_->prefill_with_images(
                 prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()),
                 spans_ptr, num_spans, samp, &res.first_tok);
@@ -3516,6 +4366,11 @@ public:
                 }
             }
             uint32_t tok_out = 0U;
+            if (is_final) {
+                apply_penalties_for_final();
+            } else {
+                backend_->penalties_reset();
+            }
             const int rc = backend_->prefill_with_images(
                 prompt_ids.data() + pos_done, cnt,
                 sub_spans.empty() ? nullptr : sub_spans.data(),
@@ -3569,6 +4424,16 @@ public:
         sync_metrics();
     }
 
+    /* Records tokens actually inserted into `scratch_slot_` during alt (`--no-refusal`) decode_step. */
+    void record_scratch_decode_inserted(uint32_t pending_tok, const uint32_t* emitted, uint32_t pos_before, uint32_t pos_after) {
+        if (!scratch_is_alt_ || pos_after <= pos_before) return;
+        const uint32_t inserted = pos_after - pos_before;
+        scratch_keys_.push_back(static_cast<uint64_t>(pending_tok));
+        for (uint32_t i = 0U; i + 1U < inserted; ++i) {
+            scratch_keys_.push_back(static_cast<uint64_t>(emitted[i]));
+        }
+    }
+
     void finish_request(bool used_scratch) {
         if (used_scratch && backend_->slots_supported()) {
             backend_->slot_bind(primary_slot_);
@@ -3612,12 +4477,33 @@ private:
         }
     }
 
+    void invalidate_alt_checkpoints_after(size_t valid_len) {
+        if (cp_alt_sys_.valid && cp_alt_sys_.keys.size() > valid_len) {
+            cp_alt_sys_.valid = false;
+            cp_alt_sys_.keys.clear();
+        }
+        if (cp_alt_turn_.valid && cp_alt_turn_.keys.size() > valid_len) {
+            cp_alt_turn_.valid = false;
+            cp_alt_turn_.keys.clear();
+        }
+    }
+
+    void invalidate_alt_cache() {
+        scratch_keys_.clear();
+        scratch_is_alt_ = false;
+        invalidate_alt_checkpoints_after(0U);
+    }
+
     IServeBackend*        backend_        = nullptr;
     void*                 primary_slot_   = nullptr;
     void*                 scratch_slot_   = nullptr;
     std::vector<uint64_t> slot0_keys_;
+    std::vector<uint64_t> scratch_keys_;
+    bool                  scratch_is_alt_ = false;
     CkptEntry             cp_sys_{};
     CkptEntry             cp_turns_[kTurnCkptCap]{};
+    CkptEntry             cp_alt_sys_{};
+    CkptEntry             cp_alt_turn_{};
     size_t                turn_cp_cursor_ = 0U;
     std::atomic<size_t>   primary_cached_tokens_atomic_{0U};
     std::atomic<size_t>   sys_ckpt_tokens_atomic_{0U};
@@ -3954,39 +4840,146 @@ struct EncodedServeImage {
 };
 
 struct ServeRepetitionGuard {
-    enum : uint32_t { kRingSize = 2048U, kMaxPeriod = 48U };
-    uint32_t ring[kRingSize]            = {};
-    uint32_t tripped_tokens[kMaxPeriod] = {};
-    size_t   count                      = 0U;
-    uint32_t tripped_period             = 0U;
-    uint32_t tripped_repeats            = 0U;
+    enum : uint32_t {
+        kRingSize    = 4096U,
+        kMaxPeriod   = 48U,
+        kBlockLen    = 32U,
+        kLongBlk     = 64U,
+        kVeryLongBlk = 320U,
+        kHtSize      = 4096U
+    };
+    struct BlockEntry {
+        uint64_t hash     = 0ULL;
+        uint32_t last_end = 0U;
+        uint16_t hits32   = 0U;
+        uint16_t hits64   = 0U;
+    };
 
-    bool push_and_check(uint32_t tok) {
+    uint32_t   ring[kRingSize]            = {};
+    uint32_t   tripped_tokens[kMaxPeriod] = {};
+    BlockEntry ht[kHtSize]                = {};
+    size_t     count                      = 0U;
+    uint32_t   tripped_period             = 0U;
+    uint32_t   tripped_repeats            = 0U;
+    uint32_t   tripped_snippet_len        = 0U;
+    bool       tripped_in_thinking        = false;
+
+    void reset_after_think_close() {
+        std::memset(ht, 0, sizeof(ht));
+        count               = 0U;
+        tripped_period      = 0U;
+        tripped_repeats     = 0U;
+        tripped_snippet_len = 0U;
+        tripped_in_thinking = false;
+    }
+
+    bool ring_span_eq(size_t end_a, size_t end_b, uint32_t len) const {
+        if (end_a < len || end_b < len) return false;
+        if (end_a >= end_b && (end_a - end_b) > (kRingSize - len)) return false;
+        if (end_b > end_a && (end_b - end_a) > (kRingSize - len)) return false;
+        for (uint32_t i = 0U; i < len; ++i) {
+            const uint32_t ta = ring[(end_a - 1U - i) & (kRingSize - 1U)];
+            const uint32_t tb = ring[(end_b - 1U - i) & (kRingSize - 1U)];
+            if (ta != tb) return false;
+        }
+        return true;
+    }
+
+    bool push_and_check(uint32_t tok, bool in_thinking = false) {
         ring[count & (kRingSize - 1U)] = tok;
         ++count;
-        if (count < 144U) return false;
-        const size_t avail = std::min<size_t>(count, kRingSize);
-        const uint32_t last = tok;
-        for (uint32_t p = 1U; p <= kMaxPeriod; ++p) {
-            const uint32_t req_reps = std::max<uint32_t>(24U, (144U + p - 1U) / p);
-            const size_t   need     = static_cast<size_t>(req_reps) * p;
-            if (avail < need) continue;
-            if (ring[(count - 1U - p) & (kRingSize - 1U)] != last) continue;
-            bool match = true;
-            const size_t check_len = need - p;
-            for (size_t i = 0U; i < check_len; ++i) {
-                const uint32_t a = ring[(count - 1U - i) & (kRingSize - 1U)];
-                const uint32_t b = ring[(count - 1U - i - p) & (kRingSize - 1U)];
-                if (a != b) { match = false; break; }
-            }
-            if (match) {
-                tripped_period  = p;
-                tripped_repeats = req_reps;
-                for (uint32_t i = 0U; i < p; ++i) {
-                    tripped_tokens[i] = ring[(count - p + i) & (kRingSize - 1U)];
+
+        /* 1. Fast exact short-period detector (`p = 1..48`) */
+        if (count >= 144U) {
+            const size_t avail = std::min<size_t>(count, kRingSize);
+            const uint32_t last = tok;
+            for (uint32_t p = 1U; p <= kMaxPeriod; ++p) {
+                const uint32_t req_reps = std::max<uint32_t>(24U, (144U + p - 1U) / p);
+                const size_t   need     = static_cast<size_t>(req_reps) * p;
+                if (avail < need) continue;
+                if (ring[(count - 1U - p) & (kRingSize - 1U)] != last) continue;
+                bool match = true;
+                const size_t check_len = need - p;
+                for (size_t i = 0U; i < check_len; ++i) {
+                    const uint32_t a = ring[(count - 1U - i) & (kRingSize - 1U)];
+                    const uint32_t b = ring[(count - 1U - i - p) & (kRingSize - 1U)];
+                    if (a != b) { match = false; break; }
                 }
-                return true;
+                if (match) {
+                    tripped_period      = p;
+                    tripped_repeats     = req_reps;
+                    tripped_snippet_len = p;
+                    tripped_in_thinking = in_thinking;
+                    for (uint32_t i = 0U; i < p; ++i) {
+                        tripped_tokens[i] = ring[(count - p + i) & (kRingSize - 1U)];
+                    }
+                    return true;
+                }
             }
+        }
+
+        /* 2. Exact-verified long-period block repeat detector (catches 49..3900-token reasoning & prose cycles) */
+        if (count >= kBlockLen) {
+            uint64_t h = 14695981039346656037ULL;
+            for (uint32_t i = 0U; i < kBlockLen; ++i) {
+                const uint32_t t = ring[(count - kBlockLen + i) & (kRingSize - 1U)];
+                h ^= static_cast<uint64_t>(t);
+                h *= 1099511628211ULL;
+            }
+            if (h == 0ULL) h = 1ULL;
+            const uint32_t mask = kHtSize - 1U;
+            const uint32_t base = static_cast<uint32_t>((h ^ (h >> 32U)) & mask);
+            int empty_slot  = -1;
+            int oldest_slot = static_cast<int>(base);
+            uint32_t oldest_end = UINT32_MAX;
+            for (uint32_t probe = 0U; probe < 8U; ++probe) {
+                const uint32_t idx = (base + probe) & mask;
+                BlockEntry& e = ht[idx];
+                if (e.hash == 0ULL) {
+                    if (empty_slot < 0) empty_slot = static_cast<int>(idx);
+                    break;
+                }
+                if (e.last_end < oldest_end) {
+                    oldest_end  = e.last_end;
+                    oldest_slot = static_cast<int>(idx);
+                }
+                if (e.hash == h && e.last_end <= count && (count - e.last_end) <= (kRingSize - kBlockLen)) {
+                    if (ring_span_eq(count, e.last_end, kBlockLen)) {
+                        if (count >= static_cast<size_t>(e.last_end) + kBlockLen) {
+                            const uint32_t period = static_cast<uint32_t>(count - e.last_end);
+                            const bool match64 = (count >= kLongBlk && period >= kLongBlk &&
+                                                  (count - e.last_end) <= (kRingSize - kLongBlk) &&
+                                                  ring_span_eq(count, e.last_end, kLongBlk));
+                            const bool match320 = (match64 && count >= kVeryLongBlk && period >= kVeryLongBlk &&
+                                                   (count - e.last_end) <= (kRingSize - kVeryLongBlk) &&
+                                                   ring_span_eq(count, e.last_end, kVeryLongBlk));
+                            if (e.hits32 < 65535U) ++e.hits32;
+                            if (match64 && e.hits64 < 65535U) ++e.hits64;
+                            e.last_end = static_cast<uint32_t>(count);
+
+                            /* Thinking: 3rd exact occurrence of 32-tok span (2 repeats).
+                             * Content:  2nd exact occurrence of 320-tok verbatim span, OR 3rd of 64-tok, OR 4th of 32-tok. */
+                            const bool trip_think = in_thinking && (e.hits32 >= 2U);
+                            const bool trip_body  = !in_thinking && (match320 || e.hits64 >= 2U || e.hits32 >= 3U);
+                            if (trip_think || trip_body) {
+                                tripped_period      = period;
+                                tripped_repeats     = (!in_thinking && match320 && e.hits64 < 2U && e.hits32 < 3U)
+                                    ? 2U
+                                    : (static_cast<uint32_t>((!in_thinking && e.hits64 >= 2U) ? e.hits64 : e.hits32) + 1U);
+                                tripped_snippet_len = kBlockLen;
+                                tripped_in_thinking = in_thinking;
+                                for (uint32_t i = 0U; i < kBlockLen; ++i) {
+                                    tripped_tokens[i] = ring[(count - kBlockLen + i) & (kRingSize - 1U)];
+                                }
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+            const uint32_t ins = (empty_slot >= 0) ? static_cast<uint32_t>(empty_slot) : static_cast<uint32_t>(oldest_slot);
+            ht[ins] = BlockEntry{h, static_cast<uint32_t>(count), 0U, 0U};
         }
         return false;
     }
@@ -4204,9 +5197,11 @@ private:
         size_t                               pre_think_end   = 0U;
         std::vector<EncodedServeImage>       encoded_images;
         std::vector<StrataInkling2ImageSpan> image_spans;
+        std::vector<uint32_t>                penalty_seed_ids;
         ServeSamplingSpec                    samp{};
         uint32_t                             target_toks     = 0U;
         uint32_t                             eff_draft_k     = 0U;
+        uint32_t                             max_think_toks  = 0U;
 
         std::mutex                           mtx;
         std::condition_variable              cv;
@@ -4222,45 +5217,147 @@ private:
         std::atomic<bool>                    cancelled{false};
 
         /* Scheduler-private runtime state */
-        int                                  slot_idx        = -1;
-        uint32_t                             pending_tok     = 0U;
-        uint32_t                             gen_count       = 0U;
+        int                                  slot_idx          = -1;
+        uint32_t                             pending_tok       = 0U;
+        uint32_t                             gen_count         = 0U;
+        bool                                 in_thinking       = false;
+        uint32_t                             think_toks        = 0U;
+        bool                                 force_close_think = false;
+        bool                                 forced_think_closed = false;
         ServeRepetitionGuard                 rep_guard{};
+    };
+
+    struct ChunkedPrefillJob {
+        std::shared_ptr<BatchJob> job;
+        SteadyClock::time_point   t0{};
+        size_t                    pos_done              = 0U;
+        size_t                    cached_toks           = 0U;
+        size_t                    prefill_toks          = 0U;
+        bool                      save_sys_ckpt_pending = false;
     };
 
     void warm_batch_pipelines_locked() {
         if (batch_slots_.size() < 2U) return;
         ServeSamplingSpec ws{};
         ws.greedy = true;
-        const uint32_t w0[4] = {1U, 2U, 3U, 4U};
-        const uint32_t w1[4] = {5U, 6U, 7U, 8U};
-        uint32_t t0 = 0U, t1 = 0U;
-        backend_->slot_bind(batch_slots_[0].gpu_slot);
-        backend_->reset();
-        backend_->penalties_reset();
-        (void)backend_->prefill(w0, 4U, ws, &t0);
-        backend_->slot_bind(batch_slots_[1].gpu_slot);
-        backend_->reset();
-        backend_->penalties_reset();
-        (void)backend_->prefill(w1, 4U, ws, &t1);
+        ServeSamplingSpec ws_sparse{};
+        ws_sparse.greedy           = false;
+        ws_sparse.temperature      = 0.7f;
+        ws_sparse.top_k            = 20U;
+        ws_sparse.top_p            = 0.95f;
+        ws_sparse.presence_penalty = 0.2f;
+        ws_sparse.rng_seed         = 0x12345678ULL;
+        ServeSamplingSpec ws_full{};
+        ws_full.greedy      = false;
+        ws_full.temperature = 1.0f;
+        ws_full.top_k       = 0U;
+        ws_full.top_p       = 1.0f;
+        ws_full.rng_seed    = 0x87654321ULL;
+
+        const uint32_t n_warm = backend_->spec_batch_supported()
+            ? std::min<uint32_t>(static_cast<uint32_t>(batch_slots_.size()), 8U)
+            : 2U;
+        uint32_t warm_toks[STRATA_DFLASH2_VCAP_MAX_STREAMS]{};
+        uint32_t w_long[128]{};
+        for (uint32_t i = 0U; i < 128U; ++i) w_long[i] = 10U + (i % 64U);
+        for (uint32_t s = 0U; s < n_warm; ++s) {
+            backend_->slot_bind(batch_slots_[s].gpu_slot);
+            backend_->reset();
+            backend_->penalties_reset();
+            if (s == 0U && backend_->spec_batch_supported()) {
+                // Touch >=128-tok prefill NAX + DFlash2 tap ingest workspaces before steady MajFlt baseline
+                (void)backend_->prefill(w_long, 128U, ws, &warm_toks[s]);
+            } else {
+                const uint32_t ws_ids[4] = {1U + s * 4U, 2U + s * 4U, 3U + s * 4U, 4U + s * 4U};
+                (void)backend_->prefill(ws_ids, 4U, ws, &warm_toks[s]);
+            }
+        }
+
+        if (backend_->spec_batch_supported()) {
+            // Temporarily disable VCAP during warmup so full M = n_warm*8 (up to 64) allocates & touches all workspaces
+            const bool prev_vcap = backend_->vcap_enabled();
+            backend_->set_vcap(false);
+
+            // 1. Solo stochastic Exact BV (sparse + full-vocab) warmup
+            ServeSpecBatchItem solo{};
+            solo.slot            = batch_slots_[0].gpu_slot;
+            solo.token_id        = warm_toks[0];
+            solo.max_draft_k     = STRATA_DFLASH2_MAX_DRAFT_K;
+            solo.max_emit_tokens = 0U;
+            solo.use_alt_wo      = false;
+            solo.stop_on_eos     = true;
+            solo.sampling        = ws_sparse;
+            (void)backend_->spec_decode_batch(&solo, 1U);
+            if (solo.num_emitted > 0U) warm_toks[0] = solo.emitted_tokens[solo.num_emitted - 1U];
+
+            solo.token_id = warm_toks[0];
+            solo.sampling = ws_full;
+            (void)backend_->spec_decode_batch(&solo, 1U);
+            if (solo.num_emitted > 0U) warm_toks[0] = solo.emitted_tokens[solo.num_emitted - 1U];
+
+            // 2. Batched stochastic Exact BV + Metal 4.1 NAX ragged verify + 64-row logits/sample workspace warmup
+            ServeSpecBatchItem si[STRATA_DFLASH2_VCAP_MAX_STREAMS]{};
+            for (uint32_t s = 0U; s < n_warm; ++s) {
+                si[s].slot            = batch_slots_[s].gpu_slot;
+                si[s].token_id        = warm_toks[s];
+                si[s].max_draft_k     = STRATA_DFLASH2_MAX_DRAFT_K;
+                si[s].max_emit_tokens = 0U;
+                si[s].use_alt_wo      = false;
+                si[s].stop_on_eos     = true;
+                si[s].sampling        = (s % 2U == 0U) ? ws_sparse : ws_full;
+            }
+            (void)backend_->spec_decode_batch(si, n_warm);
+            for (uint32_t s = 0U; s < n_warm; ++s) {
+                if (si[s].num_emitted > 0U) warm_toks[s] = si[s].emitted_tokens[si[s].num_emitted - 1U];
+            }
+
+            // 3. Batched exact-SIMT greedy warmup
+            for (uint32_t s = 0U; s < 2U; ++s) {
+                si[s].token_id = warm_toks[s];
+                si[s].sampling = ws;
+            }
+            (void)backend_->spec_decode_batch(si, 2U);
+            for (uint32_t s = 0U; s < 2U; ++s) {
+                if (si[s].num_emitted > 0U) warm_toks[s] = si[s].emitted_tokens[si[s].num_emitted - 1U];
+            }
+            backend_->set_vcap(prev_vcap);
+        }
 
         ServeBatchItem bi[2];
         bi[0].slot       = batch_slots_[0].gpu_slot;
-        bi[0].token_id   = t0;
+        bi[0].token_id   = warm_toks[0];
         bi[0].use_alt_wo = false;
         bi[0].sampling   = ws;
         bi[1].slot       = batch_slots_[1].gpu_slot;
-        bi[1].token_id   = t1;
+        bi[1].token_id   = warm_toks[1];
         bi[1].use_alt_wo = false;
         bi[1].sampling   = ws;
         (void)backend_->decode_batch(bi, 2U);
 
-        backend_->slot_bind(batch_slots_[0].gpu_slot);
-        backend_->reset();
-        backend_->penalties_reset();
-        backend_->slot_bind(batch_slots_[1].gpu_slot);
-        backend_->reset();
-        backend_->penalties_reset();
+        for (uint32_t s = 0U; s < n_warm; ++s) {
+            backend_->slot_bind(batch_slots_[s].gpu_slot);
+            backend_->reset();
+            backend_->penalties_reset();
+        }
+        if (backend_->prefill_batch_supported() && batch_slots_.size() >= 2U) {
+            const uint32_t wb_short[4] = {11U, 12U, 13U, 14U};
+            ServePrefillBatchItem pbi[2]{};
+            pbi[0].slot       = batch_slots_[0].gpu_slot;
+            pbi[0].token_ids  = w_long;
+            pbi[0].num_tokens = 64U;
+            pbi[0].sampling   = ws;
+            pbi[1].slot       = batch_slots_[1].gpu_slot;
+            pbi[1].token_ids  = wb_short;
+            pbi[1].num_tokens = 4U;
+            pbi[1].sampling   = ws;
+            (void)backend_->prefill_batch(pbi, 2U);
+            for (uint32_t s = 0U; s < 2U; ++s) {
+                backend_->slot_bind(batch_slots_[s].gpu_slot);
+                backend_->reset();
+                backend_->penalties_reset();
+            }
+        }
+        backend_->reset_vcap();
         backend_->slot_bind(nullptr);
         sched_bound_slot_   = nullptr;
         sched_alt_wo_known_ = false;
@@ -4277,14 +5374,17 @@ private:
         const size_t sc_toks   = batch_mode_
             ? batch_sys_ckpt_tokens_.load()
             : (prefix_cache_ ? prefix_cache_->sys_ckpt_tokens() : 0U);
-        char buf[2048];
+        char buf[2400];
         std::snprintf(buf, sizeof(buf),
                       "{\"status\":\"ok\",\"model\":\"%s\",\"no_refusal\":%s,\"alt_model\":\"%s\",\"alt_wo_mib\":%.2f,"
                       "\"engine\":\"%s\",\"kv_cache\":\"%s\",\"max_seq_len\":%u,"
                       "\"prefill\":\"%s\",\"int8_prefill\":%s,\"frspec\":%s,\"frspec_shortlist\":%u,"
                       "\"adaptive_k\":%s,\"tree_spec\":%s,\"bitplane_head\":%s,\"vision\":%s,"
+                      "\"dflash2\":%s,\"vcap\":%s,\"dflash2_bv\":%s,\"dflash2_mib\":%.2f,\"slot_mib\":%.2f,"
                       "\"metal_cache\":\"%s\",\"pso_load_ms\":%.1f,"
                       "\"max_batch\":%u,\"active_batch\":%u,"
+                      "\"default_temperature\":%.2f,\"default_top_p\":%.2f,\"default_top_k\":%u,"
+                      "\"max_think_tokens\":%u,\"penalty_seed_tokens\":%u,"
                       "\"prefix_cache_tokens\":%zu,\"sys_ckpt_tokens\":%zu,\"total_uma_gib\":%.2f,\"steady_majflt\":%ld}",
                       json_escape_str(cfg_.served_model_name).c_str(),
                       has_alt ? "true" : "false",
@@ -4301,10 +5401,20 @@ private:
                       backend_->tree_spec_enabled() ? "true" : "false",
                       backend_->bitplane_head_enabled() ? "true" : "false",
                       backend_->has_vision() ? "true" : "false",
+                      backend_->has_dflash2() ? "true" : "false",
+                      backend_->vcap_enabled() ? "true" : "false",
+                      backend_->dflash2_bv_enabled() ? "true" : "false",
+                      backend_->dflash2_mapped_mib(),
+                      static_cast<double>(backend_->slot_memory_bytes()) / (1024.0 * 1024.0),
                       backend_->metal_cache_hit() ? "HIT" : "MISS",
                       backend_->pso_load_ms(),
                       effective_max_batch(),
                       active_batch_.load(),
+                      cfg_.default_temperature,
+                      cfg_.default_top_p,
+                      cfg_.default_top_k,
+                      cfg_.max_think_tokens,
+                      cfg_.default_penalty_seed_tokens,
                       pc_toks,
                       sc_toks,
                       m.total_uma_gib,
@@ -4343,6 +5453,12 @@ private:
     }
 
     void handle_chat_completions(int fd, const std::string& body) {
+        struct ChatClientGuard {
+            std::atomic<uint32_t>& ctr;
+            explicit ChatClientGuard(std::atomic<uint32_t>& c) : ctr(c) { ctr.fetch_add(1U, std::memory_order_relaxed); }
+            ~ChatClientGuard() { ctr.fetch_sub(1U, std::memory_order_relaxed); }
+        } chat_client_guard(active_chat_clients_);
+
         OpenAIChatRequest creq;
         std::string perr;
         if (!parse_openai_chat_request(body, &creq, &perr)) {
@@ -4376,15 +5492,33 @@ private:
         const bool tools_on = !creq.tools.empty() && creq.tool_choice != "none";
 
         ServeSamplingSpec samp{};
-        samp.temperature        = creq.has_temperature ? creq.temperature : 0.6f;
+        samp.temperature        = creq.has_temperature ? creq.temperature : cfg_.default_temperature;
         samp.greedy             = (samp.temperature <= 1e-6f);
-        samp.top_p              = creq.has_top_p ? creq.top_p : 0.95f;
-        samp.top_k              = creq.has_top_k ? creq.top_k : 20U;
+        samp.top_p              = creq.has_top_p ? creq.top_p : cfg_.default_top_p;
+        samp.top_k              = creq.has_top_k ? creq.top_k : cfg_.default_top_k;
         samp.rng_seed           = creq.has_seed ? creq.seed : srv_splitmix64(42ULL + req_id * 1009ULL);
         samp.presence_penalty   = creq.has_presence_penalty ? creq.presence_penalty : cfg_.default_presence_penalty;
         samp.frequency_penalty  = creq.has_frequency_penalty ? creq.frequency_penalty : cfg_.default_frequency_penalty;
         samp.repetition_penalty = creq.has_repetition_penalty ? creq.repetition_penalty : cfg_.default_repetition_penalty;
         samp.penalty_window     = creq.has_penalty_window ? creq.penalty_window : cfg_.default_penalty_window;
+        samp.mask_tool_invoke   = backend_->is_inkling2() && !tools_on;
+
+        /* Multi-turn duplicate assistant tool-call / content loop detector: when >= 2 consecutive trailing
+         * assistant turns are identical (e.g. an agent repeating the exact same shell command), escalate
+         * penalties/temperature (non-greedy only) and seed pen_hist with the prior assistant turn's tokens. */
+        const uint32_t dup_asst_streak = srv_count_consecutive_dup_assistant_turns(creq.messages);
+        uint32_t eff_penalty_seed_toks = cfg_.default_penalty_seed_tokens;
+        if (dup_asst_streak >= 2U && !samp.greedy) {
+            const uint32_t extra = std::min<uint32_t>(dup_asst_streak - 1U, 3U);
+            samp.penalty_window    = std::max<uint32_t>(samp.penalty_window, 2048U);
+            samp.presence_penalty  = std::max<float>(samp.presence_penalty, (dup_asst_streak >= 3U) ? 1.4f : 1.0f);
+            samp.frequency_penalty = std::max<float>(samp.frequency_penalty, (dup_asst_streak >= 3U) ? 0.40f : 0.25f);
+            samp.temperature       = std::min<float>(1.2f, std::max<float>(samp.temperature, 0.6f) + 0.15f * static_cast<float>(extra));
+            eff_penalty_seed_toks  = std::max<uint32_t>(eff_penalty_seed_toks, 1024U);
+        }
+        if (eff_penalty_seed_toks > 0U && samp.penalty_window > 0U && eff_penalty_seed_toks > samp.penalty_window) {
+            eff_penalty_seed_toks = samp.penalty_window;
+        }
 
         const uint32_t max_toks = creq.has_max_tokens ? creq.max_tokens : cfg_.default_max_tokens;
         const uint32_t eff_draft_k = backend_->has_mtp()
@@ -4419,7 +5553,8 @@ private:
         if (batch_mode_) {
             handle_chat_completions_batched(
                 fd, creq, req_id, cmpl_id, model_out, ts, wants_alt,
-                use_think, eff, eff_tag, tools_on, samp, max_toks, eff_draft_k, req_has_images);
+                use_think, eff, eff_tag, tools_on, samp, max_toks, eff_draft_k, req_has_images,
+                eff_penalty_seed_toks, dup_asst_streak);
             return;
         }
 
@@ -4490,8 +5625,10 @@ private:
         std::vector<uint32_t> prompt_ids;
         std::vector<std::pair<uint32_t, int>> image_locs;
         size_t sys_end = 0U, pre_think_end = 0U;
+        std::pair<size_t, size_t> last_asst_span{0U, 0U};
         if (!prefix_cache_->encode_pieces(fp, &prompt_ids, &sys_end, &pre_think_end,
-                                          req_has_images ? &image_locs : nullptr)) {
+                                          req_has_images ? &image_locs : nullptr,
+                                          (eff_penalty_seed_toks > 0U) ? &last_asst_span : nullptr)) {
             send_error_json(fd, 500, "Internal Server Error", "Failed to tokenize chat prompt", "server_error");
             return;
         }
@@ -4500,6 +5637,19 @@ private:
                             "Prompt length (" + std::to_string(prompt_ids.size()) + " tokens) exceeds max_seq_len (" +
                             std::to_string(backend_->max_seq_len()) + ")", "context_length_exceeded");
             return;
+        }
+
+        std::vector<uint32_t> penalty_seed_ids;
+        if (eff_penalty_seed_toks > 0U) {
+            srv_extract_penalty_seed_ids(backend_, prompt_ids, last_asst_span, eff_penalty_seed_toks, &penalty_seed_ids);
+        }
+        if (dup_asst_streak >= 2U && !samp.greedy) {
+            std::fprintf(stderr,
+                         "[serve #%llu] detected %u consecutive duplicate assistant turns -> escalating "
+                         "temp=%.2f pres=%.2f freq=%.2f win=%u seed=%zu\n",
+                         static_cast<unsigned long long>(req_id), dup_asst_streak,
+                         samp.temperature, samp.presence_penalty, samp.frequency_penalty,
+                         samp.penalty_window, penalty_seed_ids.size());
         }
 
         std::vector<StrataInkling2ImageSpan> image_spans;
@@ -4530,12 +5680,12 @@ private:
             }
         }
 
-        backend_->penalties_reset();
         const ServePrefixCache::PrepareResult prep =
             prefix_cache_->prepare_and_prefill(
                 prompt_ids, sys_end, pre_think_end, tools_on, samp, wants_alt,
                 image_spans.empty() ? nullptr : &image_spans,
-                prefix_keys.empty() ? nullptr : &prefix_keys);
+                prefix_keys.empty() ? nullptr : &prefix_keys,
+                penalty_seed_ids.empty() ? nullptr : &penalty_seed_ids);
         if (prep.rc != 0) {
             prefix_cache_->finish_request(prep.used_scratch);
             send_error_json(fd, 500, "Internal Server Error", "GPU prefill failed (rc=" + std::to_string(prep.rc) + ")", "server_error");
@@ -4595,24 +5745,32 @@ private:
 
         backend_->stream_reset();
         ServeRepetitionGuard rep_guard{};
-        uint32_t completion_toks = 0U;
-        bool     hit_eos         = false;
-        bool     hit_rep_loop    = false;
-        bool     client_aborted  = !stream_ok;
-        const uint32_t target_toks = (max_toks == 0U) ? backend_->max_seq_len() : max_toks;
+        uint32_t completion_toks     = 0U;
+        uint32_t think_toks          = 0U;
+        bool     in_thinking         = !backend_->is_inkling2() && use_think;
+        bool     force_close_think   = false;
+        bool     forced_think_closed = false;
+        bool     think_loop_tripped  = false;
+        bool     hit_eos             = false;
+        bool     hit_rep_loop        = false;
+        bool     client_aborted      = !stream_ok;
+        const uint32_t target_toks   = (max_toks == 0U) ? backend_->max_seq_len() : max_toks;
+        const uint32_t think_budget  = cfg_.max_think_tokens;
 
-        auto process_token = [&](uint32_t tok) {
+        auto process_token = [&](uint32_t tok, bool check_rep = true) {
             if (backend_->is_eos(tok)) {
                 hit_eos = true;
                 return;
             }
             ++completion_toks;
+            track_thinking_token(tok, &in_thinking, &think_toks);
             if (backend_->is_inkling2()) {
                 const char* tag = nullptr;
                 switch (tok) {
                     case STRATA_INKLING2_TOKEN_MSG_MODEL:     tag = "<|message_model|>"; break;
                     case STRATA_INKLING2_TOKEN_CONTENT_THINK: tag = "<|content_thinking|>"; break;
                     case STRATA_INKLING2_TOKEN_CONTENT_TEXT:  tag = "<|content_text|>"; break;
+                    case STRATA_INKLING2_TOKEN_CONTENT_XML:   tag = "<|content_xml|>"; break;
                     case STRATA_INKLING2_TOKEN_TOOL_ERROR:    tag = "<|content_tool_error|>"; break;
                     case STRATA_INKLING2_TOKEN_INVOKE_TEXT:   tag = "<|content_invoke_tool_text|>"; break;
                     case STRATA_INKLING2_TOKEN_INVOKE_JSON:   tag = "<|content_invoke_tool_json|>"; break;
@@ -4628,8 +5786,12 @@ private:
                         emit_stream_delta(parser.feed_text(piece));
                     }
                 }
-                if (rep_guard.push_and_check(tok)) {
-                    hit_rep_loop = true;
+                if (check_rep && rep_guard.push_and_check(tok, in_thinking)) {
+                    if (rep_guard.tripped_in_thinking && !forced_think_closed) {
+                        think_loop_tripped = true;
+                    } else {
+                        hit_rep_loop = true;
+                    }
                 }
                 return;
             }
@@ -4642,14 +5804,39 @@ private:
             if (!piece.empty()) {
                 emit_stream_delta(parser.feed_text(piece));
             }
-            if (rep_guard.push_and_check(tok)) {
-                hit_rep_loop = true;
+            if (check_rep && rep_guard.push_and_check(tok, in_thinking)) {
+                if (rep_guard.tripped_in_thinking && !forced_think_closed) {
+                    think_loop_tripped = true;
+                } else {
+                    hit_rep_loop = true;
+                }
             }
+        };
+
+        auto maybe_arm_think_close = [&]() {
+            if (!in_thinking || forced_think_closed || hit_eos || hit_rep_loop) return;
+            const bool over_budget = (think_budget > 0U && think_toks >= think_budget);
+            if (!over_budget && !think_loop_tripped) return;
+            force_close_think   = true;
+            forced_think_closed = true;
+            if (think_loop_tripped) {
+                std::fprintf(stderr,
+                             "[serve #%llu] thinking-loop detected (period=%u, repeats=%u at think_tok=%u) -> forcing think close\n",
+                             static_cast<unsigned long long>(req_id),
+                             rep_guard.tripped_period, rep_guard.tripped_repeats, think_toks);
+                think_loop_tripped = false;
+            } else {
+                std::fprintf(stderr,
+                             "[serve #%llu] thinking budget reached (%u/%u tokens) -> forcing think close\n",
+                             static_cast<unsigned long long>(req_id), think_toks, think_budget);
+            }
+            rep_guard.reset_after_think_close();
         };
 
         const auto t_dec0 = SteadyClock::now();
         uint32_t pending  = prep.first_tok;
         process_token(pending);
+        maybe_arm_think_close();
 
         while (!hit_eos && !hit_rep_loop && !parser.hit_stop() && !client_aborted && completion_toks < target_toks) {
             if (g_serve_stop_requested.load() || (creq.stream && (!stream_ok || sock_peer_disconnected(fd)))) {
@@ -4657,7 +5844,10 @@ private:
                 break;
             }
             if (backend_->seq_pos() + 1U >= backend_->max_seq_len()) break;
-            const uint32_t step_k = (backend_->seq_pos() + 1U + eff_draft_k < backend_->max_seq_len()) ? eff_draft_k : 0U;
+            const bool closing_think_now = force_close_think;
+            const uint32_t step_k = closing_think_now
+                ? 0U
+                : ((backend_->seq_pos() + 1U + eff_draft_k < backend_->max_seq_len()) ? eff_draft_k : 0U);
 
             uint32_t em[kServeMaxSpecDraftK + 2U] = {};
             uint32_t n_em = 0U;
@@ -4667,18 +5857,32 @@ private:
             if (rc != 0 || n_em == 0U) break;
             if (!prep.used_scratch) {
                 prefix_cache_->record_slot0_decode_inserted(pending, em, pos_before, pos_after);
+            } else if (prep.used_alt_cache) {
+                prefix_cache_->record_scratch_decode_inserted(pending, em, pos_before, pos_after);
+            }
+
+            if (closing_think_now) {
+                force_close_think = false;
+                const uint32_t close_tok = backend_->token_think_end();
+                process_token(close_tok, /*check_rep=*/false);
+                if (!hit_eos && !hit_rep_loop && !parser.hit_stop()) pending = close_tok;
+                continue;
             }
 
             for (uint32_t i = 0U; i < n_em; ++i) {
                 process_token(em[i]);
                 if (hit_eos || hit_rep_loop || parser.hit_stop() || completion_toks >= target_toks) break;
             }
+            maybe_arm_think_close();
             if (!hit_eos && !hit_rep_loop && !parser.hit_stop()) pending = em[n_em - 1U];
         }
         if (hit_rep_loop) {
             std::string raw_snip;
             backend_->stream_reset();
-            for (uint32_t i = 0U; i < rep_guard.tripped_period; ++i) {
+            const uint32_t snip_n = std::min<uint32_t>(
+                (rep_guard.tripped_snippet_len > 0U) ? rep_guard.tripped_snippet_len : rep_guard.tripped_period,
+                ServeRepetitionGuard::kMaxPeriod);
+            for (uint32_t i = 0U; i < snip_n; ++i) {
                 raw_snip += backend_->stream_step(rep_guard.tripped_tokens[i], /*skip_special=*/false);
             }
             std::string esc_snip;
@@ -4706,7 +5910,13 @@ private:
         const double dec_ms = srv_elapsed_ms(t_dec0, SteadyClock::now());
         prefix_cache_->finish_request(prep.used_scratch);
 
-        emit_stream_delta(parser.finish());
+        emit_stream_delta(parser.finish(/*allow_salvage=*/!hit_rep_loop));
+        if (hit_rep_loop && !client_aborted && parser.full_content().empty() && parser.tool_calls().empty()) {
+            const std::string notice = parser.aborted_mid_tool()
+                ? "[Generation aborted: repetition loop detected while generating tool arguments. Retry in smaller chunks.]"
+                : "[Generation aborted: repetition loop detected.]";
+            emit_stream_delta(parser.append_system_notice(notice));
+        }
 
         const bool hit_len = (!hit_eos && !hit_rep_loop && !parser.hit_stop() && !client_aborted &&
                               max_toks > 0U && completion_toks >= max_toks);
@@ -4773,12 +5983,14 @@ private:
         if (!encoded_images.empty()) {
             std::snprintf(vis_log, sizeof(vis_log), " | vis=%zuimg(%.1fms)", encoded_images.size(), total_vis_ms);
         }
-        std::printf("[serve #%llu] %s%s | eff=%s%s | prompt %zu (cached %zu, +prefill %zu in %.1f ms%s) | gen %u toks @ %.2f tok/s | "
+        std::printf("[serve #%llu] %s%s | eff=%s | T=%.2f k=%u%s | prompt %zu (cached %zu, +prefill %zu in %.1f ms%s) | gen %u toks @ %.2f tok/s | "
                     "tools=%zu | finish=%s%s | UMA %.2f GiB | MajFlt=%ld\n",
                     static_cast<unsigned long long>(req_id),
                     creq.stream ? "SSE" : "JSON",
                     wants_alt ? " [NO-REFUSAL]" : "",
                     eff_tag.c_str(),
+                    samp.temperature,
+                    samp.top_k,
                     vis_log,
                     prompt_ids.size(), prep.cached_tokens, prep.prefill_tokens, prep.prefill_ms,
                     prep.used_scratch ? " scratch" : "",
@@ -4819,10 +6031,38 @@ private:
         batch_max_cached_tokens_.store(mx);
     }
 
+    void track_thinking_token(uint32_t tok, bool* in_thinking, uint32_t* think_toks) const {
+        if (!in_thinking || !think_toks) return;
+        if (backend_->is_inkling2()) {
+            if (tok == STRATA_INKLING2_TOKEN_CONTENT_THINK) {
+                *in_thinking = true;
+                return;
+            }
+            if (tok == STRATA_INKLING2_TOKEN_END_MSG ||
+                tok == STRATA_INKLING2_TOKEN_CONTENT_TEXT ||
+                tok == STRATA_INKLING2_TOKEN_INVOKE_JSON ||
+                tok == STRATA_INKLING2_TOKEN_INVOKE_TEXT ||
+                tok == STRATA_INKLING2_TOKEN_TOOL_ERROR) {
+                *in_thinking = false;
+                return;
+            }
+            if (*in_thinking) ++(*think_toks);
+            return;
+        }
+        if (tok == backend_->token_think_end()) {
+            *in_thinking = false;
+            return;
+        }
+        if (*in_thinking) ++(*think_toks);
+    }
+
     void log_rep_loop_batched(uint64_t req_id, const ServeRepetitionGuard& rep_guard, uint32_t gen_count) const {
         ServeStreamDecoder ldec{};
         std::string raw_snip;
-        for (uint32_t i = 0U; i < rep_guard.tripped_period; ++i) {
+        const uint32_t snip_n = std::min<uint32_t>(
+            (rep_guard.tripped_snippet_len > 0U) ? rep_guard.tripped_snippet_len : rep_guard.tripped_period,
+            ServeRepetitionGuard::kMaxPeriod);
+        for (uint32_t i = 0U; i < snip_n; ++i) {
             raw_snip += backend_->stream_step_stateless(&ldec, rep_guard.tripped_tokens[i], /*skip_special=*/false);
         }
         std::string esc_snip;
@@ -4863,34 +6103,113 @@ private:
         update_batch_cached_metric();
     }
 
+    size_t count_free_slots() const {
+        size_t n = 0U;
+        for (const BatchSlot& bs : batch_slots_) {
+            if (!bs.in_use) ++n;
+        }
+        return n;
+    }
+
+    int find_idle_append_slot(const BatchJob& job) const {
+        if (job.has_images) return -1;
+        int    best_idx = -1;
+        size_t best_len = 0U;
+        for (size_t i = 0U; i < batch_slots_.size(); ++i) {
+            const BatchSlot& bs = batch_slots_[i];
+            if (bs.in_use) continue;
+            if (bs.is_alt_wo == job.wants_alt &&
+                !bs.cached_keys.empty() &&
+                bs.cached_keys.size() < job.keys.size() &&
+                backend_->slot_seq_pos(bs.gpu_slot) == bs.cached_keys.size() &&
+                key_lcp_len(bs.cached_keys, job.keys) == bs.cached_keys.size()) {
+                if (bs.cached_keys.size() > best_len) {
+                    best_len = bs.cached_keys.size();
+                    best_idx = static_cast<int>(i);
+                }
+            }
+        }
+        return best_idx;
+    }
+
+    void finalize_prefilled_job(
+        const std::shared_ptr<BatchJob>&        job,
+        std::vector<std::shared_ptr<BatchJob>>& active_jobs,
+        size_t                                  cached_toks,
+        size_t                                  prefill_toks,
+        double                                  prefill_ms,
+        uint32_t                                first_tok,
+        int                                     rc
+    ) {
+        if (rc != 0) {
+            release_job_slot(job.get(), /*clear_cache=*/true);
+            std::lock_guard<std::mutex> jlk(job->mtx);
+            job->error_rc       = rc;
+            job->cached_tokens  = cached_toks;
+            job->prefill_tokens = prefill_toks;
+            job->prefill_ms     = prefill_ms;
+            job->prefill_done   = true;
+            job->finished       = true;
+            job->cv.notify_one();
+            return;
+        }
+
+        bool retire_now = false;
+        {
+            std::lock_guard<std::mutex> jlk(job->mtx);
+            job->cached_tokens  = cached_toks;
+            job->prefill_tokens = prefill_toks;
+            job->prefill_ms     = prefill_ms;
+            job->prefill_done   = true;
+            if (backend_->is_eos(first_tok)) {
+                job->hit_eos  = true;
+                job->finished = true;
+                retire_now    = true;
+            } else {
+                job->token_queue.push_back(first_tok);
+                ++job->gen_count;
+                track_thinking_token(first_tok, &job->in_thinking, &job->think_toks);
+                if (job->rep_guard.push_and_check(first_tok, job->in_thinking)) {
+                    job->hit_rep_loop = true;
+                    job->finished     = true;
+                    retire_now        = true;
+                } else if (job->gen_count >= job->target_toks || job->cancelled.load()) {
+                    job->finished = true;
+                    retire_now    = true;
+                } else {
+                    job->pending_tok = first_tok;
+                }
+            }
+            job->cv.notify_one();
+        }
+
+        if (retire_now) {
+            if (job->hit_rep_loop) {
+                log_rep_loop_batched(job->req_id, job->rep_guard, job->gen_count);
+            }
+            release_job_slot(job.get());
+        } else {
+            active_jobs.push_back(job);
+        }
+    }
+
     void admit_and_prefill_job(
-        const std::shared_ptr<BatchJob>& job,
-        std::vector<std::shared_ptr<BatchJob>>& active_jobs
+        const std::shared_ptr<BatchJob>&        job,
+        std::vector<std::shared_ptr<BatchJob>>& active_jobs,
+        std::deque<ChunkedPrefillJob>*          chunked_jobs = nullptr
     ) {
         const auto t0 = SteadyClock::now();
 
         /* 1. Choose best idle slot: longest exact-append prefix match (same stock/alt mode, text-only),
          *    otherwise prefer completely empty idle slot, otherwise LRU idle slot. */
-        int    best_append_idx = -1;
-        size_t best_append_len = 0U;
-        int    best_empty_idx  = -1;
-        int    best_lru_idx    = -1;
-        uint64_t best_lru_tick = UINT64_MAX;
+        const int best_append_idx = find_idle_append_slot(*job);
+        int       best_empty_idx  = -1;
+        int       best_lru_idx    = -1;
+        uint64_t  best_lru_tick   = UINT64_MAX;
 
         for (size_t i = 0U; i < batch_slots_.size(); ++i) {
             const BatchSlot& bs = batch_slots_[i];
             if (bs.in_use) continue;
-            if (!job->has_images &&
-                bs.is_alt_wo == job->wants_alt &&
-                !bs.cached_keys.empty() &&
-                bs.cached_keys.size() < job->keys.size() &&
-                backend_->slot_seq_pos(bs.gpu_slot) == bs.cached_keys.size() &&
-                key_lcp_len(bs.cached_keys, job->keys) == bs.cached_keys.size()) {
-                if (bs.cached_keys.size() > best_append_len) {
-                    best_append_len = bs.cached_keys.size();
-                    best_append_idx = static_cast<int>(i);
-                }
-            }
             if (bs.cached_keys.empty() && best_empty_idx < 0) {
                 best_empty_idx = static_cast<int>(i);
             }
@@ -4924,6 +6243,7 @@ private:
         size_t   prefill_toks = 0U;
         uint32_t first_tok    = 0U;
         int      rc           = 0;
+        bool     restored_sys = false;
 
         if (best_append_idx == chosen_idx) {
             pos_done    = slot.cached_keys.size();
@@ -4931,7 +6251,6 @@ private:
         } else {
             /* Check shared system+tools checkpoint (strictly matching stock vs alt mode!) */
             BatchSysCkpt& sc = job->wants_alt ? sys_ckpt_alt_ : sys_ckpt_stock_;
-            bool restored_sys = false;
             if (!job->has_images && sc.valid && sc.handle && !sc.keys.empty() &&
                 sc.keys.size() < job->keys.size() &&
                 key_lcp_len(sc.keys, job->keys) == sc.keys.size()) {
@@ -4952,27 +6271,50 @@ private:
                 slot.mtp_kv_dirty = false;
                 pos_done          = 0U;
                 cached_toks       = 0U;
+            }
+        }
 
-                /* Stage A: capture shared system+tools checkpoint on cold text prefill */
-                if (!job->has_images && job->sys_end >= 64U && job->sys_end < job->prompt_ids.size()) {
-                    ServeSamplingSpec dummy_sp{};
-                    dummy_sp.greedy = true;
-                    uint32_t dummy_tok = 0U;
-                    backend_->penalties_reset();
-                    rc = backend_->prefill(
-                        job->prompt_ids.data(), static_cast<uint32_t>(job->sys_end), dummy_sp, &dummy_tok);
-                    if (rc == 0) {
-                        slot.cached_keys.assign(
-                            job->keys.begin(), job->keys.begin() + static_cast<ptrdiff_t>(job->sys_end));
-                        pos_done      = job->sys_end;
-                        prefill_toks += job->sys_end;
-                        if (!sc.handle) sc.handle = backend_->checkpoint_create();
-                        if (sc.handle && backend_->checkpoint_save(sc.handle) == 0) {
-                            sc.keys  = slot.cached_keys;
-                            sc.valid = true;
-                            if (!job->wants_alt) batch_sys_ckpt_tokens_.store(sc.keys.size());
-                        }
-                    }
+        /* Sarathi-Serve Light: when other streams are actively decoding AND this text-only request
+         * needs > 1024 fresh prefill tokens, prefill incrementally in 1024-token chunks interleaved
+         * with decode ticks (zero overhead on solo c=1, vision, or <= 1024 fresh tokens!). */
+        const size_t fresh_toks = (job->prompt_ids.size() > pos_done) ? (job->prompt_ids.size() - pos_done) : 0U;
+        if (chunked_jobs != nullptr &&
+            !active_jobs.empty() &&
+            !job->has_images &&
+            job->image_spans.empty() &&
+            fresh_toks > kServeChunkedPrefillTriggerToks) {
+            ChunkedPrefillJob cj{};
+            cj.job                   = job;
+            cj.t0                    = t0;
+            cj.pos_done              = pos_done;
+            cj.cached_toks           = cached_toks;
+            cj.prefill_toks          = 0U;
+            cj.save_sys_ckpt_pending = (pos_done == 0U && !restored_sys &&
+                                        job->sys_end >= 64U && job->sys_end < job->prompt_ids.size());
+            chunked_jobs->push_back(std::move(cj));
+            return;
+        }
+
+        /* Stage A: capture shared system+tools checkpoint on cold text prefill */
+        if (best_append_idx != chosen_idx && !restored_sys &&
+            !job->has_images && job->sys_end >= 64U && job->sys_end < job->prompt_ids.size()) {
+            BatchSysCkpt& sc = job->wants_alt ? sys_ckpt_alt_ : sys_ckpt_stock_;
+            ServeSamplingSpec dummy_sp{};
+            dummy_sp.greedy = true;
+            uint32_t dummy_tok = 0U;
+            backend_->penalties_reset();
+            rc = backend_->prefill(
+                job->prompt_ids.data(), static_cast<uint32_t>(job->sys_end), dummy_sp, &dummy_tok);
+            if (rc == 0) {
+                slot.cached_keys.assign(
+                    job->keys.begin(), job->keys.begin() + static_cast<ptrdiff_t>(job->sys_end));
+                pos_done      = job->sys_end;
+                prefill_toks += job->sys_end;
+                if (!sc.handle) sc.handle = backend_->checkpoint_create();
+                if (sc.handle && backend_->checkpoint_save(sc.handle) == 0) {
+                    sc.keys  = slot.cached_keys;
+                    sc.valid = true;
+                    if (!job->wants_alt) batch_sys_ckpt_tokens_.store(sc.keys.size());
                 }
             }
         }
@@ -4984,6 +6326,10 @@ private:
             const uint32_t num_spans =
                 (pos_done == 0U && !job->image_spans.empty()) ? static_cast<uint32_t>(job->image_spans.size()) : 0U;
             backend_->penalties_reset();
+            if (!job->penalty_seed_ids.empty()) {
+                backend_->penalties_record(
+                    job->penalty_seed_ids.data(), static_cast<uint32_t>(job->penalty_seed_ids.size()));
+            }
             rc = backend_->prefill_with_images(
                 job->prompt_ids.data() + pos_done, rem_cnt, spans_ptr, num_spans, job->samp, &first_tok);
             if (rc == 0) {
@@ -4996,57 +6342,348 @@ private:
         }
 
         const double prefill_ms = srv_elapsed_ms(t0, SteadyClock::now());
+        if (rc == 0) update_batch_cached_metric();
+        finalize_prefilled_job(job, active_jobs, cached_toks, prefill_toks, prefill_ms, first_tok, rc);
+    }
 
-        if (rc != 0) {
-            release_job_slot(job.get(), /*clear_cache=*/true);
-            std::lock_guard<std::mutex> jlk(job->mtx);
-            job->error_rc       = rc;
-            job->cached_tokens  = cached_toks;
-            job->prefill_tokens = prefill_toks;
-            job->prefill_ms     = prefill_ms;
-            job->prefill_done   = true;
-            job->finished       = true;
-            job->cv.notify_one();
+    void admit_cold_prefill_batch(
+        const std::vector<std::shared_ptr<BatchJob>>& batch_in,
+        std::vector<std::shared_ptr<BatchJob>>&       active_jobs
+    ) {
+        const auto t0 = SteadyClock::now();
+
+        std::vector<std::shared_ptr<BatchJob>> live;
+        live.reserve(batch_in.size());
+        for (const auto& job : batch_in) {
+            if (job->cancelled.load()) {
+                std::lock_guard<std::mutex> jlk(job->mtx);
+                job->prefill_done = true;
+                job->finished     = true;
+                job->cv.notify_one();
+                continue;
+            }
+            live.push_back(job);
+        }
+        if (live.empty()) return;
+        if (live.size() == 1U || live.size() > kServeMaxPrefillBatchItems) {
+            for (const auto& job : live) {
+                admit_and_prefill_job(job, active_jobs, nullptr);
+            }
             return;
         }
 
-        update_batch_cached_metric();
-
-        bool retire_now = false;
-        {
-            std::lock_guard<std::mutex> jlk(job->mtx);
-            job->cached_tokens  = cached_toks;
-            job->prefill_tokens = prefill_toks;
-            job->prefill_ms     = prefill_ms;
-            job->prefill_done   = true;
-            if (backend_->is_eos(first_tok)) {
-                job->hit_eos  = true;
-                job->finished = true;
-                retire_now    = true;
-            } else {
-                job->token_queue.push_back(first_tok);
-                ++job->gen_count;
-                if (job->rep_guard.push_and_check(first_tok)) {
-                    job->hit_rep_loop = true;
-                    job->finished     = true;
-                    retire_now        = true;
-                } else if (job->gen_count >= job->target_toks || job->cancelled.load()) {
-                    job->finished = true;
-                    retire_now    = true;
-                } else {
-                    job->pending_tok = first_tok;
-                }
+        /* Prefer completely empty idle slots first, then oldest LRU cached slots */
+        std::vector<int> idle_slots;
+        idle_slots.reserve(batch_slots_.size());
+        for (size_t i = 0U; i < batch_slots_.size(); ++i) {
+            if (!batch_slots_[i].in_use) idle_slots.push_back(static_cast<int>(i));
+        }
+        std::sort(idle_slots.begin(), idle_slots.end(), [&](int a, int b) {
+            const BatchSlot& sa = batch_slots_[static_cast<size_t>(a)];
+            const BatchSlot& sb = batch_slots_[static_cast<size_t>(b)];
+            const bool ea = sa.cached_keys.empty();
+            const bool eb = sb.cached_keys.empty();
+            if (ea != eb) return ea;
+            return sa.lru_tick < sb.lru_tick;
+        });
+        if (idle_slots.size() < live.size()) {
+            for (const auto& job : live) {
+                admit_and_prefill_job(job, active_jobs, nullptr);
             }
-            job->cv.notify_one();
+            return;
         }
 
-        if (retire_now) {
-            if (job->hit_rep_loop) {
-                log_rep_loop_batched(job->req_id, job->rep_guard, job->gen_count);
+        const size_t n = live.size();
+        ServePrefillBatchItem items[kServeMaxPrefillBatchItems];
+
+        /* Stock weights only for ragged batched cold prefill */
+        sched_set_alt(false);
+        for (size_t i = 0U; i < n; ++i) {
+            BatchJob*  job  = live[i].get();
+            const int  sidx = idle_slots[i];
+            BatchSlot& slot = batch_slots_[static_cast<size_t>(sidx)];
+            slot.in_use     = true;
+            job->slot_idx   = sidx;
+
+            sched_bind_slot(slot.gpu_slot);
+            if (backend_->slot_seq_pos(slot.gpu_slot) != 0U || !slot.cached_keys.empty()) {
+                backend_->reset();
+            } else {
+                backend_->penalties_reset();
             }
-            release_job_slot(job.get());
-        } else {
-            active_jobs.push_back(job);
+            slot.cached_keys.clear();
+            slot.is_alt_wo    = false;
+            slot.mtp_kv_dirty = false;
+            if (!job->penalty_seed_ids.empty()) {
+                backend_->penalties_record(
+                    job->penalty_seed_ids.data(), static_cast<uint32_t>(job->penalty_seed_ids.size()));
+            }
+
+            items[i].slot            = slot.gpu_slot;
+            items[i].token_ids       = job->prompt_ids.data();
+            items[i].num_tokens      = static_cast<uint32_t>(job->prompt_ids.size());
+            items[i].sampling        = job->samp;
+            items[i].first_token_out = 0U;
+        }
+
+        const int rc = backend_->prefill_batch(items, static_cast<uint32_t>(n));
+        sched_bound_slot_   = nullptr;
+        sched_alt_wo_known_ = false;
+
+        const double prefill_ms = srv_elapsed_ms(t0, SteadyClock::now());
+
+        if (rc != 0) {
+            for (size_t i = 0U; i < n; ++i) {
+                finalize_prefilled_job(live[i], active_jobs, 0U, 0U, prefill_ms, 0U, rc);
+            }
+            return;
+        }
+
+        for (size_t i = 0U; i < n; ++i) {
+            BatchJob*  job  = live[i].get();
+            BatchSlot& slot = batch_slots_[static_cast<size_t>(job->slot_idx)];
+            slot.cached_keys = job->keys;
+        }
+        update_batch_cached_metric();
+
+        for (size_t i = 0U; i < n; ++i) {
+            finalize_prefilled_job(
+                live[i], active_jobs,
+                /*cached_toks=*/0U,
+                /*prefill_toks=*/live[i]->prompt_ids.size(),
+                prefill_ms,
+                items[i].first_token_out,
+                /*rc=*/0);
+        }
+    }
+
+    void admit_pending_batch(
+        std::vector<std::shared_ptr<BatchJob>>& active_jobs,
+        std::deque<ChunkedPrefillJob>&          chunked_jobs
+    ) {
+        const size_t free_slots = count_free_slots();
+        if (free_slots == 0U) return;
+
+        std::vector<std::shared_ptr<BatchJob>> batch_in;
+        batch_in.reserve(free_slots);
+        {
+            std::unique_lock<std::mutex> lk(sched_mtx_);
+            if (sched_stop_ || pending_queue_.empty()) return;
+
+            /* Tiny <= 1.5 ms coalesce ONLY when idle AND additional /v1/chat/completions clients
+             * are already parsing/tokenizing (strictly 0 ms wait on solo c=1 even with /health polling,
+             * and strictly 0 ms wait while active streams are decoding!). */
+            if (active_jobs.empty() && chunked_jobs.empty() &&
+                backend_->prefill_batch_supported() &&
+                free_slots >= 2U &&
+                pending_queue_.size() < free_slots &&
+                active_chat_clients_.load(std::memory_order_relaxed) > pending_queue_.size()) {
+                const auto deadline = SteadyClock::now() + std::chrono::microseconds(1500);
+                sched_cv_.wait_until(lk, deadline, [&]() {
+                    return sched_stop_ || pending_queue_.size() >= free_slots;
+                });
+                if (sched_stop_) return;
+            }
+
+            while (batch_in.size() < free_slots && !pending_queue_.empty()) {
+                std::shared_ptr<BatchJob> next_job = std::move(pending_queue_.front());
+                pending_queue_.pop_front();
+                if (next_job->cancelled.load()) {
+                    std::lock_guard<std::mutex> jlk(next_job->mtx);
+                    next_job->prefill_done = true;
+                    next_job->finished     = true;
+                    next_job->cv.notify_one();
+                    continue;
+                }
+                batch_in.push_back(std::move(next_job));
+            }
+        }
+
+        if (batch_in.empty()) return;
+
+        /* Solo ready job: exact existing single-slot path with zero extra overhead */
+        if (batch_in.size() == 1U) {
+            admit_and_prefill_job(batch_in[0], active_jobs, &chunked_jobs);
+            active_batch_.store(static_cast<uint32_t>(active_jobs.size() + chunked_jobs.size()));
+            return;
+        }
+
+        /* Pass 1: Admit exact idle-slot prefix-cache hits FIRST so cold-batch slot selection
+         *         never evicts a cached slot matched by a sibling request in the same wave. */
+        std::vector<std::shared_ptr<BatchJob>> remaining;
+        remaining.reserve(batch_in.size());
+        for (auto& job : batch_in) {
+            if (find_idle_append_slot(*job) >= 0) {
+                admit_and_prefill_job(job, active_jobs, &chunked_jobs);
+                active_batch_.store(static_cast<uint32_t>(active_jobs.size() + chunked_jobs.size()));
+            } else {
+                remaining.push_back(std::move(job));
+            }
+        }
+        if (remaining.empty()) return;
+
+        /* Pass 2: Group eligible cold short text-only stock requests (no images, !wants_alt,
+         *         no reusable idle prefix slot, prompt_len <= 512) vs single-slot requests.
+         *         Note: when >= 2 short (<= 512 tok) requests miss the idle-slot cache, packing them
+         *         into one shared prefill_batch (1x weight read) beats N serial sys_ckpt restores +
+         *         tail prefills (Nx weight reads); solo & >512-tok requests still restore sys_ckpt! */
+        const bool can_prefill_batch = backend_->prefill_batch_supported();
+        std::vector<std::shared_ptr<BatchJob>> cold_candidates;
+        std::vector<std::shared_ptr<BatchJob>> single_jobs;
+        cold_candidates.reserve(remaining.size());
+        single_jobs.reserve(remaining.size());
+
+        for (auto& job : remaining) {
+            const bool cold_eligible =
+                can_prefill_batch &&
+                !job->has_images &&
+                job->image_spans.empty() &&
+                !job->wants_alt &&
+                !job->prompt_ids.empty() &&
+                job->prompt_ids.size() <= kServeMaxColdBatchPromptLen &&
+                find_idle_append_slot(*job) < 0;
+            if (cold_eligible) {
+                cold_candidates.push_back(std::move(job));
+            } else {
+                single_jobs.push_back(std::move(job));
+            }
+        }
+
+        /* Pass 3: Dispatch eligible cold requests in <= 16-item / <= 4096-token batched prefill calls */
+        size_t idx = 0U;
+        while (idx < cold_candidates.size()) {
+            std::vector<std::shared_ptr<BatchJob>> sub;
+            sub.reserve(std::min<size_t>(kServeMaxPrefillBatchItems, cold_candidates.size() - idx));
+            size_t tok_sum = 0U;
+            while (idx < cold_candidates.size() && sub.size() < kServeMaxPrefillBatchItems) {
+                const size_t plen = cold_candidates[idx]->prompt_ids.size();
+                if (!sub.empty() && tok_sum + plen > kServeMaxColdBatchTotalTokens) break;
+                tok_sum += plen;
+                sub.push_back(std::move(cold_candidates[idx]));
+                ++idx;
+            }
+            if (sub.size() >= 2U) {
+                admit_cold_prefill_batch(sub, active_jobs);
+            } else if (sub.size() == 1U) {
+                admit_and_prefill_job(sub[0], active_jobs, &chunked_jobs);
+            }
+            active_batch_.store(static_cast<uint32_t>(active_jobs.size() + chunked_jobs.size()));
+        }
+
+        /* Pass 4: Admit remaining single-slot requests (vision, --no-refusal, sys_ckpt hits, long > 512) */
+        for (auto& job : single_jobs) {
+            admit_and_prefill_job(job, active_jobs, &chunked_jobs);
+            active_batch_.store(static_cast<uint32_t>(active_jobs.size() + chunked_jobs.size()));
+        }
+    }
+
+    void retire_cancelled_chunked_jobs(std::deque<ChunkedPrefillJob>& chunked_jobs) {
+        size_t dst = 0U;
+        for (size_t i = 0U; i < chunked_jobs.size(); ++i) {
+            ChunkedPrefillJob& cj = chunked_jobs[i];
+            if (cj.job->cancelled.load()) {
+                release_job_slot(cj.job.get(), /*clear_cache=*/true);
+                std::lock_guard<std::mutex> jlk(cj.job->mtx);
+                cj.job->prefill_done = true;
+                cj.job->finished     = true;
+                cj.job->cv.notify_one();
+            } else {
+                if (dst != i) chunked_jobs[dst] = std::move(chunked_jobs[i]);
+                ++dst;
+            }
+        }
+        chunked_jobs.resize(dst);
+    }
+
+    void step_chunked_prefill_once(
+        std::deque<ChunkedPrefillJob>&          chunked_jobs,
+        std::vector<std::shared_ptr<BatchJob>>& active_jobs
+    ) {
+        if (chunked_jobs.empty()) return;
+        ChunkedPrefillJob&        cj  = chunked_jobs.front();
+        std::shared_ptr<BatchJob> job = cj.job;
+        if (job->cancelled.load()) {
+            release_job_slot(job.get(), /*clear_cache=*/true);
+            {
+                std::lock_guard<std::mutex> jlk(job->mtx);
+                job->prefill_done = true;
+                job->finished     = true;
+                job->cv.notify_one();
+            }
+            chunked_jobs.pop_front();
+            return;
+        }
+
+        BatchSlot& slot = batch_slots_[static_cast<size_t>(job->slot_idx)];
+        sched_bind_slot(slot.gpu_slot);
+        sched_set_alt(job->wants_alt);
+
+        const size_t total_len = job->prompt_ids.size();
+        const size_t max_step  = active_jobs.empty()
+            ? (total_len - cj.pos_done)
+            : static_cast<size_t>(kServeChunkedPrefillChunkToks);
+        size_t target_end = std::min<size_t>(total_len, cj.pos_done + max_step);
+        bool   capture_sys_now = false;
+        if (cj.save_sys_ckpt_pending && cj.pos_done < job->sys_end && job->sys_end <= target_end) {
+            target_end      = job->sys_end;
+            capture_sys_now = true;
+        }
+        const bool     is_final = (target_end >= total_len);
+        const uint32_t cnt      = static_cast<uint32_t>(target_end - cj.pos_done);
+
+        uint32_t tok_out = 0U;
+        int      rc      = 0;
+        if (cnt > 0U) {
+            backend_->penalties_reset();
+            if (is_final) {
+                if (!job->penalty_seed_ids.empty()) {
+                    backend_->penalties_record(
+                        job->penalty_seed_ids.data(), static_cast<uint32_t>(job->penalty_seed_ids.size()));
+                }
+                rc = backend_->prefill(job->prompt_ids.data() + cj.pos_done, cnt, job->samp, &tok_out);
+            } else {
+                ServeSamplingSpec dummy_sp{};
+                dummy_sp.greedy = true;
+                rc = backend_->prefill(job->prompt_ids.data() + cj.pos_done, cnt, dummy_sp, &tok_out);
+            }
+        }
+
+        if (rc != 0) {
+            const double prefill_ms   = srv_elapsed_ms(cj.t0, SteadyClock::now());
+            const size_t cached_toks  = cj.cached_toks;
+            const size_t prefill_toks = cj.prefill_toks;
+            chunked_jobs.pop_front();
+            finalize_prefilled_job(job, active_jobs, cached_toks, prefill_toks, prefill_ms, 0U, rc);
+            return;
+        }
+
+        if (cnt > 0U) {
+            slot.cached_keys.insert(
+                slot.cached_keys.end(),
+                job->keys.begin() + static_cast<ptrdiff_t>(cj.pos_done),
+                job->keys.begin() + static_cast<ptrdiff_t>(target_end));
+            cj.pos_done      = target_end;
+            cj.prefill_toks += cnt;
+        }
+
+        if (capture_sys_now) {
+            cj.save_sys_ckpt_pending = false;
+            BatchSysCkpt& sc = job->wants_alt ? sys_ckpt_alt_ : sys_ckpt_stock_;
+            if (!sc.handle) sc.handle = backend_->checkpoint_create();
+            if (sc.handle && backend_->checkpoint_save(sc.handle) == 0) {
+                sc.keys  = slot.cached_keys;
+                sc.valid = true;
+                if (!job->wants_alt) batch_sys_ckpt_tokens_.store(sc.keys.size());
+            }
+        }
+
+        if (is_final) {
+            const double prefill_ms   = srv_elapsed_ms(cj.t0, SteadyClock::now());
+            const size_t cached_toks  = cj.cached_toks;
+            const size_t prefill_toks = cj.prefill_toks;
+            chunked_jobs.pop_front();
+            update_batch_cached_metric();
+            finalize_prefilled_job(job, active_jobs, cached_toks, prefill_toks, prefill_ms, tok_out, 0);
         }
     }
 
@@ -5070,6 +6707,10 @@ private:
     }
 
     void run_solo_decode_iteration(std::vector<std::shared_ptr<BatchJob>>& active_jobs) {
+        if (backend_->spec_batch_supported() && active_jobs[0]->eff_draft_k > 0U) {
+            run_spec_batched_decode_iteration(active_jobs);
+            return;
+        }
         BatchJob* job   = active_jobs[0].get();
         BatchSlot& slot = batch_slots_[static_cast<size_t>(job->slot_idx)];
 
@@ -5089,7 +6730,8 @@ private:
         }
 
         /* Full-speed solo MTP7 + Beam Tree when MTP KV is cleanly synced; otherwise exact K=0 Bitplane decode! */
-        const bool can_spec = !slot.mtp_kv_dirty && backend_->slot_mtp_synced(slot.gpu_slot);
+        const bool closing_think_now = job->force_close_think;
+        const bool can_spec = !closing_think_now && !slot.mtp_kv_dirty && backend_->slot_mtp_synced(slot.gpu_slot);
         const uint32_t step_k = (can_spec && job->eff_draft_k > 0U &&
                                  pos_before + 1U + job->eff_draft_k < backend_->max_seq_len())
             ? job->eff_draft_k
@@ -5122,35 +6764,77 @@ private:
 
         bool retire_now   = false;
         bool tripped_loop = false;
-        {
-            std::lock_guard<std::mutex> jlk(job->mtx);
-            for (uint32_t i = 0U; i < n_em; ++i) {
-                const uint32_t tok = em[i];
-                if (backend_->is_eos(tok)) {
-                    job->hit_eos  = true;
-                    job->finished = true;
-                    retire_now    = true;
-                    break;
-                }
-                job->token_queue.push_back(tok);
+        if (closing_think_now) {
+            job->force_close_think = false;
+            const uint32_t close_tok = backend_->token_think_end();
+            {
+                std::lock_guard<std::mutex> jlk(job->mtx);
+                job->token_queue.push_back(close_tok);
                 ++job->gen_count;
-                if (job->rep_guard.push_and_check(tok)) {
-                    job->hit_rep_loop = true;
-                    job->finished     = true;
-                    retire_now        = true;
-                    tripped_loop      = true;
-                    break;
-                }
+                track_thinking_token(close_tok, &job->in_thinking, &job->think_toks);
                 if (job->gen_count >= job->target_toks || job->cancelled.load()) {
                     job->finished = true;
                     retire_now    = true;
-                    break;
+                } else {
+                    job->pending_tok = close_tok;
                 }
+                job->cv.notify_one();
             }
-            if (!retire_now) {
-                job->pending_tok = em[n_em - 1U];
+        } else {
+            bool think_loop_tripped = false;
+            {
+                std::lock_guard<std::mutex> jlk(job->mtx);
+                for (uint32_t i = 0U; i < n_em; ++i) {
+                    const uint32_t tok = em[i];
+                    if (backend_->is_eos(tok)) {
+                        job->hit_eos  = true;
+                        job->finished = true;
+                        retire_now    = true;
+                        break;
+                    }
+                    job->token_queue.push_back(tok);
+                    ++job->gen_count;
+                    track_thinking_token(tok, &job->in_thinking, &job->think_toks);
+                    if (job->rep_guard.push_and_check(tok, job->in_thinking)) {
+                        if (job->rep_guard.tripped_in_thinking && !job->forced_think_closed) {
+                            think_loop_tripped = true;
+                        } else {
+                            job->hit_rep_loop = true;
+                            job->finished     = true;
+                            retire_now        = true;
+                            tripped_loop      = true;
+                            break;
+                        }
+                    }
+                    if (job->gen_count >= job->target_toks || job->cancelled.load()) {
+                        job->finished = true;
+                        retire_now    = true;
+                        break;
+                    }
+                }
+                if (!retire_now) {
+                    job->pending_tok = em[n_em - 1U];
+                    if (job->in_thinking && !job->forced_think_closed) {
+                        const bool over_budget = (job->max_think_toks > 0U && job->think_toks >= job->max_think_toks);
+                        if (over_budget || think_loop_tripped) {
+                            job->force_close_think   = true;
+                            job->forced_think_closed = true;
+                            if (think_loop_tripped) {
+                                std::fprintf(stderr,
+                                             "[serve #%llu] thinking-loop detected (period=%u, repeats=%u at think_tok=%u) -> forcing think close\n",
+                                             static_cast<unsigned long long>(job->req_id),
+                                             job->rep_guard.tripped_period, job->rep_guard.tripped_repeats, job->think_toks);
+                            } else {
+                                std::fprintf(stderr,
+                                             "[serve #%llu] thinking budget reached (%u/%u tokens) -> forcing think close\n",
+                                             static_cast<unsigned long long>(job->req_id), job->think_toks, job->max_think_toks);
+                            }
+                            job->rep_guard.reset_after_think_close();
+                        }
+                    }
+                }
+                job->cv.notify_one();
             }
-            job->cv.notify_one();
         }
 
         if (tripped_loop) {
@@ -5162,8 +6846,179 @@ private:
         }
     }
 
+    void run_spec_batched_decode_iteration(std::vector<std::shared_ptr<BatchJob>>& active_jobs) {
+        const size_t B = active_jobs.size();
+        if (B == 0U || B > STRATA_DFLASH2_VCAP_MAX_STREAMS) return;
+
+        ServeSpecBatchItem items[STRATA_DFLASH2_VCAP_MAX_STREAMS];
+        uint32_t           pos_before[STRATA_DFLASH2_VCAP_MAX_STREAMS]{};
+        bool               closing_think_arr[STRATA_DFLASH2_VCAP_MAX_STREAMS]{};
+        const uint32_t     max_seq = backend_->max_seq_len();
+
+        for (size_t b = 0U; b < B; ++b) {
+            BatchJob*  job  = active_jobs[b].get();
+            BatchSlot& slot = batch_slots_[static_cast<size_t>(job->slot_idx)];
+            pos_before[b]        = backend_->slot_seq_pos(slot.gpu_slot);
+            closing_think_arr[b] = job->force_close_think;
+
+            const uint32_t rem_seq = (pos_before[b] + 1U < max_seq) ? (max_seq - pos_before[b] - 1U) : 0U;
+            const uint32_t rem_gen = (job->target_toks > job->gen_count) ? (job->target_toks - job->gen_count) : 1U;
+            const bool     can_spec = !closing_think_arr[b] && !slot.mtp_kv_dirty &&
+                                      backend_->slot_dflash2_synced(slot.gpu_slot) && (rem_gen > 1U);
+            const uint32_t max_k   = can_spec
+                ? std::min<uint32_t>(job->eff_draft_k, std::min<uint32_t>(rem_seq, rem_gen - 1U))
+                : 0U;
+
+            items[b].slot            = slot.gpu_slot;
+            items[b].token_id        = job->pending_tok;
+            items[b].max_draft_k     = max_k;
+            items[b].max_emit_tokens = closing_think_arr[b] ? 1U : rem_gen;
+            items[b].use_alt_wo      = job->wants_alt;
+            items[b].stop_on_eos     = true;
+            items[b].sampling        = job->samp;
+        }
+
+        const int rc = backend_->spec_decode_batch(items, static_cast<uint32_t>(B));
+        sched_bound_slot_   = nullptr;
+        sched_alt_wo_known_ = false;
+
+        if (rc != 0) {
+            for (size_t b = 0U; b < B; ++b) {
+                BatchJob* job = active_jobs[b].get();
+                release_job_slot(job, /*clear_cache=*/true);
+                std::lock_guard<std::mutex> jlk(job->mtx);
+                job->error_rc = rc;
+                job->finished = true;
+                job->cv.notify_one();
+            }
+            active_jobs.clear();
+            return;
+        }
+
+        size_t dst = 0U;
+        for (size_t b = 0U; b < B; ++b) {
+            BatchJob*  job  = active_jobs[b].get();
+            BatchSlot& slot = batch_slots_[static_cast<size_t>(job->slot_idx)];
+            const uint32_t n_em      = items[b].num_emitted;
+            const uint32_t pos_after = backend_->slot_seq_pos(slot.gpu_slot);
+
+            if (n_em == 0U) {
+                release_job_slot(job, /*clear_cache=*/true);
+                std::lock_guard<std::mutex> jlk(job->mtx);
+                job->error_rc = -1;
+                job->finished = true;
+                job->cv.notify_one();
+                continue;
+            }
+
+            if (pos_after > pos_before[b]) {
+                const uint32_t inserted = pos_after - pos_before[b];
+                slot.cached_keys.push_back(static_cast<uint64_t>(job->pending_tok));
+                for (uint32_t k = 0U; k + 1U < inserted && k < n_em; ++k) {
+                    slot.cached_keys.push_back(static_cast<uint64_t>(items[b].emitted_tokens[k]));
+                }
+            }
+
+            bool retire_now   = false;
+            bool clear_cache  = false;
+            bool tripped_loop = false;
+            if (closing_think_arr[b]) {
+                job->force_close_think = false;
+                const uint32_t close_tok = backend_->token_think_end();
+                std::lock_guard<std::mutex> jlk(job->mtx);
+                job->token_queue.push_back(close_tok);
+                ++job->gen_count;
+                track_thinking_token(close_tok, &job->in_thinking, &job->think_toks);
+                if (job->gen_count >= job->target_toks || job->cancelled.load()) {
+                    job->finished = true;
+                    retire_now    = true;
+                } else {
+                    job->pending_tok = close_tok;
+                }
+                job->cv.notify_one();
+            } else {
+                bool think_loop_tripped = false;
+                std::lock_guard<std::mutex> jlk(job->mtx);
+                for (uint32_t i = 0U; i < n_em; ++i) {
+                    const uint32_t tok = items[b].emitted_tokens[i];
+                    if (backend_->is_eos(tok)) {
+                        job->hit_eos  = true;
+                        job->finished = true;
+                        retire_now    = true;
+                        if (i + 1U < n_em) clear_cache = true;
+                        break;
+                    }
+                    job->token_queue.push_back(tok);
+                    ++job->gen_count;
+                    track_thinking_token(tok, &job->in_thinking, &job->think_toks);
+                    if (job->rep_guard.push_and_check(tok, job->in_thinking)) {
+                        if (job->rep_guard.tripped_in_thinking && !job->forced_think_closed) {
+                            think_loop_tripped = true;
+                        } else {
+                            job->hit_rep_loop = true;
+                            job->finished     = true;
+                            retire_now        = true;
+                            tripped_loop      = true;
+                            if (i + 1U < n_em) clear_cache = true;
+                            break;
+                        }
+                    }
+                    if (job->gen_count >= job->target_toks || job->cancelled.load()) {
+                        job->finished = true;
+                        retire_now    = true;
+                        if (i + 1U < n_em) clear_cache = true;
+                        break;
+                    }
+                }
+                if (!retire_now) {
+                    job->pending_tok = items[b].emitted_tokens[n_em - 1U];
+                    if (job->in_thinking && !job->forced_think_closed) {
+                        const bool over_budget = (job->max_think_toks > 0U && job->think_toks >= job->max_think_toks);
+                        if (over_budget || think_loop_tripped) {
+                            job->force_close_think   = true;
+                            job->forced_think_closed = true;
+                            if (think_loop_tripped) {
+                                std::fprintf(stderr,
+                                             "[serve #%llu] thinking-loop detected (period=%u, repeats=%u at think_tok=%u) -> forcing think close\n",
+                                             static_cast<unsigned long long>(job->req_id),
+                                             job->rep_guard.tripped_period, job->rep_guard.tripped_repeats, job->think_toks);
+                            } else {
+                                std::fprintf(stderr,
+                                             "[serve #%llu] thinking budget reached (%u/%u tokens) -> forcing think close\n",
+                                             static_cast<unsigned long long>(job->req_id), job->think_toks, job->max_think_toks);
+                            }
+                            job->rep_guard.reset_after_think_close();
+                        }
+                    }
+                }
+                job->cv.notify_one();
+            }
+
+            if (tripped_loop) {
+                log_rep_loop_batched(job->req_id, job->rep_guard, job->gen_count);
+            }
+            if (retire_now) {
+                release_job_slot(job, clear_cache);
+            } else {
+                if (dst != b) active_jobs[dst] = std::move(active_jobs[b]);
+                ++dst;
+            }
+        }
+        active_jobs.resize(dst);
+    }
+
     void run_batched_decode_iteration(std::vector<std::shared_ptr<BatchJob>>& active_jobs) {
         const size_t B = active_jobs.size();
+        if (backend_->spec_batch_supported() && B <= STRATA_DFLASH2_VCAP_MAX_STREAMS) {
+            bool any_spec = false;
+            for (size_t b = 0U; b < B; ++b) {
+                if (active_jobs[b]->eff_draft_k > 0U) { any_spec = true; break; }
+            }
+            if (any_spec) {
+                run_spec_batched_decode_iteration(active_jobs);
+                return;
+            }
+        }
         ServeBatchItem items[STRATA_INKLING2_MAX_BATCH_SIZE];
 
         for (size_t b = 0U; b < B; ++b) {
@@ -5200,28 +7055,58 @@ private:
             slot.mtp_kv_dirty = true;
             slot.cached_keys.push_back(static_cast<uint64_t>(job->pending_tok));
 
-            const uint32_t next_tok = items[b].next_token_out;
+            const bool closing_think_now = job->force_close_think;
+            uint32_t next_tok = items[b].next_token_out;
+            if (closing_think_now) {
+                job->force_close_think = false;
+                next_tok = backend_->token_think_end();
+            }
             bool retire_now   = false;
             bool tripped_loop = false;
             {
                 std::lock_guard<std::mutex> jlk(job->mtx);
-                if (backend_->is_eos(next_tok)) {
+                if (!closing_think_now && backend_->is_eos(next_tok)) {
                     job->hit_eos  = true;
                     job->finished = true;
                     retire_now    = true;
                 } else {
                     job->token_queue.push_back(next_tok);
                     ++job->gen_count;
-                    if (job->rep_guard.push_and_check(next_tok)) {
-                        job->hit_rep_loop = true;
-                        job->finished     = true;
-                        retire_now        = true;
-                        tripped_loop      = true;
-                    } else if (job->gen_count >= job->target_toks || job->cancelled.load()) {
+                    track_thinking_token(next_tok, &job->in_thinking, &job->think_toks);
+                    bool think_loop_tripped = false;
+                    if (!closing_think_now && job->rep_guard.push_and_check(next_tok, job->in_thinking)) {
+                        if (job->rep_guard.tripped_in_thinking && !job->forced_think_closed) {
+                            think_loop_tripped = true;
+                        } else {
+                            job->hit_rep_loop = true;
+                            job->finished     = true;
+                            retire_now        = true;
+                            tripped_loop      = true;
+                        }
+                    }
+                    if (!retire_now && (job->gen_count >= job->target_toks || job->cancelled.load())) {
                         job->finished = true;
                         retire_now    = true;
-                    } else {
+                    } else if (!retire_now) {
                         job->pending_tok = next_tok;
+                        if (!closing_think_now && job->in_thinking && !job->forced_think_closed) {
+                            const bool over_budget = (job->max_think_toks > 0U && job->think_toks >= job->max_think_toks);
+                            if (over_budget || think_loop_tripped) {
+                                job->force_close_think   = true;
+                                job->forced_think_closed = true;
+                                if (think_loop_tripped) {
+                                    std::fprintf(stderr,
+                                                 "[serve #%llu] thinking-loop detected (period=%u, repeats=%u at think_tok=%u) -> forcing think close\n",
+                                                 static_cast<unsigned long long>(job->req_id),
+                                                 job->rep_guard.tripped_period, job->rep_guard.tripped_repeats, job->think_toks);
+                                } else {
+                                    std::fprintf(stderr,
+                                                 "[serve #%llu] thinking budget reached (%u/%u tokens) -> forcing think close\n",
+                                                 static_cast<unsigned long long>(job->req_id), job->think_toks, job->max_think_toks);
+                                }
+                                job->rep_guard.reset_after_think_close();
+                            }
+                        }
                     }
                 }
                 job->cv.notify_one();
@@ -5243,10 +7128,11 @@ private:
     void scheduler_loop() {
         std::vector<std::shared_ptr<BatchJob>> active_jobs;
         active_jobs.reserve(batch_slots_.size());
+        std::deque<ChunkedPrefillJob> chunked_jobs;
 
         while (true) {
             /* 1. Park when completely idle (restoring stock alt_wo cleanly before sleeping) */
-            if (active_jobs.empty()) {
+            if (active_jobs.empty() && chunked_jobs.empty()) {
                 std::unique_lock<std::mutex> lk(sched_mtx_);
                 if (!sched_stop_ && pending_queue_.empty()) {
                     lk.unlock();
@@ -5260,44 +7146,49 @@ private:
                 if (sched_stop_) break;
             }
 
-            /* 2. Iteration-level admission: drain pending requests up to `max_batch` */
-            while (active_jobs.size() < batch_slots_.size()) {
-                std::shared_ptr<BatchJob> next_job;
-                {
-                    std::lock_guard<std::mutex> lk(sched_mtx_);
-                    if (sched_stop_ || pending_queue_.empty()) break;
-                    next_job = std::move(pending_queue_.front());
-                    pending_queue_.pop_front();
-                }
-                if (next_job->cancelled.load()) {
-                    std::lock_guard<std::mutex> jlk(next_job->mtx);
-                    next_job->prefill_done = true;
-                    next_job->finished     = true;
-                    next_job->cv.notify_one();
-                    continue;
-                }
-                admit_and_prefill_job(next_job, active_jobs);
-                active_batch_.store(static_cast<uint32_t>(active_jobs.size()));
-            }
+            /* 2. Iteration-level admission: drain ready requests up to free slot capacity
+             *    (batched cold prefill for short text-only requests + chunked prefill for late long prompts) */
+            admit_pending_batch(active_jobs, chunked_jobs);
 
-            /* 3. Immediately retire any cancelled / max_seq jobs before GPU decode */
+            /* 3. Immediately retire any cancelled / max_seq jobs before GPU work */
             if (!active_jobs.empty()) {
                 retire_cancelled_jobs(active_jobs);
-                active_batch_.store(static_cast<uint32_t>(active_jobs.size()));
+            }
+            if (!chunked_jobs.empty()) {
+                retire_cancelled_chunked_jobs(chunked_jobs);
+            }
+            active_batch_.store(static_cast<uint32_t>(active_jobs.size() + chunked_jobs.size()));
+
+            /* 4. Advance ONE 1024-token chunk of any pending long-prompt prefill interleaved with active decode */
+            if (!chunked_jobs.empty()) {
+                step_chunked_prefill_once(chunked_jobs, active_jobs);
+                if (!active_jobs.empty()) {
+                    retire_cancelled_jobs(active_jobs);
+                }
+                active_batch_.store(static_cast<uint32_t>(active_jobs.size() + chunked_jobs.size()));
             }
 
             if (active_jobs.empty()) continue;
 
-            /* 4. Execute ONE iteration across ALL active jobs */
+            /* 5. Execute ONE decode iteration across ALL active jobs */
             if (active_jobs.size() == 1U) {
                 run_solo_decode_iteration(active_jobs);
             } else {
                 run_batched_decode_iteration(active_jobs);
             }
-            active_batch_.store(static_cast<uint32_t>(active_jobs.size()));
+            active_batch_.store(static_cast<uint32_t>(active_jobs.size() + chunked_jobs.size()));
         }
 
-        /* Clean shutdown drain: wake every pending & active HTTP client thread */
+        /* Clean shutdown drain: wake every pending, chunked-prefill & active HTTP client thread */
+        for (auto& cj : chunked_jobs) {
+            release_job_slot(cj.job.get(), /*clear_cache=*/true);
+            std::lock_guard<std::mutex> jlk(cj.job->mtx);
+            cj.job->prefill_done = true;
+            cj.job->finished     = true;
+            cj.job->cv.notify_all();
+        }
+        chunked_jobs.clear();
+
         for (auto& job : active_jobs) {
             release_job_slot(job.get());
             std::lock_guard<std::mutex> jlk(job->mtx);
@@ -5337,16 +7228,20 @@ private:
         const ServeSamplingSpec& samp,
         uint32_t max_toks,
         uint32_t eff_draft_k,
-        bool req_has_images
+        bool req_has_images,
+        uint32_t eff_penalty_seed_toks,
+        uint32_t dup_asst_streak
     ) {
         auto job = std::make_shared<BatchJob>();
-        job->req_id      = req_id;
-        job->wants_alt   = wants_alt;
-        job->tools_on    = tools_on;
-        job->has_images  = req_has_images;
-        job->samp        = samp;
-        job->target_toks = (max_toks == 0U) ? backend_->max_seq_len() : max_toks;
-        job->eff_draft_k = eff_draft_k;
+        job->req_id         = req_id;
+        job->wants_alt      = wants_alt;
+        job->tools_on       = tools_on;
+        job->has_images     = req_has_images;
+        job->samp           = samp;
+        job->target_toks    = (max_toks == 0U) ? backend_->max_seq_len() : max_toks;
+        job->eff_draft_k    = eff_draft_k;
+        job->max_think_toks = cfg_.max_think_tokens;
+        job->in_thinking    = !backend_->is_inkling2() && use_think;
 
         std::vector<uint32_t> image_token_counts;
         double total_vis_ms = 0.0;
@@ -5390,8 +7285,10 @@ private:
             creq, use_think, eff, image_token_counts.empty() ? nullptr : &image_token_counts);
 
         std::vector<std::pair<uint32_t, int>> image_locs;
+        std::pair<size_t, size_t> last_asst_span{0U, 0U};
         if (!encode_prompt_pieces(backend_, fp, &job->prompt_ids, &job->sys_end, &job->pre_think_end,
-                                  req_has_images ? &image_locs : nullptr)) {
+                                  req_has_images ? &image_locs : nullptr,
+                                  (eff_penalty_seed_toks > 0U) ? &last_asst_span : nullptr)) {
             send_error_json(fd, 500, "Internal Server Error", "Failed to tokenize chat prompt", "server_error");
             return;
         }
@@ -5400,6 +7297,18 @@ private:
                             "Prompt length (" + std::to_string(job->prompt_ids.size()) + " tokens) exceeds max_seq_len (" +
                             std::to_string(backend_->max_seq_len()) + ")", "context_length_exceeded");
             return;
+        }
+        if (eff_penalty_seed_toks > 0U) {
+            srv_extract_penalty_seed_ids(
+                backend_, job->prompt_ids, last_asst_span, eff_penalty_seed_toks, &job->penalty_seed_ids);
+        }
+        if (dup_asst_streak >= 2U && !job->samp.greedy) {
+            std::fprintf(stderr,
+                         "[serve #%llu] detected %u consecutive duplicate assistant turns -> escalating "
+                         "temp=%.2f pres=%.2f freq=%.2f win=%u seed=%zu\n",
+                         static_cast<unsigned long long>(req_id), dup_asst_streak,
+                         job->samp.temperature, job->samp.presence_penalty, job->samp.frequency_penalty,
+                         job->samp.penalty_window, job->penalty_seed_ids.size());
         }
 
         job->keys.resize(job->prompt_ids.size());
@@ -5567,6 +7476,7 @@ private:
                 case STRATA_INKLING2_TOKEN_MSG_MODEL:     tag = "<|message_model|>"; break;
                 case STRATA_INKLING2_TOKEN_CONTENT_THINK: tag = "<|content_thinking|>"; break;
                 case STRATA_INKLING2_TOKEN_CONTENT_TEXT:  tag = "<|content_text|>"; break;
+                case STRATA_INKLING2_TOKEN_CONTENT_XML:   tag = "<|content_xml|>"; break;
                 case STRATA_INKLING2_TOKEN_TOOL_ERROR:    tag = "<|content_tool_error|>"; break;
                 case STRATA_INKLING2_TOKEN_INVOKE_TEXT:   tag = "<|content_invoke_tool_text|>"; break;
                 case STRATA_INKLING2_TOKEN_INVOKE_JSON:   tag = "<|content_invoke_tool_json|>"; break;
@@ -5595,7 +7505,13 @@ private:
 
         const double dec_ms = srv_elapsed_ms(t_dec0, SteadyClock::now());
         if (!client_aborted) {
-            emit_stream_delta(parser.finish());
+            emit_stream_delta(parser.finish(/*allow_salvage=*/!hit_rep_loop));
+            if (hit_rep_loop && parser.full_content().empty() && parser.tool_calls().empty()) {
+                const std::string notice = parser.aborted_mid_tool()
+                    ? "[Generation aborted: repetition loop detected while generating tool arguments. Retry in smaller chunks.]"
+                    : "[Generation aborted: repetition loop detected.]";
+                emit_stream_delta(parser.append_system_notice(notice));
+            }
         }
 
         const bool hit_len = (!hit_eos && !hit_rep_loop && !parser.hit_stop() && !client_aborted &&
@@ -5663,12 +7579,14 @@ private:
         if (!job->encoded_images.empty()) {
             std::snprintf(vis_log, sizeof(vis_log), " | vis=%zuimg(%.1fms)", job->encoded_images.size(), total_vis_ms);
         }
-        std::printf("[serve #%llu] %s%s [batch] | eff=%s%s | prompt %zu (cached %zu, +prefill %zu in %.1f ms) | gen %u toks @ %.2f tok/s | "
+        std::printf("[serve #%llu] %s%s [batch] | eff=%s | T=%.2f k=%u%s | prompt %zu (cached %zu, +prefill %zu in %.1f ms) | gen %u toks @ %.2f tok/s | "
                     "tools=%zu | finish=%s%s | UMA %.2f GiB | MajFlt=%ld\n",
                     static_cast<unsigned long long>(req_id),
                     creq.stream ? "SSE" : "JSON",
                     wants_alt ? " [NO-REFUSAL]" : "",
                     eff_tag.c_str(),
+                    samp.temperature,
+                    samp.top_k,
                     vis_log,
                     job->prompt_ids.size(), cached_tokens, prefill_tokens, prefill_ms,
                     completion_toks, tps, parser.tool_calls().size(), finish_reason,
@@ -5690,6 +7608,7 @@ private:
     std::atomic<uint64_t>                 next_req_id_{1ULL};
     std::atomic<uint32_t>                 active_batch_{0U};
     std::atomic<uint32_t>                 active_clients_{0U};
+    std::atomic<uint32_t>                 active_chat_clients_{0U};
     std::atomic<size_t>                   batch_max_cached_tokens_{0U};
     std::atomic<size_t>                   batch_sys_ckpt_tokens_{0U};
 
@@ -5714,9 +7633,10 @@ public:
     struct MSlot {
         std::vector<uint32_t> toks;
         std::vector<uint32_t> scripted;
-        size_t                cursor     = 0U;
-        bool                  mtp_synced = true;
-        bool                  is_alt_wo  = false;
+        size_t                cursor           = 0U;
+        bool                  mtp_synced       = true;
+        bool                  is_alt_wo        = false;
+        bool                  post_think_fired = false;
     };
     struct MCkpt { std::vector<uint32_t> toks; };
 
@@ -5727,6 +7647,9 @@ public:
         mock_frspec         = cfg.frspec;
         mock_tree_spec      = cfg.tree_spec;
         mock_bitplane_head  = cfg.bitplane_head;
+        mock_vcap           = cfg.vcap;
+        mock_dflash2_bv     = cfg.dflash2_bv;
+        if (cfg.no_dflash2) mock_dflash2 = false;
         return true;
     }
     const char* engine_name() const override { return "MockServe"; }
@@ -5740,6 +7663,10 @@ public:
     uint32_t    frspec_shortlist_size() const override { return mock_frspec ? mock_frspec_size : 0U; }
     bool        tree_spec_enabled() const override { return mock_tree_spec; }
     bool        bitplane_head_enabled() const override { return mock_bitplane_head; }
+    bool        has_dflash2() const override { return mock_dflash2; }
+    bool        vcap_enabled() const override { return mock_dflash2 && mock_vcap; }
+    bool        dflash2_bv_enabled() const override { return mock_dflash2 && mock_dflash2_bv; }
+    double      dflash2_mapped_mib() const override { return mock_dflash2 ? 581.86 : 0.0; }
     bool        has_vision() const override { return mock_has_vision; }
     bool        metal_cache_hit() const override { return mock_metal_cache_hit; }
     double      pso_load_ms() const override { return mock_pso_load_ms; }
@@ -5750,11 +7677,11 @@ public:
         if (enable) ++alt_activations;
     }
     double      alt_variant_mib() const override { return mock_has_alt ? mock_alt_mib : 0.0; }
-    bool        has_mtp() const override { return false; }
-    uint32_t    max_draft_k() const override { return 0U; }
+    bool        has_mtp() const override { return mock_dflash2; }
+    uint32_t    max_draft_k() const override { return mock_dflash2 ? STRATA_DFLASH2_MAX_DRAFT_K : 0U; }
     uint32_t    max_seq_len() const override { return 16384U; }
     uint32_t    seq_pos() const override { return static_cast<uint32_t>(bound()->toks.size()); }
-    uint32_t    token_think_end() const override { return 9002U; }
+    uint32_t    token_think_end() const override { return mock_inkling2 ? STRATA_INKLING2_TOKEN_END_MSG : 9002U; }
     bool        is_eos(uint32_t t) const override { return t == 9000U; }
 
     bool encode(const std::string& text, bool, std::vector<uint32_t>* out) const override {
@@ -5810,11 +7737,34 @@ public:
         MSlot* s = bound();
         s->toks.clear();
         s->scripted.clear();
-        s->cursor     = 0U;
-        s->mtp_synced = true;
+        s->cursor           = 0U;
+        s->mtp_synced       = true;
+        s->post_think_fired = false;
     }
-    void penalties_reset() override { ++penalty_resets; }
+    void penalties_reset() override {
+        ++penalty_resets;
+        last_penalty_seed.clear();
+    }
+    void penalties_record(const uint32_t* toks, uint32_t n) override {
+        ++penalty_record_calls;
+        if (toks && n > 0U) {
+            last_penalty_seed.insert(last_penalty_seed.end(), toks, toks + n);
+        }
+    }
+    struct SchedEvent {
+        enum Kind : uint8_t { kPrefill = 0, kPrefillBatch = 1, kDecodeStep = 2, kDecodeBatch = 3, kSpecBatch = 4 };
+        Kind     kind  = kPrefill;
+        uint32_t count = 0U;
+    };
+
+    void record_event(SchedEvent::Kind kind, uint32_t count) {
+        if (!record_sched_events) return;
+        std::lock_guard<std::mutex> lk(event_mtx);
+        sched_events.push_back(SchedEvent{kind, count});
+    }
+
     int  prefill(const uint32_t* ids, uint32_t n, const ServeSamplingSpec& sp, uint32_t* next_tok) override {
+        record_event(SchedEvent::kPrefill, n);
         if (mock_prefill_delay_ms > 0U) {
             std::this_thread::sleep_for(std::chrono::milliseconds(mock_prefill_delay_ms));
         }
@@ -5852,6 +7802,7 @@ public:
         return prefill(ids, n, sp, next_tok);
     }
     int decode_step(uint32_t pending, uint32_t draft_k, const ServeSamplingSpec& sp, uint32_t* em, uint32_t* ne) override {
+        record_event(SchedEvent::kDecodeStep, 1U);
         if (mock_step_delay_ms > 0U) {
             std::this_thread::sleep_for(std::chrono::milliseconds(mock_step_delay_ms));
         }
@@ -5859,7 +7810,15 @@ public:
         last_solo_draft_k = draft_k;
         MSlot* s = bound();
         s->toks.push_back(pending);
-        if (script_fn) {
+        if (!post_think_close_tokens.empty() && !s->post_think_fired && pending == token_think_end()) {
+            s->post_think_fired = true;
+            s->scripted = post_think_close_tokens;
+            s->cursor   = 0U;
+            em[0] = s->scripted[s->cursor++];
+            *ne   = 1U;
+            return 0;
+        }
+        if (script_fn || !s->scripted.empty()) {
             em[0] = (s->cursor < s->scripted.size()) ? s->scripted[s->cursor++] : 9000U;
             *ne   = 1U;
             return 0;
@@ -5889,6 +7848,8 @@ public:
     }
     void     slot_bind(void* s) override { bound_ = static_cast<MSlot*>(s); }
     bool     batch_decode_supported() const override { return mock_inkling2; }
+    bool     spec_batch_supported() const override { return mock_inkling2 && mock_dflash2; }
+    bool     prefill_batch_supported() const override { return mock_inkling2; }
     size_t   slot_memory_bytes() const override { return mock_slot_bytes; }
     uint32_t slot_seq_pos(void* s) const override {
         return s ? static_cast<uint32_t>(static_cast<const MSlot*>(s)->toks.size()) : seq_pos();
@@ -5896,8 +7857,93 @@ public:
     bool     slot_mtp_synced(void* s) const override {
         return s ? static_cast<const MSlot*>(s)->mtp_synced : true;
     }
+    bool     slot_dflash2_synced(void* s) const override {
+        return mock_dflash2 && (s ? static_cast<const MSlot*>(s)->mtp_synced : true);
+    }
+    int      prefill_batch(ServePrefillBatchItem* items, uint32_t n) override {
+        if (!items || n == 0U || n > kServeMaxPrefillBatchItems) return -1;
+        if (mock_alt_active) {
+            prefill_batch_alt_errors.fetch_add(1ULL);
+            return -3;
+        }
+        record_event(SchedEvent::kPrefillBatch, n);
+        if (mock_prefill_delay_ms > 0U) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(mock_prefill_delay_ms));
+        }
+        prefill_batch_calls.fetch_add(1ULL);
+        uint32_t prev_max = max_observed_prefill_batch.load();
+        while (n > prev_max && !max_observed_prefill_batch.compare_exchange_weak(prev_max, n)) {}
+        for (uint32_t i = 0U; i < n; ++i) {
+            MSlot* ms = static_cast<MSlot*>(items[i].slot);
+            if (!ms || !items[i].token_ids || items[i].num_tokens == 0U) return -2;
+            if (!ms->toks.empty()) {
+                prefill_batch_noncold_errors.fetch_add(1ULL);
+                return -4;
+            }
+            last_samp = items[i].sampling;
+            if (items[i].sampling.mask_tool_invoke) {
+                prefill_batch_mask_true.fetch_add(1ULL);
+            } else {
+                prefill_batch_mask_false.fetch_add(1ULL);
+            }
+            ms->toks.assign(items[i].token_ids, items[i].token_ids + items[i].num_tokens);
+            ms->is_alt_wo = false;
+            total_prefilled += items[i].num_tokens;
+            if (script_fn) {
+                ms->scripted = script_fn(ms->toks, false);
+                ms->cursor   = 0U;
+                items[i].first_token_out = ms->scripted.empty() ? 9000U : ms->scripted[ms->cursor++];
+            } else {
+                gen_cursor = 0U;
+                items[i].first_token_out = scripted_tokens.empty() ? 9000U : scripted_tokens[gen_cursor++];
+            }
+        }
+        return 0;
+    }
+    int      spec_decode_batch(ServeSpecBatchItem* items, uint32_t n) override {
+        if (!items || n == 0U || n > STRATA_INKLING2_MAX_BATCH_SIZE) return -1;
+        record_event(SchedEvent::kSpecBatch, n);
+        if (mock_step_delay_ms > 0U) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(mock_step_delay_ms));
+        }
+        spec_batch_calls.fetch_add(1ULL);
+        uint32_t prev_max = max_observed_spec_batch.load();
+        while (n > prev_max && !max_observed_spec_batch.compare_exchange_weak(prev_max, n)) {}
+        for (uint32_t i = 0U; i < n; ++i) {
+            MSlot* ms = static_cast<MSlot*>(items[i].slot);
+            if (!ms) return -2;
+            const uint32_t k_lim = std::min(items[i].max_draft_k, mock_spec_block_k);
+            const uint32_t max_e = (items[i].max_emit_tokens > 0U && items[i].max_emit_tokens <= 8U)
+                                       ? items[i].max_emit_tokens : 8U;
+            const uint32_t want  = std::min(1U + k_lim, max_e);
+            uint32_t cur_tok = items[i].token_id;
+            uint32_t n_em    = 0U;
+            for (uint32_t j = 0U; j < want; ++j) {
+                ms->toks.push_back(cur_tok);
+                uint32_t nxt = 9000U;
+                if (!post_think_close_tokens.empty() && !ms->post_think_fired && cur_tok == token_think_end()) {
+                    ms->post_think_fired = true;
+                    ms->scripted = post_think_close_tokens;
+                    ms->cursor   = 0U;
+                    nxt = ms->scripted[ms->cursor++];
+                } else if (script_fn || !ms->scripted.empty()) {
+                    nxt = (ms->cursor < ms->scripted.size()) ? ms->scripted[ms->cursor++] : 9000U;
+                } else {
+                    nxt = (gen_cursor < scripted_tokens.size()) ? scripted_tokens[gen_cursor++] : 9000U;
+                }
+                items[i].emitted_tokens[n_em++] = nxt;
+                cur_tok = nxt;
+                if (items[i].stop_on_eos && is_eos(nxt)) break;
+            }
+            items[i].num_emitted  = n_em;
+            items[i].num_drafted  = k_lim;
+            items[i].num_accepted = (n_em > 0U) ? (n_em - 1U) : 0U;
+        }
+        return 0;
+    }
     int      decode_batch(ServeBatchItem* items, uint32_t n) override {
         if (!items || n == 0U || n > STRATA_INKLING2_MAX_BATCH_SIZE) return -1;
+        record_event(SchedEvent::kDecodeBatch, n);
         if (mock_step_delay_ms > 0U) {
             std::this_thread::sleep_for(std::chrono::milliseconds(mock_step_delay_ms));
         }
@@ -5911,7 +7957,12 @@ public:
             if (ms->is_alt_wo != items[i].use_alt_wo) alt_slot_mismatch_errors.fetch_add(1ULL);
             ms->toks.push_back(items[i].token_id);
             if (n >= 2U) ms->mtp_synced = false;
-            if (script_fn) {
+            if (!post_think_close_tokens.empty() && !ms->post_think_fired && items[i].token_id == token_think_end()) {
+                ms->post_think_fired = true;
+                ms->scripted = post_think_close_tokens;
+                ms->cursor   = 0U;
+                items[i].next_token_out = ms->scripted[ms->cursor++];
+            } else if (script_fn || !ms->scripted.empty()) {
                 items[i].next_token_out = (ms->cursor < ms->scripted.size()) ? ms->scripted[ms->cursor++] : 9000U;
             } else {
                 items[i].next_token_out = (gen_cursor < scripted_tokens.size()) ? scripted_tokens[gen_cursor++] : 9000U;
@@ -5943,6 +7994,12 @@ public:
     uint32_t              mock_frspec_size    = 32768U;
     bool                  mock_tree_spec      = true;
     bool                  mock_bitplane_head  = true;
+    bool                  mock_dflash2        = false;
+    bool                  mock_vcap           = true;
+    bool                  mock_dflash2_bv     = true;
+    uint32_t              mock_spec_block_k   = 4U;
+    std::atomic<uint64_t> spec_batch_calls{0ULL};
+    std::atomic<uint32_t> max_observed_spec_batch{0U};
     bool                  mock_has_vision     = false;
     bool                  mock_metal_cache_hit= true;
     double                mock_pso_load_ms    = 12.5;
@@ -5959,10 +8016,13 @@ public:
     std::vector<uint32_t> last_prefill_ids;
     std::vector<uint32_t> last_image_prefill_ids;
     std::vector<uint32_t> scripted_tokens;
-    size_t                gen_cursor      = 0U;
-    uint64_t              total_prefilled = 0ULL;
-    uint64_t              ckpt_restores   = 0ULL;
-    uint64_t              penalty_resets  = 0ULL;
+    std::vector<uint32_t> post_think_close_tokens;
+    std::vector<uint32_t> last_penalty_seed;
+    size_t                gen_cursor           = 0U;
+    uint64_t              total_prefilled      = 0ULL;
+    uint64_t              ckpt_restores        = 0ULL;
+    uint64_t              penalty_resets       = 0ULL;
+    uint64_t              penalty_record_calls = 0ULL;
     ServeSamplingSpec     last_samp{};
     size_t                mock_slot_bytes          = 512ULL << 20;
     uint32_t              mock_prefill_delay_ms    = 0U;
@@ -5970,8 +8030,17 @@ public:
     uint32_t              last_solo_draft_k        = 0U;
     std::atomic<uint64_t> batch_decode_calls{0ULL};
     std::atomic<uint32_t> max_observed_batch{0U};
+    std::atomic<uint64_t> prefill_batch_calls{0ULL};
+    std::atomic<uint32_t> max_observed_prefill_batch{0U};
+    std::atomic<uint64_t> prefill_batch_mask_true{0ULL};
+    std::atomic<uint64_t> prefill_batch_mask_false{0ULL};
+    std::atomic<uint64_t> prefill_batch_alt_errors{0ULL};
+    std::atomic<uint64_t> prefill_batch_noncold_errors{0ULL};
     std::atomic<uint64_t> alt_batch_items{0ULL};
     std::atomic<uint64_t> alt_slot_mismatch_errors{0ULL};
+    bool                  record_sched_events      = false;
+    std::mutex            event_mtx;
+    std::vector<SchedEvent> sched_events;
     std::function<std::vector<uint32_t>(const std::vector<uint32_t>&, bool)> script_fn;
 
 private:
@@ -6105,7 +8174,14 @@ int strata_cmd_serve(int argc, char** argv) {
                 frspec_lbl,
                 backend->adaptive_k_enabled() ? "ON" : "OFF");
     if (backend->is_inkling2()) {
-        if (backend->has_vision()) {
+        if (backend->has_dflash2()) {
+            std::printf("  Features : DFlash2: ON (VCAP=%s, BV=%s, %.1f MiB + 40 MiB/slot) | Bitplane-Head: %s | Vision: %s\n",
+                        backend->vcap_enabled() ? "ON" : "OFF",
+                        backend->dflash2_bv_enabled() ? "ON" : "OFF",
+                        backend->dflash2_mapped_mib(),
+                        backend->bitplane_head_enabled() ? "ON" : "OFF",
+                        backend->has_vision() ? "ON" : "OFF");
+        } else if (backend->has_vision()) {
             std::printf("  Features : Tree-Spec: %s | Bitplane-Head: %s | Vision: ON (Cache: %s %.1f ms)\n",
                         backend->tree_spec_enabled() ? "ON" : "OFF",
                         backend->bitplane_head_enabled() ? "ON" : "OFF",
@@ -6118,24 +8194,27 @@ int strata_cmd_serve(int argc, char** argv) {
         }
     }
     if (backend->is_glm53()) {
-        std::printf("  Config   : mode=%s | max_seq=%u | default max_tokens=%u | effort=%s | think=%d | K=%u | paged_kv=%d | pen=(pres=%.2f,freq=%.2f,rep=%.2f,win=%u)\n",
+        std::printf("  Config   : mode=%s | max_seq=%u | default max_tokens=%u | effort=%s | think=%d | K=%u | paged_kv=%d | samp=(T=%.2f,p=%.2f,k=%u) | pen=(pres=%.2f,freq=%.2f,rep=%.2f,win=%u)\n",
                     (cfg.glm53_mode == STRATA_GLM53_MODE_LOSSLESS) ? "lossless" : "adaptive",
                     backend->max_seq_len(), cfg.default_max_tokens, cfg.effort.c_str(),
                     cfg.enable_thinking ? 1 : 0, backend->has_mtp() ? cfg.draft_k : 0U, cfg.paged_kv ? 1 : 0,
+                    cfg.default_temperature, cfg.default_top_p, cfg.default_top_k,
                     cfg.default_presence_penalty, cfg.default_frequency_penalty, cfg.default_repetition_penalty,
                     cfg.default_penalty_window);
     } else if (backend->is_inkling2()) {
-        std::printf("  Config   : kv_cache=%s | max_seq=%u | default max_tokens=%u | effort=%s | think=%d | K=%u | adaptive_k=%d | frspec=%d | pen=(pres=%.2f,freq=%.2f,rep=%.2f,win=%u)\n",
+        std::printf("  Config   : kv_cache=%s | max_seq=%u | default max_tokens=%u | max_think=%u | effort=%s | think=%d | K=%u | adaptive_k=%d | frspec=%d | samp=(T=%.2f,p=%.2f,k=%u) | pen=(pres=%.2f,freq=%.2f,rep=%.2f,win=%u,seed=%u)\n",
                     backend->kv_cache_name(),
-                    backend->max_seq_len(), cfg.default_max_tokens, cfg.effort.c_str(),
+                    backend->max_seq_len(), cfg.default_max_tokens, cfg.max_think_tokens, cfg.effort.c_str(),
                     cfg.enable_thinking ? 1 : 0, backend->has_mtp() ? cfg.draft_k : 0U,
                     backend->adaptive_k_enabled() ? 1 : 0, backend->frspec_enabled() ? 1 : 0,
+                    cfg.default_temperature, cfg.default_top_p, cfg.default_top_k,
                     cfg.default_presence_penalty, cfg.default_frequency_penalty, cfg.default_repetition_penalty,
-                    cfg.default_penalty_window);
+                    cfg.default_penalty_window, cfg.default_penalty_seed_tokens);
     } else {
-        std::printf("  Config   : max_seq=%u | default max_tokens=%u | effort=%s | think=%d | K=%u | paged_kv=%d | pen=(pres=%.2f,freq=%.2f,rep=%.2f,win=%u)\n",
+        std::printf("  Config   : max_seq=%u | default max_tokens=%u | effort=%s | think=%d | K=%u | paged_kv=%d | samp=(T=%.2f,p=%.2f,k=%u) | pen=(pres=%.2f,freq=%.2f,rep=%.2f,win=%u)\n",
                     backend->max_seq_len(), cfg.default_max_tokens, cfg.effort.c_str(),
                     cfg.enable_thinking ? 1 : 0, backend->has_mtp() ? cfg.draft_k : 0U, cfg.paged_kv ? 1 : 0,
+                    cfg.default_temperature, cfg.default_top_p, cfg.default_top_k,
                     cfg.default_presence_penalty, cfg.default_frequency_penalty, cfg.default_repetition_penalty,
                     cfg.default_penalty_window);
     }
@@ -7121,6 +9200,7 @@ int strata_openai_server_unit_tests(void) {
                 /* Multimodal request on `inkling-2-mini-norefusal`: must decode base64, inject 4x 200054,
                  * activate alt_wo on scratch_slot_, reset alt_wo after, AND leave Slot 0 intact! */
                 const uint64_t alt_before = imb.alt_activations;
+                const uint64_t img_pf_before_alt = imb.image_prefill_calls;
                 imb.set_scripted_raw_output("Alt sees image A.<|end_message|><|content_model_end_sampling|>");
                 const std::string mm_alt_body =
                     "{\"model\":\"inkling-2-mini-norefusal\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
@@ -7132,12 +9212,13 @@ int strata_openai_server_unit_tests(void) {
                     std::to_string(mm_alt_body.size()) + "\r\n\r\n" + mm_alt_body);
                 const std::string dec_a(imb.last_decoded_image_bytes.begin(), imb.last_decoded_image_bytes.end());
                 uint32_t ph_alt = 0U;
-                for (uint32_t tid : imb.last_prefill_ids) {
+                for (uint32_t tid : imb.last_image_prefill_ids) {
                     if (tid == STRATA_INKLING2_TOKEN_IMAGE_PLACEHOLDER) ++ph_alt;
                 }
                 if (r_mm_alt.find("200 OK") == std::string::npos ||
                     r_mm_alt.find("\"content\":\"Alt sees image A.\"") == std::string::npos ||
                     dec_a != "IMG_A" || ph_alt != 4U ||
+                    imb.image_prefill_calls != img_pf_before_alt + 1ULL ||
                     imb.alt_activations != alt_before + 1ULL ||
                     imb.mock_alt_active) {
                     std::fprintf(stderr, "  [FAIL] strata_openai_server_unit_tests: 6h multimodal --no-refusal routing failed (dec=`%s`, ph=%u)\n",
@@ -7626,6 +9707,1243 @@ int strata_openai_server_unit_tests(void) {
                         th.join();
                         if (resp.find("HTTP/1.1 401 Unauthorized") == std::string::npos) {
                             std::fprintf(stderr, "  [FAIL] strata_openai_server_unit_tests: 6j pre-body 401 auth check failed\n");
+                            ++fails;
+                        }
+                    }
+                }
+            }
+
+            /* 6k. Anti-overthinking & long-period / cross-turn repetition defenses:
+             *     numeric --effort, --penalty-seed-tokens, --max-think-tokens, long-period ServeRepetitionGuard,
+             *     duplicate assistant-turn escalation, and graceful think close in BOTH solo & batched modes! */
+            {
+                /* 6k-1. CLI parsing for --effort <float>, --penalty-seed-tokens, --max-think-tokens */
+                ServeConfig c_ok{}, c_zero{}, c_bad{};
+                std::string perr;
+                const char* av_ok[] = {
+                    "strata_cli", "serve-inkling2",
+                    "--effort", "0.45",
+                    "--penalty-window", "2048",
+                    "--penalty-seed-tokens", "512",
+                    "--max-think-tokens", "4096"
+                };
+                const char* av_zero[] = {"strata_cli", "serve-inkling2", "--effort", "0"};
+                const char* av_bad_eff[]  = {"strata_cli", "serve-inkling2", "--effort", "1.5"};
+                const char* av_bad_seed[] = {"strata_cli", "serve-inkling2", "--penalty-seed-tokens", "4"};
+                const char* av_bad_thk[]  = {"strata_cli", "serve-inkling2", "--max-think-tokens", "8"};
+                if (parse_serve_cli_args(10, const_cast<char**>(av_ok), &c_ok, &perr) != 0 ||
+                    c_ok.effort != "0.45" || !c_ok.enable_thinking ||
+                    c_ok.default_penalty_window != 2048U ||
+                    c_ok.default_penalty_seed_tokens != 512U ||
+                    c_ok.max_think_tokens != 4096U ||
+                    parse_serve_cli_args(4, const_cast<char**>(av_zero), &c_zero, &perr) != 0 ||
+                    c_zero.enable_thinking ||
+                    parse_serve_cli_args(4, const_cast<char**>(av_bad_eff), &c_bad, &perr) == 0 ||
+                    parse_serve_cli_args(4, const_cast<char**>(av_bad_seed), &c_bad, &perr) == 0 ||
+                    parse_serve_cli_args(4, const_cast<char**>(av_bad_thk), &c_bad, &perr) == 0) {
+                    std::fprintf(stderr, "  [FAIL] strata_openai_server_unit_tests: 6k-1 CLI parse failed (%s)\n", perr.c_str());
+                    ++fails;
+                }
+
+                /* 6k-2. Long-period ServeRepetitionGuard (p=200 thinking loop, p=300 content loop, no false positive on 2x32) */
+                {
+                    ServeRepetitionGuard rg_think{};
+                    bool tripped_t = false;
+                    for (uint32_t rep = 0U; rep < 3U && !tripped_t; ++rep) {
+                        for (uint32_t j = 0U; j < 200U && !tripped_t; ++j) {
+                            tripped_t = rg_think.push_and_check(1000U + j, /*in_thinking=*/true);
+                        }
+                    }
+                    if (!tripped_t || !rg_think.tripped_in_thinking || rg_think.tripped_period != 200U ||
+                        rg_think.tripped_snippet_len == 0U ||
+                        rg_think.tripped_snippet_len > ServeRepetitionGuard::kMaxPeriod) {
+                        std::fprintf(stderr, "  [FAIL] strata_openai_server_unit_tests: 6k-2 thinking long-loop guard failed (t=%d p=%u sn=%u)\n",
+                                     tripped_t ? 1 : 0, rg_think.tripped_period, rg_think.tripped_snippet_len);
+                        ++fails;
+                    }
+
+                    ServeRepetitionGuard rg_body{};
+                    bool false_pos = false;
+                    for (uint32_t rep = 0U; rep < 2U; ++rep) {
+                        for (uint32_t j = 0U; j < 300U; ++j) {
+                            if (rg_body.push_and_check(2000U + j, /*in_thinking=*/false)) false_pos = true;
+                        }
+                    }
+                    bool tripped_b = false;
+                    for (uint32_t j = 0U; j < 300U && !tripped_b; ++j) {
+                        tripped_b = rg_body.push_and_check(2000U + j, /*in_thinking=*/false);
+                    }
+                    if (false_pos || !tripped_b || rg_body.tripped_in_thinking || rg_body.tripped_period != 300U ||
+                        rg_body.tripped_snippet_len > ServeRepetitionGuard::kMaxPeriod) {
+                        std::fprintf(stderr, "  [FAIL] strata_openai_server_unit_tests: 6k-2 content long-loop guard failed (fp=%d t=%d p=%u)\n",
+                                     false_pos ? 1 : 0, tripped_b ? 1 : 0, rg_body.tripped_period);
+                        ++fails;
+                    }
+                }
+
+                /* 6k-3. Cross-turn penalty seeding + duplicate assistant tool-call escalation + graceful think close (solo & batched) */
+                auto send_on = [](StrataOpenAIServer& srv, const std::string& raw_req, bool shut_wr = true) -> std::string {
+                    int sv[2] = {-1, -1};
+                    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return {};
+                    std::thread th([&]() { srv.handle_client(sv[1]); });
+                    (void)sock_write_str(sv[0], raw_req);
+                    if (shut_wr) (void)::shutdown(sv[0], SHUT_WR);
+                    std::string resp;
+                    char buf[2048];
+                    while (true) {
+                        const ssize_t n = ::recv(sv[0], buf, sizeof(buf), 0);
+                        if (n <= 0) break;
+                        resp.append(buf, static_cast<size_t>(n));
+                    }
+                    ::close(sv[0]);
+                    th.join();
+                    return resp;
+                };
+
+                auto make_ink_tokens = [](const std::vector<uint32_t>& prefix_sp, const std::string& text,
+                                          const std::vector<uint32_t>& suffix_sp) -> std::vector<uint32_t> {
+                    std::vector<uint32_t> out = prefix_sp;
+                    for (unsigned char c : text) out.push_back(static_cast<uint32_t>(c));
+                    out.insert(out.end(), suffix_sp.begin(), suffix_sp.end());
+                    return out;
+                };
+
+                const std::string dup_body =
+                    "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0.6,\"messages\":["
+                    "{\"role\":\"user\",\"content\":\"write ending\"},"
+                    "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"cat ending.txt\\\"}\"}}]},"
+                    "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"1258 ending.txt\"},"
+                    "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"cat ending.txt\\\"}\"}}]},"
+                    "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"1258 ending.txt\"}"
+                    "]}";
+                const std::string greedy_dup_body =
+                    "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"messages\":["
+                    "{\"role\":\"user\",\"content\":\"write ending\"},"
+                    "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"cat ending.txt\\\"}\"}}]},"
+                    "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"1258 ending.txt\"},"
+                    "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"cat ending.txt\\\"}\"}}]},"
+                    "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"1258 ending.txt\"}"
+                    "]}";
+
+                for (uint32_t mode_batch : {1U, 2U}) {
+                    MockServeBackend mb;
+                    mb.mock_inkling2 = true;
+                    /* Script infinite thinking until server force-injects STRATA_INKLING2_TOKEN_END_MSG! */
+                    std::vector<uint32_t> long_think = {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_THINK};
+                    for (uint32_t k = 0U; k < 200U; ++k) long_think.push_back(static_cast<uint32_t>('a' + (k % 26U)));
+                    long_think.push_back(9000U);
+                    mb.scripted_tokens = long_think;
+                    mb.post_think_close_tokens = make_ink_tokens(
+                        {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT},
+                        "FINAL_AFTER_BUDGET",
+                        {STRATA_INKLING2_TOKEN_END_MSG, 9000U});
+
+                    ServeConfig sc{};
+                    sc.engine                      = ServeEngineKind::kInkling2;
+                    sc.served_model_name           = "inkling-2-mini";
+                    sc.max_batch                   = mode_batch;
+                    sc.default_penalty_window      = 256U;
+                    sc.default_penalty_seed_tokens = 64U;
+                    sc.max_think_tokens            = 24U;
+                    StrataOpenAIServer srv(sc, &mb);
+
+                    const std::string http_dup =
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                        std::to_string(dup_body.size()) + "\r\n\r\n" + dup_body;
+                    const std::string r_dup = send_on(srv, http_dup);
+                    const size_t first_fin = r_dup.find("FINAL_AFTER_BUDGET");
+                    const bool single_fin  = (first_fin != std::string::npos) &&
+                                             (r_dup.find("FINAL_AFTER_BUDGET", first_fin + 1U) == std::string::npos);
+                    if (r_dup.find("HTTP/1.1 200 OK") == std::string::npos ||
+                        !single_fin ||
+                        r_dup.find("\"finish_reason\":\"stop\"") == std::string::npos ||
+                        mb.last_penalty_seed.empty() ||
+                        mb.last_samp.presence_penalty < 1.0f ||
+                        mb.last_samp.frequency_penalty < 0.25f ||
+                        mb.last_samp.penalty_window < 2048U ||
+                        mb.last_samp.temperature <= 0.65f) {
+                        std::fprintf(stderr,
+                                     "  [FAIL] strata_openai_server_unit_tests: 6k-3 (max_batch=%u) budget/dup-escalation failed "
+                                     "(seed=%zu pres=%.2f freq=%.2f win=%u temp=%.2f)\n",
+                                     mode_batch, mb.last_penalty_seed.size(), mb.last_samp.presence_penalty,
+                                     mb.last_samp.frequency_penalty, mb.last_samp.penalty_window, mb.last_samp.temperature);
+                        ++fails;
+                    }
+                    /* Verify no Inkling-2 control tokens (ENDOFTEXT=199999, MSG_USER=200000, MSG_MODEL=200001, ...) leaked into penalty seed */
+                    for (uint32_t st : mb.last_penalty_seed) {
+                        if (st >= STRATA_INKLING2_TOKEN_ENDOFTEXT || mb.is_eos(st)) {
+                            std::fprintf(stderr, "  [FAIL] strata_openai_server_unit_tests: 6k-3 control token %u in penalty seed\n", st);
+                            ++fails;
+                            break;
+                        }
+                    }
+
+                    /* Greedy duplicate turn must NOT escalate temperature */
+                    mb.gen_cursor = 0U;
+                    const std::string http_gr =
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                        std::to_string(greedy_dup_body.size()) + "\r\n\r\n" + greedy_dup_body;
+                    (void)send_on(srv, http_gr);
+                    if (!mb.last_samp.greedy || mb.last_samp.temperature > 1e-6f) {
+                        std::fprintf(stderr, "  [FAIL] strata_openai_server_unit_tests: 6k-3 escalated greedy request (temp=%.2f)\n",
+                                     mb.last_samp.temperature);
+                        ++fails;
+                    }
+
+                    /* Thinking-loop recovery with max_think_tokens=0 (relies purely on ServeRepetitionGuard thinking loop!) */
+                    MockServeBackend mb_loop;
+                    mb_loop.mock_inkling2 = true;
+                    std::vector<uint32_t> loop_think = {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_THINK};
+                    for (uint32_t rep = 0U; rep < 6U; ++rep) {
+                        for (uint32_t j = 0U; j < 64U; ++j) {
+                            loop_think.push_back(static_cast<uint32_t>('A' + (j % 26U)));
+                        }
+                    }
+                    loop_think.push_back(9000U);
+                    mb_loop.scripted_tokens = loop_think;
+                    mb_loop.post_think_close_tokens = make_ink_tokens(
+                        {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT},
+                        "RECOVERED_FROM_THINK_LOOP",
+                        {STRATA_INKLING2_TOKEN_END_MSG, 9000U});
+
+                    ServeConfig sc_loop{};
+                    sc_loop.engine            = ServeEngineKind::kInkling2;
+                    sc_loop.served_model_name = "inkling-2-mini";
+                    sc_loop.max_batch         = mode_batch;
+                    sc_loop.max_think_tokens  = 0U;
+                    StrataOpenAIServer srv_loop(sc_loop, &mb_loop);
+
+                    const std::string simple_body =
+                        "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+                    const std::string r_loop = send_on(
+                        srv_loop,
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                        std::to_string(simple_body.size()) + "\r\n\r\n" + simple_body);
+                    if (r_loop.find("HTTP/1.1 200 OK") == std::string::npos ||
+                        r_loop.find("RECOVERED_FROM_THINK_LOOP") == std::string::npos ||
+                        r_loop.find("\"finish_reason\":\"stop\"") == std::string::npos) {
+                        std::fprintf(stderr, "  [FAIL] strata_openai_server_unit_tests: 6k-3 (max_batch=%u) thinking-loop close failed\n",
+                                     mode_batch);
+                        ++fails;
+                    }
+                }
+
+                /* 6k-4. Concurrent B=2 batch test with --max-think-tokens firing inside run_batched_decode_iteration! */
+                {
+                    MockServeBackend mb_b2;
+                    mb_b2.mock_inkling2       = true;
+                    mb_b2.mock_step_delay_ms  = 2U;
+                    mb_b2.script_fn = [&](const std::vector<uint32_t>&, bool) -> std::vector<uint32_t> {
+                        std::vector<uint32_t> v = {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_THINK};
+                        for (uint32_t k = 0U; k < 120U; ++k) v.push_back(static_cast<uint32_t>('a' + (k % 26U)));
+                        v.push_back(9000U);
+                        return v;
+                    };
+                    mb_b2.post_think_close_tokens = make_ink_tokens(
+                        {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT},
+                        "BATCHED_BUDGET_OK",
+                        {STRATA_INKLING2_TOKEN_END_MSG, 9000U});
+
+                    ServeConfig sc_b2{};
+                    sc_b2.engine            = ServeEngineKind::kInkling2;
+                    sc_b2.served_model_name = "inkling-2-mini";
+                    sc_b2.max_batch         = 2U;
+                    sc_b2.max_think_tokens  = 20U;
+                    StrataOpenAIServer srv_b2(sc_b2, &mb_b2);
+
+                    const std::string b0 = "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"task A\"}]}";
+                    const std::string b1 = "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"task B\"}]}";
+                    std::string r0, r1;
+                    std::thread t0([&]() {
+                        r0 = send_on(srv_b2, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                     std::to_string(b0.size()) + "\r\n\r\n" + b0);
+                    });
+                    std::thread t1([&]() {
+                        r1 = send_on(srv_b2, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                     std::to_string(b1.size()) + "\r\n\r\n" + b1);
+                    });
+                    t0.join();
+                    t1.join();
+                    if (r0.find("BATCHED_BUDGET_OK") == std::string::npos ||
+                        r1.find("BATCHED_BUDGET_OK") == std::string::npos ||
+                        mb_b2.max_observed_batch.load() < 2U) {
+                        std::fprintf(stderr, "  [FAIL] strata_openai_server_unit_tests: 6k-4 concurrent B=2 think-budget failed (max_b=%u)\n",
+                                     mb_b2.max_observed_batch.load());
+                        ++fails;
+                    }
+                }
+
+                /* 6k-5. Mid-tool-call repetition-loop abort MUST emit an explicit visible notice
+                 *       instead of silently returning empty content + finish_reason=stop (solo & batched, JSON & SSE). */
+                for (uint32_t mode_batch : {1U, 2U}) {
+                    for (bool use_sse : {false, true}) {
+                        MockServeBackend mb_tc;
+                        mb_tc.mock_inkling2 = true;
+                        std::vector<uint32_t> loop_tc = make_ink_tokens(
+                            {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_THINK},
+                            "Write file.",
+                            {STRATA_INKLING2_TOKEN_END_MSG, STRATA_INKLING2_TOKEN_MSG_MODEL});
+                        const std::string hdr = "bash";
+                        for (unsigned char c : hdr) loop_tc.push_back(static_cast<uint32_t>(c));
+                        loop_tc.push_back(STRATA_INKLING2_TOKEN_INVOKE_JSON);
+                        const std::string pfx = "{\"command\":\"cat > ch.txt <<'EOF'\\n";
+                        for (unsigned char c : pfx) loop_tc.push_back(static_cast<uint32_t>(c));
+                        /* 4x exact 40-token block repeat inside unterminated JSON tool args -> trips ServeRepetitionGuard */
+                        const std::string blk = "The clock tower struck twelve again now. ";
+                        for (uint32_t rep = 0U; rep < 5U; ++rep) {
+                            for (unsigned char c : blk) loop_tc.push_back(static_cast<uint32_t>(c));
+                        }
+                        loop_tc.push_back(9000U);
+                        mb_tc.scripted_tokens = loop_tc;
+
+                        ServeConfig sc_tc{};
+                        sc_tc.engine            = ServeEngineKind::kInkling2;
+                        sc_tc.served_model_name = "inkling-2-mini";
+                        sc_tc.max_batch         = mode_batch;
+                        StrataOpenAIServer srv_tc(sc_tc, &mb_tc);
+
+                        const std::string req_tc =
+                            std::string("{\"model\":\"inkling-2-mini\",\"stream\":") + (use_sse ? "true" : "false") +
+                            ",\"temperature\":0,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\"}}}],"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"write chapter\"}]}";
+                        const std::string r_tc = send_on(
+                            srv_tc,
+                            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                            std::to_string(req_tc.size()) + "\r\n\r\n" + req_tc,
+                            /*shut_wr=*/!use_sse);
+                        if (r_tc.find("HTTP/1.1 200 OK") == std::string::npos ||
+                            r_tc.find("repetition loop") == std::string::npos ||
+                            r_tc.find("tool arguments") == std::string::npos ||
+                            r_tc.find("\"tool_calls\"") != std::string::npos) {
+                            std::fprintf(stderr,
+                                         "  [FAIL] strata_openai_server_unit_tests: 6k-5 mid-tool-call rep-loop notice missing (batch=%u sse=%d)\n",
+                                         mode_batch, use_sse ? 1 : 0);
+                            ++fails;
+                        }
+                    }
+                }
+
+                /* 6k-6. Solo `--no-refusal` multi-turn alt-slot prefix caching (survives stripped thinking)
+                 *       while maintaining strict stock <-> alt KV isolation! */
+                {
+                    MockServeBackend mb_alt;
+                    mb_alt.mock_inkling2 = true;
+                    mb_alt.mock_has_alt  = true;
+
+                    ServeConfig sc_alt{};
+                    sc_alt.engine            = ServeEngineKind::kInkling2;
+                    sc_alt.served_model_name = "inkling-2-mini";
+                    sc_alt.no_refusal        = true;
+                    sc_alt.alt_model_name    = "inkling-2-mini-norefusal";
+                    sc_alt.max_batch         = 1U;
+                    StrataOpenAIServer srv_alt(sc_alt, &mb_alt);
+
+                    auto extract_cached = [](const std::string& resp) -> long long {
+                        const std::string key = "\"cached_tokens\":";
+                        const size_t pos = resp.find(key);
+                        if (pos == std::string::npos) return -1LL;
+                        return std::strtoll(resp.c_str() + pos + key.size(), nullptr, 10);
+                    };
+
+                    const std::string stock_sys_long(320U, 'S');
+                    const std::string alt_sys_long(320U, 'A');
+
+                    /* 1. Seed stock Slot 0 */
+                    mb_alt.scripted_tokens = make_ink_tokens(
+                        {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT},
+                        "STOCK_T1",
+                        {STRATA_INKLING2_TOKEN_END_MSG, 9000U});
+                    const std::string s1 =
+                        "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                        "\"messages\":[{\"role\":\"system\",\"content\":\"" + stock_sys_long + "\"},"
+                        "{\"role\":\"user\",\"content\":\"Stock turn 1\"}]}";
+                    (void)send_on(srv_alt, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                           std::to_string(s1.size()) + "\r\n\r\n" + s1);
+
+                    /* 2. Alt Turn 1 (with thinking) -> cold prefill on scratch_slot_, saves alt checkpoints */
+                    mb_alt.gen_cursor = 0U;
+                    mb_alt.scripted_tokens = make_ink_tokens(
+                        {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_THINK},
+                        "private alt reasoning that OpenCode strips on next turn",
+                        {STRATA_INKLING2_TOKEN_END_MSG, STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT});
+                    const std::string a1_ans = "ALT_T1";
+                    for (unsigned char c : a1_ans) mb_alt.scripted_tokens.push_back(static_cast<uint32_t>(c));
+                    mb_alt.scripted_tokens.push_back(STRATA_INKLING2_TOKEN_END_MSG);
+                    mb_alt.scripted_tokens.push_back(9000U);
+                    const std::string a1 =
+                        "{\"model\":\"inkling-2-mini-norefusal\",\"stream\":false,\"temperature\":0,"
+                        "\"messages\":[{\"role\":\"system\",\"content\":\"" + alt_sys_long + "\"},"
+                        "{\"role\":\"user\",\"content\":\"Alt turn 1\"}]}";
+                    const std::string ra1 = send_on(
+                        srv_alt, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                 std::to_string(a1.size()) + "\r\n\r\n" + a1);
+
+                    /* 3. Alt Turn 2 (thinking stripped like OpenCode!) -> MUST hit alt prefix cache (> 300 tokens)! */
+                    mb_alt.gen_cursor = 0U;
+                    mb_alt.scripted_tokens = make_ink_tokens(
+                        {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT},
+                        "ALT_T2",
+                        {STRATA_INKLING2_TOKEN_END_MSG, 9000U});
+                    const std::string a2 =
+                        "{\"model\":\"inkling-2-mini-norefusal\",\"stream\":false,\"temperature\":0,"
+                        "\"messages\":[{\"role\":\"system\",\"content\":\"" + alt_sys_long + "\"},"
+                        "{\"role\":\"user\",\"content\":\"Alt turn 1\"},"
+                        "{\"role\":\"assistant\",\"content\":\"ALT_T1\"},"
+                        "{\"role\":\"user\",\"content\":\"Alt turn 2\"}]}";
+                    const std::string ra2 = send_on(
+                        srv_alt, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                 std::to_string(a2.size()) + "\r\n\r\n" + a2);
+                    const long long ca2 = extract_cached(ra2);
+
+                    /* 4. Stock follow-up -> MUST STILL hit stock Slot 0 (> 300 tokens), zero pollution! */
+                    mb_alt.gen_cursor = 0U;
+                    mb_alt.scripted_tokens = make_ink_tokens(
+                        {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT},
+                        "STOCK_T2",
+                        {STRATA_INKLING2_TOKEN_END_MSG, 9000U});
+                    const std::string s2 =
+                        "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                        "\"messages\":[{\"role\":\"system\",\"content\":\"" + stock_sys_long + "\"},"
+                        "{\"role\":\"user\",\"content\":\"Stock turn 1\"},"
+                        "{\"role\":\"assistant\",\"content\":\"STOCK_T1\"},"
+                        "{\"role\":\"user\",\"content\":\"Stock turn 2\"}]}";
+                    const std::string rs2 = send_on(
+                        srv_alt, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                 std::to_string(s2.size()) + "\r\n\r\n" + s2);
+                    const long long cs2 = extract_cached(rs2);
+
+                    /* 5. Stock request using alt's system prompt -> MUST NOT reuse alt cache (cached_tokens == 0)! */
+                    mb_alt.gen_cursor = 0U;
+                    mb_alt.scripted_tokens = make_ink_tokens(
+                        {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT},
+                        "STOCK_ISO",
+                        {STRATA_INKLING2_TOKEN_END_MSG, 9000U});
+                    const std::string s_iso =
+                        "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                        "\"messages\":[{\"role\":\"system\",\"content\":\"" + alt_sys_long + "\"},"
+                        "{\"role\":\"user\",\"content\":\"Cross check\"}]}";
+                    const std::string r_iso = send_on(
+                        srv_alt, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                 std::to_string(s_iso.size()) + "\r\n\r\n" + s_iso);
+                    const long long c_iso = extract_cached(r_iso);
+
+                    if (ra1.find("HTTP/1.1 200 OK") == std::string::npos ||
+                        ca2 < 300LL || cs2 < 300LL || c_iso != 0LL) {
+                        std::fprintf(stderr,
+                                     "  [FAIL] strata_openai_server_unit_tests: 6k-6 alt-slot prefix cache/isolation failed "
+                                     "(ca2=%lld cs2=%lld c_iso=%lld)\n",
+                                     ca2, cs2, c_iso);
+                        ++fails;
+                    }
+                }
+
+                /* 6k-7. Sampling CLI flags (`--temperature`, `--top-p`, `--top-k`), Inkling-2 built-in sampling defaults
+                 *       (`0.85 / 0.95 / 64`), `top_k=0` / `top_k>64` wire parsing (no silent drop to 20), and `/health` reporting. */
+                {
+                    /* (a) Wire parsing: `"top_k": 0` MUST stay 0 (unrestricted/max pool), NOT silently collapse to 20 */
+                    OpenAIChatRequest rq_k0{}, rq_k100{};
+                    std::string rerr;
+                    if (!parse_openai_chat_request(
+                            "{\"model\":\"inkling-2-mini\",\"top_k\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                            &rq_k0, &rerr) || !rq_k0.has_top_k || rq_k0.top_k != 0U ||
+                        !parse_openai_chat_request(
+                            "{\"model\":\"inkling-2-mini\",\"top_k\":100,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                            &rq_k100, &rerr) || !rq_k100.has_top_k || rq_k100.top_k != 100U) {
+                        std::fprintf(stderr,
+                                     "  [FAIL] strata_openai_server_unit_tests: 6k-7 top_k wire parse failed (k0=%u k100=%u)\n",
+                                     rq_k0.top_k, rq_k100.top_k);
+                        ++fails;
+                    }
+
+                    /* (b) CLI parsing: `--temperature`, `--top-p`, `--top-k` + Inkling-2 auto defaults (`0.85 / 64`) */
+                    ServeConfig sc_def{}, sc_cli{}, sc_bad{};
+                    std::string cerr;
+                    const char* av_def[] = {"strata_cli", "serve-inkling2"};
+                    const char* av_cli[] = {
+                        "strata_cli", "serve-inkling2",
+                        "--temperature", "0.92", "--top-p", "0.90", "--top-k", "48"
+                    };
+                    const char* av_bad[] = {"strata_cli", "serve-inkling2", "--temperature", "-0.5"};
+                    const int rc_def = parse_serve_cli_args(2, const_cast<char**>(av_def), &sc_def, &cerr);
+                    const int rc_cli = parse_serve_cli_args(8, const_cast<char**>(av_cli), &sc_cli, &cerr);
+                    const int rc_bad = parse_serve_cli_args(4, const_cast<char**>(av_bad), &sc_bad, &cerr);
+                    if (rc_def != 0 || rc_cli != 0 || rc_bad == 0) {
+                        std::fprintf(stderr,
+                                     "  [FAIL] strata_openai_server_unit_tests: 6k-7 CLI sampling flags failed (def=%d cli=%d bad=%d err=%s)\n",
+                                     rc_def, rc_cli, rc_bad, cerr.c_str());
+                        ++fails;
+                    } else {
+                        /* Verify Inkling-2 default server forwards `T=0.85, top_p=0.95, top_k=64` when omitted in JSON */
+                        MockServeBackend mb_s;
+                        mb_s.mock_inkling2 = true;
+                        mb_s.scripted_tokens = make_ink_tokens(
+                            {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT},
+                            "SAMP_OK", {STRATA_INKLING2_TOKEN_END_MSG, 9000U});
+                        StrataOpenAIServer srv_def(sc_def, &mb_s);
+                        const std::string req_omit =
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}";
+                        (void)send_on(srv_def,
+                                      "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                      std::to_string(req_omit.size()) + "\r\n\r\n" + req_omit);
+                        const std::string h_def = send_on(srv_def, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                        if (std::fabs(mb_s.last_samp.temperature - 0.85f) > 1e-4f ||
+                            std::fabs(mb_s.last_samp.top_p - 0.95f) > 1e-4f ||
+                            mb_s.last_samp.top_k != 64U ||
+                            h_def.find("\"default_temperature\":0.85") == std::string::npos ||
+                            h_def.find("\"default_top_k\":64") == std::string::npos) {
+                            std::fprintf(stderr,
+                                         "  [FAIL] strata_openai_server_unit_tests: 6k-7 Inkling-2 sampling defaults failed "
+                                         "(T=%.2f p=%.2f k=%u health=%s)\n",
+                                         mb_s.last_samp.temperature, mb_s.last_samp.top_p, mb_s.last_samp.top_k,
+                                         h_def.c_str());
+                            ++fails;
+                        }
+
+                        /* Verify explicit CLI flags `--temperature 0.92 --top-p 0.90 --top-k 48` propagate */
+                        mb_s.gen_cursor = 0U;
+                        StrataOpenAIServer srv_cli(sc_cli, &mb_s);
+                        (void)send_on(srv_cli,
+                                      "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                      std::to_string(req_omit.size()) + "\r\n\r\n" + req_omit);
+                        if (std::fabs(mb_s.last_samp.temperature - 0.92f) > 1e-4f ||
+                            std::fabs(mb_s.last_samp.top_p - 0.90f) > 1e-4f ||
+                            mb_s.last_samp.top_k != 48U) {
+                            std::fprintf(stderr,
+                                         "  [FAIL] strata_openai_server_unit_tests: 6k-7 explicit CLI sampling override failed "
+                                         "(T=%.2f p=%.2f k=%u)\n",
+                                         mb_s.last_samp.temperature, mb_s.last_samp.top_p, mb_s.last_samp.top_k);
+                            ++fails;
+                        }
+                    }
+                }
+
+                /* 6k-8. ServeRepetitionGuard catches 2nd verbatim occurrence of a >=320-token long cycle
+                 *       (exact MSG #13 402-token cycle shape) without false-positiving on <=300-token repeats or HTML lists. */
+                {
+                    ServeRepetitionGuard g_long{};
+                    bool tripped_long = false;
+                    uint32_t trip_at  = 0U;
+                    /* Build a 402-token cycle with all-unique 32-token windows inside one copy, repeated ONLY twice */
+                    std::vector<uint32_t> cycle402(402U);
+                    for (uint32_t i = 0U; i < 402U; ++i) cycle402[i] = 1000U + i;
+                    for (uint32_t pass = 0U; pass < 2U && !tripped_long; ++pass) {
+                        for (uint32_t i = 0U; i < 402U; ++i) {
+                            if (g_long.push_and_check(cycle402[i], /*in_thinking=*/false)) {
+                                tripped_long = true;
+                                trip_at = static_cast<uint32_t>(g_long.count);
+                                break;
+                            }
+                        }
+                    }
+                    /* Negative control: a 240-token span repeated twice (<320) + 20 varied HTML list lines (14-tok prefix) must NOT trip */
+                    ServeRepetitionGuard g_ok{};
+                    bool false_pos = false;
+                    for (uint32_t pass = 0U; pass < 2U; ++pass) {
+                        for (uint32_t i = 0U; i < 240U; ++i) {
+                            if (g_ok.push_and_check(2000U + i, false)) false_pos = true;
+                        }
+                    }
+                    for (uint32_t row = 0U; row < 20U; ++row) {
+                        for (uint32_t p = 0U; p < 14U; ++p) {
+                            if (g_ok.push_and_check(3000U + p, false)) false_pos = true;
+                        }
+                        for (uint32_t v = 0U; v < 10U; ++v) {
+                            if (g_ok.push_and_check(4000U + row * 100U + v, false)) false_pos = true;
+                        }
+                    }
+                    if (!tripped_long || g_long.tripped_period != 402U || g_long.tripped_repeats != 2U ||
+                        trip_at < 715U || trip_at > 735U || false_pos) {
+                        std::fprintf(stderr,
+                                     "  [FAIL] strata_openai_server_unit_tests: 6k-8 long-cycle guard failed "
+                                     "(tripped=%d period=%u reps=%u at=%u false_pos=%d)\n",
+                                     tripped_long ? 1 : 0, g_long.tripped_period, g_long.tripped_repeats,
+                                     trip_at, false_pos ? 1 : 0);
+                        ++fails;
+                    }
+                }
+
+                /* 6k-9. DFlash2 CLI flags, /health fields, and Batched Speculative Decode (B=1 & B=4):
+                 *       mid-block EOS stop, max_tokens clamp, prefix-cache key alignment, and repetition guard. */
+                {
+                    ServeConfig sc_df2{}, sc_nodf2{};
+                    std::string derr;
+                    const char* av_df2[] = {
+                        "strata_cli", "serve-inkling2",
+                        "--dflash2", "/tmp/fake_df2.strata",
+                        "--no-vcap", "--no-dflash2-bv",
+                        "--max-batch", "4", "--draft-k", "7"
+                    };
+                    const char* av_nodf2[] = {"strata_cli", "serve-inkling2", "--no-dflash2"};
+                    const int r1 = parse_serve_cli_args(10, const_cast<char**>(av_df2), &sc_df2, &derr);
+                    const int r2 = parse_serve_cli_args(3, const_cast<char**>(av_nodf2), &sc_nodf2, &derr);
+                    if (r1 != 0 || r2 != 0 ||
+                        !sc_df2.dflash2_explicit || sc_df2.no_dflash2 ||
+                        sc_df2.dflash2_path != "/tmp/fake_df2.strata" ||
+                        sc_df2.vcap || sc_df2.dflash2_bv || sc_df2.max_batch != 4U || sc_df2.draft_k != 7U ||
+                        !sc_nodf2.no_dflash2 || sc_nodf2.dflash2_explicit) {
+                        std::fprintf(stderr,
+                                     "  [FAIL] strata_openai_server_unit_tests: 6k-9 DFlash2 CLI parsing failed (r1=%d r2=%d err=%s)\n",
+                                     r1, r2, derr.c_str());
+                        ++fails;
+                    } else {
+                        /* (a) B=1 solo + B=4 concurrent batched spec decode with mid-block EOS & max_tokens clamp */
+                        ServeConfig sc_b4{};
+                        const char* av_b4[] = {"strata_cli", "serve-inkling2", "--max-batch", "4", "--draft-k", "7"};
+                        (void)parse_serve_cli_args(6, const_cast<char**>(av_b4), &sc_b4, &derr);
+                        MockServeBackend mb_df2;
+                        mb_df2.mock_inkling2     = true;
+                        mb_df2.mock_dflash2      = true;
+                        mb_df2.mock_vcap         = true;
+                        mb_df2.mock_dflash2_bv   = true;
+                        mb_df2.mock_spec_block_k = 4U; /* emits up to 5 tokens per call */
+                        mb_df2.mock_step_delay_ms = 6U;
+                        mb_df2.script_fn = [&](const std::vector<uint32_t>& prompt, bool) -> std::vector<uint32_t> {
+                            /* Distinguish requests by last char before model header */
+                            std::string body = "BLOCK_SPEC_MID_EOS_OK";
+                            for (size_t i = prompt.size(); i > 0U; --i) {
+                                const uint32_t t = prompt[i - 1U];
+                                if (t >= 'A' && t <= 'D') {
+                                    body = std::string("STREAM_") + static_cast<char>(t) + "_0123456789_DONE";
+                                    break;
+                                }
+                            }
+                            /* Append trailing tokens AFTER EOS 9000U to prove mid-block EOS never leaks them */
+                            auto toks = make_ink_tokens(
+                                {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT},
+                                body, {STRATA_INKLING2_TOKEN_END_MSG, 9000U, 'X', 'Y', 'Z'});
+                            return toks;
+                        };
+                        StrataOpenAIServer srv_df2(sc_b4, &mb_df2, /*warm_batch=*/false);
+
+                        const std::string health_df2 = send_on(srv_df2, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                        if (health_df2.find("\"dflash2\":true") == std::string::npos ||
+                            health_df2.find("\"vcap\":true") == std::string::npos ||
+                            health_df2.find("\"dflash2_bv\":true") == std::string::npos ||
+                            health_df2.find("\"slot_mib\":") == std::string::npos) {
+                            std::fprintf(stderr,
+                                         "  [FAIL] strata_openai_server_unit_tests: 6k-9 /health missing dflash2 fields: %s\n",
+                                         health_df2.c_str());
+                            ++fails;
+                        }
+
+                        /* Fire 4 concurrent requests to exercise B=4 spec_decode_batch + mid-block EOS */
+                        std::string resps[4];
+                        std::thread ths[4];
+                        const char tags[4] = {'A', 'B', 'C', 'D'};
+                        for (int k = 0; k < 4; ++k) {
+                            ths[k] = std::thread([&, k]() {
+                                const std::string rq =
+                                    std::string("{\"model\":\"inkling-2-mini\",\"stream\":false,\"enable_thinking\":false,"
+                                                "\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"req_") +
+                                    tags[k] + "\"}]}";
+                                resps[k] = send_on(
+                                    srv_df2,
+                                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                    std::to_string(rq.size()) + "\r\n\r\n" + rq);
+                            });
+                        }
+                        for (int k = 0; k < 4; ++k) ths[k].join();
+
+                        bool b4_ok = (mb_df2.spec_batch_calls.load() > 0ULL) &&
+                                     (mb_df2.max_observed_spec_batch.load() >= 2U);
+                        for (int k = 0; k < 4; ++k) {
+                            const std::string want = std::string("STREAM_") + tags[k] + "_0123456789_DONE";
+                            if (resps[k].find(want) == std::string::npos ||
+                                resps[k].find("XYZ") != std::string::npos ||
+                                resps[k].find("\"finish_reason\":\"stop\"") == std::string::npos) {
+                                b4_ok = false;
+                            }
+                        }
+
+                        /* (b) Solo max_tokens clamp inside a 5-token speculative block */
+                        mb_df2.mock_step_delay_ms = 0U;
+                        const std::string rq_lim =
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"enable_thinking\":false,"
+                            "\"max_tokens\":7,\"messages\":[{\"role\":\"user\",\"content\":\"req_A\"}]}";
+                        const std::string resp_lim = send_on(
+                            srv_df2,
+                            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                            std::to_string(rq_lim.size()) + "\r\n\r\n" + rq_lim);
+                        const bool lim_ok = (resp_lim.find("\"completion_tokens\":7") != std::string::npos) &&
+                                            (resp_lim.find("\"finish_reason\":\"length\"") != std::string::npos);
+
+                        /* (c) Mid-block ServeRepetitionGuard trip inside a 5-token speculative block */
+                        mb_df2.script_fn = [&](const std::vector<uint32_t>&, bool) -> std::vector<uint32_t> {
+                            std::string rep;
+                            for (int i = 0; i < 12; ++i) rep += "repeat_chunk_block_loop_0123456789! ";
+                            return make_ink_tokens(
+                                {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT},
+                                rep, {STRATA_INKLING2_TOKEN_END_MSG, 9000U});
+                        };
+                        const std::string rq_rep =
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"enable_thinking\":false,"
+                            "\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"rep_test\"}]}";
+                        const std::string resp_rep = send_on(
+                            srv_df2,
+                            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                            std::to_string(rq_rep.size()) + "\r\n\r\n" + rq_rep);
+                        const bool rep_ok = (resp_rep.find("\"finish_reason\":\"stop\"") != std::string::npos) &&
+                                            (resp_rep.find("\"completion_tokens\":512") == std::string::npos);
+
+                        if (!b4_ok || !lim_ok || !rep_ok) {
+                            std::fprintf(stderr,
+                                         "  [FAIL] strata_openai_server_unit_tests: 6k-9 batched DFlash2 failed "
+                                         "(b4_ok=%d calls=%llu maxB=%u lim_ok=%d rep_ok=%d)\n",
+                                         b4_ok ? 1 : 0,
+                                         static_cast<unsigned long long>(mb_df2.spec_batch_calls.load()),
+                                         mb_df2.max_observed_spec_batch.load(),
+                                         lim_ok ? 1 : 0, rep_ok ? 1 : 0);
+                            ++fails;
+                        }
+                    }
+                }
+
+                /* 6k-10. Inkling-2 Kintsugi-diagnosed channel-choice recovery (Form A untagged code, Form B
+                 *        hallucinated/undeclared tool calls, broken JSON repair/salvage, `<|content_xml|>`,
+                 *        and `!tools_enabled` GPU tool-invoke token masking). */
+                {
+                    auto run_parser = [&](bool tools_en, const ToolParamSchemas& sch, const std::string& raw,
+                                          bool allow_salvage, std::string* out_r, std::string* out_c,
+                                          std::vector<ParsedToolCall>* out_tc, bool* out_aborted) {
+                        OpenAIStreamParser p(/*in_thinking=*/true, tools_en, sch, {}, 1010ULL, /*inkling2_mode=*/true);
+                        out_r->clear();
+                        out_c->clear();
+                        out_tc->clear();
+                        for (size_t i = 0U; i < raw.size(); ++i) {
+                            auto d = p.feed_text(raw.substr(i, 1U));
+                            *out_r += d.reasoning_delta;
+                            *out_c += d.content_delta;
+                            out_tc->insert(out_tc->end(), d.tool_calls_delta.begin(), d.tool_calls_delta.end());
+                        }
+                        auto df = p.finish(allow_salvage);
+                        *out_r += df.reasoning_delta;
+                        *out_c += df.content_delta;
+                        out_tc->insert(out_tc->end(), df.tool_calls_delta.begin(), df.tool_calls_delta.end());
+                        *out_aborted = p.aborted_mid_tool();
+                    };
+
+                    std::string r, c;
+                    std::vector<ParsedToolCall> tcs;
+                    bool ab = false;
+                    ToolParamSchemas no_sch;
+                    ToolParamSchemas decl_sch;
+                    decl_sch["write_file"]["path"]    = "string";
+                    decl_sch["write_file"]["content"] = "string";
+
+                    /* (a) Form A: untagged `<|message_model|>\n<code><|end_message|>` recovered as fenced code;
+                     *     orphaned bare header `<|message_model|>bash<|end_message|>` suppressed cleanly. */
+                    run_parser(false, no_sch,
+                        "<|message_model|><|content_thinking|>Plan.<|end_message|>"
+                        "<|message_model|><|content_text|>Here is the function.<|end_message|>"
+                        "<|message_model|>\ndef add(a, b):\n    return a + b\n<|end_message|>"
+                        "<|message_model|>bash<|end_message|>"
+                        "<|content_model_end_sampling|>",
+                        true, &r, &c, &tcs, &ab);
+                    const bool ok_a = (r == "Plan.") && tcs.empty() &&
+                                      (c.find("Here is the function.") != std::string::npos) &&
+                                      (c.find("```\ndef add(a, b):\n    return a + b\n```") != std::string::npos) &&
+                                      (c.find("bash") == std::string::npos);
+
+                    /* (b) Form B (`!tools_enabled`): hallucinated `bash` tool call salvaged with `bash` fence, 0 tool_calls! */
+                    run_parser(false, no_sch,
+                        "<|message_model|><|content_text|>Run this:<|end_message|>"
+                        "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls -la\"}}<|end_message|>"
+                        "<|content_model_end_sampling|>",
+                        true, &r, &c, &tcs, &ab);
+                    const bool ok_b = tcs.empty() &&
+                                      (c.find("Run this:") != std::string::npos) &&
+                                      (c.find("```bash\nls -la\n```") != std::string::npos) &&
+                                      (c.find("```python") == std::string::npos);
+
+                    /* (c) `tools_enabled` with declared `write_file`: broken JSON (unescaped newline + trailing comma)
+                     *     repairs into valid `tool_calls`, while undeclared `python` salvages into fenced code! */
+                    run_parser(true, decl_sch,
+                        "<|message_model|>write_file<|content_invoke_tool_json|>"
+                        "{\"name\":\"write_file\",\"args\":{\"path\":\"a.py\",\"content\":\"x = 1\ny = 2\",}}<|end_message|>"
+                        "<|message_model|>python<|content_invoke_tool_json|>"
+                        "{\"name\":\"python\",\"args\":{\"code\":\"print(42)\"}}<|end_message|>"
+                        "<|content_model_end_sampling|>",
+                        true, &r, &c, &tcs, &ab);
+                    const bool ok_c = (tcs.size() == 1U) && (tcs[0].name == "write_file") &&
+                                      (tcs[0].arguments_json.find("x = 1\\ny = 2") != std::string::npos) &&
+                                      (c.find("```python\nprint(42)\n```") != std::string::npos);
+
+                    /* (d) Completely broken JSON / raw code inside `<|content_invoke_tool_json|>` is salvaged, not dropped! */
+                    run_parser(false, no_sch,
+                        "<|message_model|>python<|content_invoke_tool_json|>{\"name\":\"python\",\"args\":{\"code\":\"def hi():\\n    return 1\"<|end_message|>"
+                        "<|content_model_end_sampling|>",
+                        true, &r, &c, &tcs, &ab);
+                    const bool ok_d = tcs.empty() &&
+                                      (c.find("```python\ndef hi():\n    return 1\n```") != std::string::npos);
+
+                    /* (e) `<|content_xml|>` routed to content + rep-loop mid-tool `finish(false)` preserves `aborted_mid_tool()` */
+                    run_parser(false, no_sch,
+                        "<|message_model|><|content_xml|><div id=\"app\">ok</div><|end_message|><|content_model_end_sampling|>",
+                        true, &r, &c, &tcs, &ab);
+                    const bool ok_e1 = (c == "<div id=\"app\">ok</div>") && tcs.empty();
+                    run_parser(true, decl_sch,
+                        "<|message_model|>write_file<|content_invoke_tool_json|>{\"name\":\"write_file\",\"args\":{\"content\":\"loop...",
+                        false, &r, &c, &tcs, &ab);
+                    const bool ok_e2 = ab && c.empty() && tcs.empty();
+
+                    /* (f) Loopback HTTP check: `mask_tool_invoke` is true when no tools declared, false when tools declared */
+                    ServeConfig sc_m{};
+                    std::string merr;
+                    const char* av_m[] = {"strata_cli", "serve-inkling2"};
+                    (void)parse_serve_cli_args(2, const_cast<char**>(av_m), &sc_m, &merr);
+                    MockServeBackend mb_m;
+                    mb_m.mock_inkling2 = true;
+                    mb_m.scripted_tokens = make_ink_tokens(
+                        {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT},
+                        "MASK_OK", {STRATA_INKLING2_TOKEN_END_MSG, 9000U});
+                    StrataOpenAIServer srv_m(sc_m, &mb_m);
+                    const std::string rq_notools =
+                        "{\"model\":\"inkling-2-mini\",\"stream\":false,\"enable_thinking\":false,"
+                        "\"messages\":[{\"role\":\"user\",\"content\":\"write python\"}]}";
+                    (void)send_on(srv_m,
+                                  "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                  std::to_string(rq_notools.size()) + "\r\n\r\n" + rq_notools);
+                    const bool mask_when_notools = mb_m.last_samp.mask_tool_invoke;
+                    mb_m.gen_cursor = 0U;
+                    const std::string rq_withtools =
+                        "{\"model\":\"inkling-2-mini\",\"stream\":false,\"enable_thinking\":false,"
+                        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"python\",\"parameters\":{\"type\":\"object\"}}}],"
+                        "\"messages\":[{\"role\":\"user\",\"content\":\"write python\"}]}";
+                    (void)send_on(srv_m,
+                                  "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                  std::to_string(rq_withtools.size()) + "\r\n\r\n" + rq_withtools);
+                    const bool mask_when_withtools = mb_m.last_samp.mask_tool_invoke;
+                    const bool ok_f = mask_when_notools && !mask_when_withtools;
+
+                    if (!ok_a || !ok_b || !ok_c || !ok_d || !ok_e1 || !ok_e2 || !ok_f) {
+                        std::fprintf(stderr,
+                                     "  [FAIL] strata_openai_server_unit_tests: 6k-10 Inkling-2 tool-recovery/masking failed "
+                                     "(a=%d b=%d c=%d d=%d e1=%d e2=%d f=%d)\n",
+                                     ok_a ? 1 : 0, ok_b ? 1 : 0, ok_c ? 1 : 0, ok_d ? 1 : 0,
+                                     ok_e1 ? 1 : 0, ok_e2 ? 1 : 0, ok_f ? 1 : 0);
+                        ++fails;
+                    }
+                }
+
+                /* 6k-11. Phase 1 (Tier 1B) Batched Cold Prefill Admission + Mixed-Batch Routing +
+                 *        Sarathi-Serve Light Chunked Long-Prompt Prefill Interleaving. */
+                {
+                    auto make_ascii_ink = [](const std::string& raw) -> std::vector<uint32_t> {
+                        std::vector<uint32_t> v;
+                        v.reserve(raw.size() + 1U);
+                        for (unsigned char ch : raw) v.push_back(static_cast<uint32_t>(ch));
+                        v.push_back(9000U);
+                        return v;
+                    };
+                    auto prompt_to_ascii = [](const std::vector<uint32_t>& ids) -> std::string {
+                        std::string s;
+                        s.reserve(ids.size());
+                        for (uint32_t id : ids) {
+                            if (id < 256U) s.push_back(static_cast<char>(id));
+                        }
+                        return s;
+                    };
+                    auto extract_cached = [](const std::string& resp) -> long long {
+                        const std::string key = "\"cached_tokens\":";
+                        const size_t pos = resp.find(key);
+                        if (pos == std::string::npos) return -1LL;
+                        return std::strtoll(resp.c_str() + pos + key.size(), nullptr, 10);
+                    };
+
+                    /* (a) 6 simultaneous cold short requests (3 tool-less + 3 tool-enabled, heterogeneous lengths)
+                     *     MUST trigger `prefill_batch` (`calls >= 1`, `max_batch >= 2`), deliver all 6 cleanly,
+                     *     and forward `mask_tool_invoke` identically (true when no tools, false when tools declared)! */
+                    {
+                        ServeConfig sc_pb{};
+                        sc_pb.engine            = ServeEngineKind::kInkling2;
+                        sc_pb.served_model_name = "inkling-2-mini";
+                        sc_pb.enable_thinking   = false;
+                        sc_pb.effort            = "none";
+                        sc_pb.max_batch         = 8U;
+
+                        MockServeBackend mb_pb;
+                        mb_pb.mock_inkling2         = true;
+                        mb_pb.mock_prefill_delay_ms = 4U;
+                        mb_pb.mock_step_delay_ms    = 1U;
+                        mb_pb.script_fn = [&](const std::vector<uint32_t>& ids, bool) -> std::vector<uint32_t> {
+                            const std::string ps = prompt_to_ascii(ids);
+                            for (int k = 0; k < 6; ++k) {
+                                const std::string tag = "COLD_WAVE_ITEM_" + std::to_string(k) + "_END";
+                                if (ps.find(tag) != std::string::npos) {
+                                    if (k % 2 == 1) {
+                                        return make_ink_tokens(
+                                            {STRATA_INKLING2_TOKEN_MSG_MODEL, STRATA_INKLING2_TOKEN_CONTENT_TEXT},
+                                            "REPLY_COLD_" + std::to_string(k) + "_OK",
+                                            {STRATA_INKLING2_TOKEN_END_MSG, 9000U});
+                                    }
+                                    return make_ascii_ink("REPLY_COLD_" + std::to_string(k) + "_OK<|end_message|>");
+                                }
+                            }
+                            if (ps.find("SOLO_COLD_ONLY") != std::string::npos) {
+                                return make_ascii_ink("SOLO_COLD_OK<|end_message|>");
+                            }
+                            return make_ascii_ink("UNEXPECTED<|end_message|>");
+                        };
+
+                        StrataOpenAIServer srv_pb(sc_pb, &mb_pb, /*warm_batch=*/false);
+
+                        /* Verify solo c=1 cold request takes exact single-slot path (prefill_batch_calls == 0) */
+                        const std::string solo_rq =
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"SOLO_COLD_ONLY\"}]}";
+                        const std::string solo_resp = send_on(
+                            srv_pb,
+                            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                            std::to_string(solo_rq.size()) + "\r\n\r\n" + solo_rq);
+                        const bool solo_ok = (solo_resp.find("HTTP/1.1 200 OK") != std::string::npos) &&
+                                             (solo_resp.find("SOLO_COLD_OK") != std::string::npos) &&
+                                             (mb_pb.prefill_batch_calls.load() == 0ULL);
+
+                        /* Fire 6 simultaneous cold short requests (even indices: no tools; odd indices: tools declared) */
+                        std::string resps[6];
+                        std::thread ths[6];
+                        std::atomic<int> ready_cnt{0};
+                        for (int k = 0; k < 6; ++k) {
+                            ths[k] = std::thread([&, k]() {
+                                const std::string pad(static_cast<size_t>(k * 12), 'p');
+                                const std::string tools_json = (k % 2 == 1)
+                                    ? "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"calc\",\"parameters\":{\"type\":\"object\"}}}],"
+                                    : "";
+                                const std::string body =
+                                    "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false," +
+                                    tools_json +
+                                    "\"messages\":[{\"role\":\"user\",\"content\":\"COLD_WAVE_ITEM_" +
+                                    std::to_string(k) + "_END " + pad + "\"}]}";
+                                const std::string req =
+                                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                    std::to_string(body.size()) + "\r\n\r\n" + body;
+                                ready_cnt.fetch_add(1);
+                                while (ready_cnt.load() < 6) std::this_thread::yield();
+                                resps[k] = send_on(srv_pb, req);
+                            });
+                        }
+                        for (int k = 0; k < 6; ++k) ths[k].join();
+
+                        bool all_cold_ok = solo_ok &&
+                                           (mb_pb.prefill_batch_calls.load() >= 1ULL) &&
+                                           (mb_pb.max_observed_prefill_batch.load() >= 2U) &&
+                                           (mb_pb.prefill_batch_alt_errors.load() == 0ULL) &&
+                                           (mb_pb.prefill_batch_noncold_errors.load() == 0ULL) &&
+                                           (mb_pb.prefill_batch_mask_true.load() >= 1ULL) &&
+                                           (mb_pb.prefill_batch_mask_false.load() >= 1ULL);
+                        for (int k = 0; k < 6; ++k) {
+                            const std::string want = "REPLY_COLD_" + std::to_string(k) + "_OK";
+                            if (resps[k].find("HTTP/1.1 200 OK") == std::string::npos ||
+                                resps[k].find(want) == std::string::npos ||
+                                resps[k].find("\"finish_reason\":\"stop\"") == std::string::npos) {
+                                all_cold_ok = false;
+                            }
+                        }
+                        if (!all_cold_ok) {
+                            std::fprintf(stderr,
+                                         "  [FAIL] strata_openai_server_unit_tests: 6k-11(a) batched cold prefill failed "
+                                         "(solo=%d calls=%llu maxB=%u maskT=%llu maskF=%llu altErr=%llu nonColdErr=%llu)\n",
+                                         solo_ok ? 1 : 0,
+                                         static_cast<unsigned long long>(mb_pb.prefill_batch_calls.load()),
+                                         mb_pb.max_observed_prefill_batch.load(),
+                                         static_cast<unsigned long long>(mb_pb.prefill_batch_mask_true.load()),
+                                         static_cast<unsigned long long>(mb_pb.prefill_batch_mask_false.load()),
+                                         static_cast<unsigned long long>(mb_pb.prefill_batch_alt_errors.load()),
+                                         static_cast<unsigned long long>(mb_pb.prefill_batch_noncold_errors.load()));
+                            ++fails;
+                        }
+                    }
+
+                    /* (b) Mixed wave: 2 cold short stock + 1 cached prefix hit + 1 `--no-refusal` + 1 vision image
+                     *     MUST route cleanly without corrupting slots, prefix cache, or stock/alt isolation! */
+                    {
+                        ServeConfig sc_mix{};
+                        sc_mix.engine            = ServeEngineKind::kInkling2;
+                        sc_mix.served_model_name = "inkling-2-mini";
+                        sc_mix.no_refusal        = true;
+                        sc_mix.alt_model_name    = "inkling-2-mini-norefusal";
+                        sc_mix.enable_thinking   = false;
+                        sc_mix.effort            = "none";
+                        sc_mix.max_batch         = 8U;
+
+                        MockServeBackend mb_mix;
+                        mb_mix.mock_inkling2         = true;
+                        mb_mix.mock_has_alt          = true;
+                        mb_mix.mock_has_vision       = true;
+                        mb_mix.mock_prefill_delay_ms = 4U;
+                        mb_mix.mock_step_delay_ms    = 1U;
+                        mb_mix.script_fn = [&](const std::vector<uint32_t>& ids, bool alt_wo) -> std::vector<uint32_t> {
+                            const std::string ps = prompt_to_ascii(ids);
+                            if (ps.find("MIX_CACHED_T2") != std::string::npos) {
+                                return make_ascii_ink("MIX_CACHED_T2_OK<|end_message|>");
+                            }
+                            if (ps.find("MIX_CACHED_T1") != std::string::npos) {
+                                return make_ascii_ink("MIX_CACHED_T1_ANS<|end_message|>");
+                            }
+                            if (ps.find("MIX_COLD_1") != std::string::npos) {
+                                return make_ascii_ink("MIX_COLD_1_OK<|end_message|>");
+                            }
+                            if (ps.find("MIX_COLD_2") != std::string::npos) {
+                                return make_ascii_ink("MIX_COLD_2_OK<|end_message|>");
+                            }
+                            if (ps.find("MIX_ALT_REQ") != std::string::npos) {
+                                return make_ascii_ink(alt_wo ? "MIX_ALT_OK<|end_message|>" : "MIX_ALT_WRONG_STOCK<|end_message|>");
+                            }
+                            if (ps.find("MIX_IMG_REQ") != std::string::npos) {
+                                return make_ascii_ink("MIX_IMG_OK<|end_message|>");
+                            }
+                            return make_ascii_ink("MIX_UNEXPECTED<|end_message|>");
+                        };
+
+                        StrataOpenAIServer srv_mix(sc_mix, &mb_mix, /*warm_batch=*/false);
+
+                        /* Step 1: Seed one cached slot with Turn 1 */
+                        const std::string seed_body =
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"MIX_CACHED_T1\"}]}";
+                        const std::string seed_resp = send_on(
+                            srv_mix,
+                            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                            std::to_string(seed_body.size()) + "\r\n\r\n" + seed_body);
+
+                        /* Step 2: Launch 5-way mixed wave concurrently (2 cold + 1 cached follow-up + 1 alt + 1 image) */
+                        const std::string mix_bodies[5] = {
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"MIX_COLD_1\"}]}",
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"MIX_COLD_2\"}]}",
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"MIX_CACHED_T1\"},"
+                            "{\"role\":\"assistant\",\"content\":\"MIX_CACHED_T1_ANS\"},"
+                            "{\"role\":\"user\",\"content\":\"MIX_CACHED_T2\"}]}",
+                            "{\"model\":\"inkling-2-mini-norefusal\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"MIX_ALT_REQ\"}]}",
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":["
+                            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,SU1HX0E=\"}},"
+                            "{\"type\":\"text\",\"text\":\"MIX_IMG_REQ\"}]}]}"
+                        };
+                        const std::string mix_wants[5] = {
+                            "MIX_COLD_1_OK", "MIX_COLD_2_OK", "MIX_CACHED_T2_OK", "MIX_ALT_OK", "MIX_IMG_OK"
+                        };
+                        std::string mix_resps[5];
+                        std::thread mix_ths[5];
+                        std::atomic<int> mix_ready{0};
+                        for (int k = 0; k < 5; ++k) {
+                            mix_ths[k] = std::thread([&, k]() {
+                                const std::string req =
+                                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                    std::to_string(mix_bodies[k].size()) + "\r\n\r\n" + mix_bodies[k];
+                                mix_ready.fetch_add(1);
+                                while (mix_ready.load() < 5) std::this_thread::yield();
+                                mix_resps[k] = send_on(srv_mix, req);
+                            });
+                        }
+                        for (int k = 0; k < 5; ++k) mix_ths[k].join();
+
+                        const long long c_cold1  = extract_cached(mix_resps[0]);
+                        const long long c_cold2  = extract_cached(mix_resps[1]);
+                        const long long c_hit    = extract_cached(mix_resps[2]);
+                        bool mix_ok = (seed_resp.find("MIX_CACHED_T1_ANS") != std::string::npos) &&
+                                      (mb_mix.prefill_batch_calls.load() >= 1ULL) &&
+                                      (mb_mix.max_observed_prefill_batch.load() >= 2U) &&
+                                      (mb_mix.prefill_batch_alt_errors.load() == 0ULL) &&
+                                      (mb_mix.prefill_batch_noncold_errors.load() == 0ULL) &&
+                                      (mb_mix.alt_slot_mismatch_errors.load() == 0ULL) &&
+                                      (mb_mix.image_prefill_calls >= 1ULL) &&
+                                      (c_cold1 == 0LL) && (c_cold2 == 0LL) && (c_hit > 0LL);
+                        for (int k = 0; k < 5; ++k) {
+                            if (mix_resps[k].find("HTTP/1.1 200 OK") == std::string::npos ||
+                                mix_resps[k].find(mix_wants[k]) == std::string::npos) {
+                                mix_ok = false;
+                            }
+                        }
+                        if (!mix_ok) {
+                            std::fprintf(stderr,
+                                         "  [FAIL] strata_openai_server_unit_tests: 6k-11(b) mixed batch routing failed "
+                                         "(pb_calls=%llu pb_max=%u img=%llu c1=%lld c2=%lld chit=%lld altErr=%llu pbAltErr=%llu nonCold=%llu)\n",
+                                         static_cast<unsigned long long>(mb_mix.prefill_batch_calls.load()),
+                                         mb_mix.max_observed_prefill_batch.load(),
+                                         static_cast<unsigned long long>(mb_mix.image_prefill_calls),
+                                         c_cold1, c_cold2, c_hit,
+                                         static_cast<unsigned long long>(mb_mix.alt_slot_mismatch_errors.load()),
+                                         static_cast<unsigned long long>(mb_mix.prefill_batch_alt_errors.load()),
+                                         static_cast<unsigned long long>(mb_mix.prefill_batch_noncold_errors.load()));
+                            ++fails;
+                        }
+                    }
+
+                    /* (c) Sarathi-Serve Light: solo long prompt prefills monolithically (zero overhead),
+                     *     while a late-arriving >1024-token prompt during active decoding interleaves
+                     *     1024-token prefill chunks alongside decode iterations without starving active streams! */
+                    {
+                        ServeConfig sc_ch{};
+                        sc_ch.engine            = ServeEngineKind::kInkling2;
+                        sc_ch.served_model_name = "inkling-2-mini";
+                        sc_ch.enable_thinking   = false;
+                        sc_ch.effort            = "none";
+                        sc_ch.max_batch         = 4U;
+
+                        MockServeBackend mb_ch;
+                        mb_ch.mock_inkling2       = true;
+                        mb_ch.record_sched_events = true;
+                        mb_ch.script_fn = [&](const std::vector<uint32_t>& ids, bool) -> std::vector<uint32_t> {
+                            const std::string ps = prompt_to_ascii(ids);
+                            if (ps.find("SOLO_LONG_TAG") != std::string::npos) {
+                                return make_ascii_ink("SOLO_LONG_DONE<|end_message|>");
+                            }
+                            if (ps.find("LATE_LONG_T2") != std::string::npos) {
+                                return make_ascii_ink("LATE_LONG_T2_CACHED_OK<|end_message|>");
+                            }
+                            if (ps.find("LATE_LONG_TAG") != std::string::npos) {
+                                return make_ascii_ink("LATE_LONG_DONE<|end_message|>");
+                            }
+                            if (ps.find("ACTIVE_STREAM_1") != std::string::npos) {
+                                return make_ascii_ink("ACT1_0123456789_ABCDEFGHIJ_0123456789_DONE<|end_message|>");
+                            }
+                            if (ps.find("ACTIVE_STREAM_2") != std::string::npos) {
+                                return make_ascii_ink("ACT2_9876543210_ZYXWVUTSRQ_9876543210_DONE<|end_message|>");
+                            }
+                            return make_ascii_ink("CH_UNEXPECTED<|end_message|>");
+                        };
+
+                        StrataOpenAIServer srv_ch(sc_ch, &mb_ch, /*warm_batch=*/false);
+
+                        /* (c-1) Solo c=1 long prompt (~2800 toks) MUST stay monolithic (1 prefill call > 2500 toks) */
+                        const std::string solo_long_txt = "SOLO_LONG_TAG " + std::string(2800U, 'L');
+                        const std::string solo_long_body =
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"" + solo_long_txt + "\"}]}";
+                        const std::string solo_long_resp = send_on(
+                            srv_ch,
+                            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                            std::to_string(solo_long_body.size()) + "\r\n\r\n" + solo_long_body);
+                        bool solo_mono_ok = (solo_long_resp.find("SOLO_LONG_DONE") != std::string::npos);
+                        uint32_t solo_max_prefill = 0U;
+                        {
+                            std::lock_guard<std::mutex> elk(mb_ch.event_mtx);
+                            for (const auto& ev : mb_ch.sched_events) {
+                                if (ev.kind == MockServeBackend::SchedEvent::kPrefill && ev.count > solo_max_prefill) {
+                                    solo_max_prefill = ev.count;
+                                }
+                            }
+                            mb_ch.sched_events.clear();
+                        }
+                        if (solo_max_prefill <= 2500U) solo_mono_ok = false;
+
+                        /* (c-2) Start 2 active streams, wait until they are decoding, then send a 3100-tok late prompt */
+                        mb_ch.mock_step_delay_ms = 2U;
+                        const std::string act_body_1 =
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"ACTIVE_STREAM_1\"}]}";
+                        const std::string act_body_2 =
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"ACTIVE_STREAM_2\"}]}";
+                        const std::string late_long_txt = "LATE_LONG_TAG " + std::string(3100U, 'X');
+                        const std::string late_long_body =
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"" + late_long_txt + "\"}]}";
+
+                        std::string r_act1, r_act2, r_late;
+                        std::thread th_a1([&]() {
+                            r_act1 = send_on(
+                                srv_ch,
+                                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                std::to_string(act_body_1.size()) + "\r\n\r\n" + act_body_1);
+                        });
+                        std::thread th_a2([&]() {
+                            r_act2 = send_on(
+                                srv_ch,
+                                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                std::to_string(act_body_2.size()) + "\r\n\r\n" + act_body_2);
+                        });
+
+                        /* Wait until both active streams are mid-decode (batch_decode_calls >= 2) */
+                        const auto wait_t0 = SteadyClock::now();
+                        while (mb_ch.batch_decode_calls.load() < 2ULL &&
+                               srv_elapsed_ms(wait_t0, SteadyClock::now()) < 2000.0) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        }
+                        const size_t ev_before_late = [&]() {
+                            std::lock_guard<std::mutex> elk(mb_ch.event_mtx);
+                            return mb_ch.sched_events.size();
+                        }();
+                        std::thread th_late([&]() {
+                            r_late = send_on(
+                                srv_ch,
+                                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                std::to_string(late_long_body.size()) + "\r\n\r\n" + late_long_body);
+                        });
+                        th_a1.join();
+                        th_a2.join();
+                        th_late.join();
+
+                        /* Analyze scheduler event trace after the late prompt was fired */
+                        uint32_t chunk_prefills_le1024 = 0U;
+                        uint32_t full_1024_chunks      = 0U;
+                        uint32_t oversz_prefills       = 0U;
+                        size_t   first_chunk_idx       = SIZE_MAX;
+                        size_t   last_chunk_idx        = 0U;
+                        uint32_t interleaved_decodes   = 0U;
+                        {
+                            std::lock_guard<std::mutex> elk(mb_ch.event_mtx);
+                            for (size_t i = ev_before_late; i < mb_ch.sched_events.size(); ++i) {
+                                const auto& ev = mb_ch.sched_events[i];
+                                if (ev.kind == MockServeBackend::SchedEvent::kPrefill) {
+                                    if (ev.count > kServeChunkedPrefillChunkToks) {
+                                        ++oversz_prefills;
+                                    } else {
+                                        ++chunk_prefills_le1024;
+                                        if (ev.count == kServeChunkedPrefillChunkToks) ++full_1024_chunks;
+                                        if (first_chunk_idx == SIZE_MAX) first_chunk_idx = i;
+                                        last_chunk_idx = i;
+                                    }
+                                }
+                            }
+                            if (first_chunk_idx != SIZE_MAX && last_chunk_idx > first_chunk_idx) {
+                                for (size_t i = first_chunk_idx + 1U; i < last_chunk_idx; ++i) {
+                                    const auto k = mb_ch.sched_events[i].kind;
+                                    if (k == MockServeBackend::SchedEvent::kDecodeBatch ||
+                                        k == MockServeBackend::SchedEvent::kDecodeStep ||
+                                        k == MockServeBackend::SchedEvent::kSpecBatch) {
+                                        ++interleaved_decodes;
+                                    }
+                                }
+                            }
+                        }
+
+                        /* (c-3) Follow-up to the chunked long prompt MUST hit its cached prefix (> 3000 toks) */
+                        mb_ch.mock_step_delay_ms = 0U;
+                        const std::string late_t2_body =
+                            "{\"model\":\"inkling-2-mini\",\"stream\":false,\"temperature\":0,\"enable_thinking\":false,"
+                            "\"messages\":[{\"role\":\"user\",\"content\":\"" + late_long_txt + "\"},"
+                            "{\"role\":\"assistant\",\"content\":\"LATE_LONG_DONE\"},"
+                            "{\"role\":\"user\",\"content\":\"LATE_LONG_T2\"}]}";
+                        const std::string r_late_t2 = send_on(
+                            srv_ch,
+                            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                            std::to_string(late_t2_body.size()) + "\r\n\r\n" + late_t2_body);
+                        const long long late_t2_cached = extract_cached(r_late_t2);
+
+                        const bool chunk_ok =
+                            solo_mono_ok &&
+                            (r_act1.find("ACT1_0123456789_ABCDEFGHIJ_0123456789_DONE") != std::string::npos) &&
+                            (r_act2.find("ACT2_9876543210_ZYXWVUTSRQ_9876543210_DONE") != std::string::npos) &&
+                            (r_late.find("LATE_LONG_DONE") != std::string::npos) &&
+                            (r_late_t2.find("LATE_LONG_T2_CACHED_OK") != std::string::npos) &&
+                            (late_t2_cached > 3000LL) &&
+                            (oversz_prefills == 0U) &&
+                            (chunk_prefills_le1024 >= 3U) &&
+                            (full_1024_chunks >= 2U) &&
+                            (interleaved_decodes >= 2U);
+                        if (!chunk_ok) {
+                            std::fprintf(stderr,
+                                         "  [FAIL] strata_openai_server_unit_tests: 6k-11(c) chunked long-prompt interleaving failed "
+                                         "(solo_mono=%d solo_max=%u chunks=%u full1024=%u oversz=%u inter_dec=%u t2_cached=%lld)\n",
+                                         solo_mono_ok ? 1 : 0, solo_max_prefill,
+                                         chunk_prefills_le1024, full_1024_chunks, oversz_prefills,
+                                         interleaved_decodes, late_t2_cached);
                             ++fails;
                         }
                     }

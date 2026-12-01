@@ -14,9 +14,15 @@ bench_data/
 *.tmp
 .DS_Store
 evals/
+results/
+apex_card*.md
+baseline_unified.json
 pocket-watch*.html
 pocket-watch*.md
 strata-m5-benchmark-card.png
+scripts/tinker_inkling2/
+tinker-first-session/
+tinker_runs/
 
 # Internal session handoffs & build logs (local-only)
 HANDOFF.md

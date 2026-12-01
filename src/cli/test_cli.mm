@@ -34,9 +34,11 @@
 #include <dirent.h>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -1189,6 +1191,339 @@ static bool run_inkling2_turbo_cli_test(const std::string& v1_dir, const std::st
         strata_inkling2_free_bundle(&bdl_v2);
         return false;
     }
+
+    /* 3b. Multi-module + Tinker shared-outer 3D MoE (NVFP4 + MXFP8) + unembed/FR-Spec + stacked `--lora` test */
+    {
+        auto write_f32_safetensors = [](const std::string& path,
+                                        const std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<float>>>& items) -> bool {
+            std::ostringstream hdr;
+            hdr << "{";
+            uint64_t off = 0ULL;
+            for (size_t i = 0U; i < items.size(); ++i) {
+                const auto& [name, shape, data] = items[i];
+                const uint64_t nbytes = static_cast<uint64_t>(data.size()) * sizeof(float);
+                if (i > 0U) hdr << ",";
+                hdr << "\"" << name << "\":{\"dtype\":\"F32\",\"shape\":[";
+                for (size_t d = 0U; d < shape.size(); ++d) {
+                    if (d > 0U) hdr << ",";
+                    hdr << shape[d];
+                }
+                hdr << "],\"data_offsets\":[" << off << "," << (off + nbytes) << "]}";
+                off += nbytes;
+            }
+            hdr << "}";
+            const std::string hstr = hdr.str();
+            const uint64_t hlen = static_cast<uint64_t>(hstr.size());
+            std::vector<uint8_t> out(8U + hstr.size() + static_cast<size_t>(off), 0U);
+            std::memcpy(out.data(), &hlen, 8U);
+            std::memcpy(out.data() + 8U, hstr.data(), hstr.size());
+            uint64_t cur_off = 8ULL + hlen;
+            for (const auto& item : items) {
+                const auto& data = std::get<2>(item);
+                const size_t nb = data.size() * sizeof(float);
+                std::memcpy(out.data() + cur_off, data.data(), nb);
+                cur_off += nb;
+            }
+            return write_all_bytes(path, out);
+        };
+
+        auto make_vec = [](size_t n, float val) { return std::vector<float>(n, val); };
+
+        const StrataInkling2Header& h1 = bdl_v1.hdr;
+        const uint32_t H    = h1.cfg.hidden_size;
+        const uint32_t E    = h1.cfg.num_experts;
+        const uint32_t IFF  = h1.cfg.intermediate_size;
+        const uint32_t R    = 2U;
+        uint32_t nv_l = 0U, mx_l = 0U, core_l = 0U;
+        bool has_nv = false, has_mx = false, has_core = false;
+        for (uint32_t l = 0U; l < h1.cfg.num_phys_layers; ++l) {
+            if (!has_nv && h1.layers[l].experts_w13.dtype == STRATA_INKLING2_DTYPE_NVFP4) { nv_l = l; has_nv = true; }
+            if (!has_mx && h1.layers[l].experts_w13.dtype == STRATA_INKLING2_DTYPE_MXFP8) { mx_l = l; has_mx = true; }
+            if (!has_core && h1.layers[l].in_loop_core != 0U) { core_l = l; has_core = true; }
+        }
+
+        const std::string lora1_dir  = v2_dir + "_lora1";
+        const std::string lora2_dir  = v2_dir + "_lora2";
+        const std::string bad_dir    = v2_dir + "_lora_bad";
+        const std::string dst_one    = v2_dir + "_merged1";
+        const std::string dst_stack  = v2_dir + "_merged_stack";
+        const std::string dst_bad    = v2_dir + "_merged_bad";
+        (void)::mkdir(lora1_dir.c_str(), 0755);
+        (void)::mkdir(lora2_dir.c_str(), 0755);
+        (void)::mkdir(bad_dir.c_str(), 0755);
+
+        bool lora_test_ok = true;
+        const uint32_t R2 = 5U; /* Covers both 4-way k-unrolled AXPY and scalar tail */
+        const std::string cfg1 = "{\"r\":2,\"lora_alpha\":4,\"peft_type\":\"LORA\"}";
+        const std::string cfg2 = "{\"r\":5,\"lora_alpha\":5,\"peft_type\":\"LORA\"}";
+        lora_test_ok = lora_test_ok && write_all_bytes(lora1_dir + "/adapter_config.json",
+            std::vector<uint8_t>(cfg1.begin(), cfg1.end()));
+        lora_test_ok = lora_test_ok && write_all_bytes(lora2_dir + "/adapter_config.json",
+            std::vector<uint8_t>(cfg2.begin(), cfg2.end()));
+        lora_test_ok = lora_test_ok && write_all_bytes(bad_dir + "/adapter_config.json",
+            std::vector<uint8_t>(cfg1.begin(), cfg1.end()));
+
+        using STItem = std::tuple<std::string, std::vector<uint64_t>, std::vector<float>>;
+        std::vector<STItem> items1;
+        const auto& l0 = h1.layers[0];
+        /* Attention Q4_A (`wq_du`, `wo_ud`), Q8_0 (`wr_du`), F16 raw (`attn_sink_proj`), F32 router (`mlp.gate`) */
+        items1.push_back({"base_model.model.model.llm.layers.0.attn.wq_du.lora_A.weight", {R, l0.wq.shape1}, make_vec(R * l0.wq.shape1, 0.05f)});
+        items1.push_back({"base_model.model.model.llm.layers.0.attn.wq_du.lora_B.weight", {l0.wq.shape0, R}, make_vec(l0.wq.shape0 * R, 0.05f)});
+        items1.push_back({"base_model.model.model.llm.layers.0.attn.wo_ud.lora_A.weight", {R, l0.wo.shape1}, make_vec(R * l0.wo.shape1, 0.04f)});
+        items1.push_back({"base_model.model.model.llm.layers.0.attn.wo_ud.lora_B.weight", {l0.wo.shape0, R}, make_vec(l0.wo.shape0 * R, 0.04f)});
+        items1.push_back({"base_model.model.model.llm.layers.0.attn.wr_du.lora_A.weight", {R, l0.wr.shape1}, make_vec(R * l0.wr.shape1, 0.05f)});
+        items1.push_back({"base_model.model.model.llm.layers.0.attn.wr_du.lora_B.weight", {l0.wr.shape0, R}, make_vec(l0.wr.shape0 * R, 0.05f)});
+        items1.push_back({"base_model.model.model.llm.layers.0.attn.attn_sink_proj.lora_A.weight", {R, l0.attn_sink_proj.shape1}, make_vec(R * l0.attn_sink_proj.shape1, 0.10f)});
+        items1.push_back({"base_model.model.model.llm.layers.0.attn.attn_sink_proj.lora_B.weight", {l0.attn_sink_proj.shape0, R}, make_vec(l0.attn_sink_proj.shape0 * R, 0.05f)});
+        items1.push_back({"base_model.model.model.llm.layers.0.mlp.gate.lora_A.weight", {R, l0.moe_gate_weight.shape1}, make_vec(R * l0.moe_gate_weight.shape1, 0.10f)});
+        items1.push_back({"base_model.model.model.llm.layers.0.mlp.gate.lora_B.weight", {l0.moe_gate_weight.shape0, R}, make_vec(l0.moe_gate_weight.shape0 * R, 0.05f)});
+        /* Unembed (with padded vocab rows to test padded->unpadded slice) + FR-Spec sync */
+        items1.push_back({"base_model.model.model.unembed_tokens.lora_A.weight", {R, H}, make_vec(R * H, 0.04f)});
+        items1.push_back({"base_model.model.model.unembed_tokens.lora_B.weight", {h1.cfg.vocab_size_padded, R}, make_vec(h1.cfg.vocab_size_padded * R, 0.04f)});
+        /* Loop-core controller Q8_0 */
+        if (has_core) {
+            const auto& cd = h1.layers[core_l].controllers[0].down_weight;
+            const std::string p = "base_model.model.model.llm.layers." + std::to_string(core_l) + ".controllers.attn.down_weight";
+            items1.push_back({p + ".lora_A.weight", {R, cd.shape1}, make_vec(R * cd.shape1, 0.05f)});
+            items1.push_back({p + ".lora_B.weight", {cd.shape0, R}, make_vec(cd.shape0 * R, 0.05f)});
+        }
+        /* Tinker shared-outer 3D MoE LoRA on NVFP4 layer (`w1`, `w3` split + `w2`) */
+        if (has_nv) {
+            const std::string p = "base_model.model.model.llm.layers." + std::to_string(nv_l) + ".mlp.experts.";
+            items1.push_back({p + "w1.lora_A.weight", {1ULL, R, H}, make_vec(1U * R * H, 0.08f)});
+            items1.push_back({p + "w1.lora_B.weight", {E, IFF, R}, make_vec(E * IFF * R, 0.08f)});
+            items1.push_back({p + "w3.lora_A.weight", {1ULL, R, H}, make_vec(1U * R * H, 0.07f)});
+            items1.push_back({p + "w3.lora_B.weight", {E, IFF, R}, make_vec(E * IFF * R, 0.07f)});
+            items1.push_back({p + "w2.lora_A.weight", {E, R, IFF}, make_vec(E * R * IFF, 0.06f)});
+            items1.push_back({p + "w2.lora_B.weight", {1ULL, H, R}, make_vec(1U * H * R, 0.06f)});
+        }
+        /* Tinker shared-outer 3D MoE LoRA on MXFP8 layer (`w13` fused) */
+        if (has_mx) {
+            const std::string p = "base_model.model.model.llm.layers." + std::to_string(mx_l) + ".mlp.experts.";
+            items1.push_back({p + "w13.lora_A.weight", {1ULL, R, H}, make_vec(1U * R * H, 0.08f)});
+            items1.push_back({p + "w13.lora_B.weight", {E, 2ULL * IFF, R}, make_vec(E * 2U * IFF * R, 0.08f)});
+        }
+        lora_test_ok = lora_test_ok && write_f32_safetensors(lora1_dir + "/adapter_model.safetensors", items1);
+
+        /* Second stacked LoRA targeting L0 `wo_ud` + MXFP8 3D expert `w2` using Tinker's bare `language_model.` prefix */
+        std::vector<STItem> items2;
+        items2.push_back({"language_model.layers.0.attn.wo_ud.lora_A.weight", {R2, l0.wo.shape1}, make_vec(R2 * l0.wo.shape1, 0.05f)});
+        items2.push_back({"language_model.layers.0.attn.wo_ud.lora_B.weight", {l0.wo.shape0, R2}, make_vec(l0.wo.shape0 * R2, 0.05f)});
+        if (has_mx) {
+            const std::string p = "language_model.layers." + std::to_string(mx_l) + ".mlp.experts.";
+            items2.push_back({p + "w2.lora_A.weight", {E, R2, IFF}, make_vec(E * R2 * IFF, 0.05f)});
+            items2.push_back({p + "w2.lora_B.weight", {1ULL, H, R2}, make_vec(1U * H * R2, 0.05f)});
+        }
+        lora_test_ok = lora_test_ok && write_f32_safetensors(lora2_dir + "/adapter_model.safetensors", items2);
+
+        /* Invalid adapter with unsupported tensor key must fail cleanly */
+        std::vector<STItem> items_bad;
+        items_bad.push_back({"base_model.model.model.llm.layers.0.attn.nonexistent_proj.lora_A.weight", {R, H}, make_vec(R * H, 0.01f)});
+        items_bad.push_back({"base_model.model.model.llm.layers.0.attn.nonexistent_proj.lora_B.weight", {H, R}, make_vec(H * R, 0.01f)});
+        lora_test_ok = lora_test_ok && write_f32_safetensors(bad_dir + "/adapter_model.safetensors", items_bad);
+
+        const char* av_one[] = {
+            "strata_cli", "repack-inkling2", "--src", v1_dir.c_str(), "--dst", dst_one.c_str(),
+            "--lora", lora1_dir.c_str(), "--lora-scale", "1.0", "--threads", "4"
+        };
+        const char* av_stack[] = {
+            "strata_cli", "repack-inkling2", "--src", v1_dir.c_str(), "--dst", dst_stack.c_str(),
+            "--lora", lora1_dir.c_str(), "--lora-scale", "1.0",
+            "--lora", lora2_dir.c_str(), "--lora-scale", "1.5", "--threads", "4"
+        };
+        const char* av_bad[] = {
+            "strata_cli", "repack-inkling2", "--src", v1_dir.c_str(), "--dst", dst_bad.c_str(),
+            "--lora", bad_dir.c_str(), "--threads", "2"
+        };
+        if (lora_test_ok) {
+            if (strata_inkling2_cmd_repack(12, const_cast<char**>(av_one)) != 0 ||
+                strata_inkling2_cmd_repack(16, const_cast<char**>(av_stack)) != 0 ||
+                strata_inkling2_cmd_repack(10, const_cast<char**>(av_bad)) == 0) {
+                std::fprintf(stderr, "  [FAIL] inkling2_turbo: multi-module/stacked LoRA CLI repack check failed\n");
+                lora_test_ok = false;
+            }
+        }
+
+        if (lora_test_ok) {
+            StrataInkling2Bundle bdl_one{}, bdl_st{};
+            if (strata_inkling2_load_bundle(dst_one.c_str(), &bdl_one) != 0 ||
+                strata_inkling2_load_bundle(dst_stack.c_str(), &bdl_st) != 0) {
+                std::fprintf(stderr, "  [FAIL] inkling2_turbo: failed loading LoRA-merged bundles\n");
+                lora_test_ok = false;
+            } else {
+                auto read_slice_bytes = [](const std::string& p, uint64_t off, uint64_t n) {
+                    std::vector<uint8_t> b(static_cast<size_t>(n), 0U);
+                    std::ifstream f(p, std::ios::binary);
+                    f.seekg(static_cast<std::streamoff>(off));
+                    f.read(reinterpret_cast<char*>(b.data()), static_cast<std::streamsize>(n));
+                    return b;
+                };
+                const std::string f_base  = v2_dir    + "/" STRATA_INKLING2_UMA_FILENAME;
+                const std::string f_one   = dst_one   + "/" STRATA_INKLING2_UMA_FILENAME;
+                const std::string f_stack = dst_stack + "/" STRATA_INKLING2_UMA_FILENAME;
+                auto differs = [&](const StrataInkling2TensorSlice& a, const StrataInkling2TensorSlice& b,
+                                   const std::string& pa, const std::string& pb) {
+                    return read_slice_bytes(pa, a.offset, a.bytes) != read_slice_bytes(pb, b.offset, b.bytes);
+                };
+
+                /* Check every targeted slice changed vs base v2, and L0.wo changed further with stacked lora2 */
+                const bool wq_chg    = differs(bdl_v2.hdr.layers[0].wq, bdl_st.hdr.layers[0].wq, f_base, f_stack);
+                const bool wo_chg1   = differs(bdl_v2.hdr.layers[0].wo, bdl_one.hdr.layers[0].wo, f_base, f_one);
+                const bool wo_chg2   = differs(bdl_one.hdr.layers[0].wo, bdl_st.hdr.layers[0].wo, f_one, f_stack);
+                const bool wr_chg    = differs(bdl_v2.hdr.layers[0].wr, bdl_st.hdr.layers[0].wr, f_base, f_stack);
+                const bool sink_chg  = differs(bdl_v2.hdr.layers[0].attn_sink_proj, bdl_st.hdr.layers[0].attn_sink_proj, f_base, f_stack);
+                const bool gate_chg  = differs(bdl_v2.hdr.layers[0].moe_gate_weight, bdl_st.hdr.layers[0].moe_gate_weight, f_base, f_stack);
+                const bool unem_chg  = differs(bdl_v2.hdr.unembed, bdl_st.hdr.unembed, f_base, f_stack);
+                const bool frsp_chg  = differs(bdl_v2.hdr.mtp.frspec.unembed_q4a, bdl_st.hdr.mtp.frspec.unembed_q4a, f_base, f_stack);
+                const bool ctrl_chg  = !has_core || differs(bdl_v2.hdr.layers[core_l].controllers[0].down_weight,
+                                                            bdl_st.hdr.layers[core_l].controllers[0].down_weight, f_base, f_stack);
+                const bool nv13_chg  = !has_nv || (read_slice_bytes(f_base, bdl_v2.hdr.layers[nv_l].experts_w13.weight_off,
+                                                                    bdl_v2.hdr.layers[nv_l].experts_w13.weight_bytes) !=
+                                                   read_slice_bytes(f_stack, bdl_st.hdr.layers[nv_l].experts_w13.weight_off,
+                                                                    bdl_st.hdr.layers[nv_l].experts_w13.weight_bytes));
+                const bool nv2_chg   = !has_nv || (read_slice_bytes(f_base, bdl_v2.hdr.layers[nv_l].experts_w2.weight_off,
+                                                                    bdl_v2.hdr.layers[nv_l].experts_w2.weight_bytes) !=
+                                                   read_slice_bytes(f_stack, bdl_st.hdr.layers[nv_l].experts_w2.weight_off,
+                                                                    bdl_st.hdr.layers[nv_l].experts_w2.weight_bytes));
+                const bool mx13_chg  = !has_mx || (read_slice_bytes(f_base, bdl_v2.hdr.layers[mx_l].experts_w13.weight_off,
+                                                                    bdl_v2.hdr.layers[mx_l].experts_w13.weight_bytes) !=
+                                                   read_slice_bytes(f_stack, bdl_st.hdr.layers[mx_l].experts_w13.weight_off,
+                                                                    bdl_st.hdr.layers[mx_l].experts_w13.weight_bytes));
+                const bool mx2_chg   = !has_mx || (read_slice_bytes(f_one, bdl_one.hdr.layers[mx_l].experts_w2.weight_off,
+                                                                    bdl_one.hdr.layers[mx_l].experts_w2.weight_bytes) !=
+                                                   read_slice_bytes(f_stack, bdl_st.hdr.layers[mx_l].experts_w2.weight_off,
+                                                                    bdl_st.hdr.layers[mx_l].experts_w2.weight_bytes));
+
+                /* Exact numeric delta check on F32 `L0.moe_gate_weight`: scale = (4/2)*1.0 = 2.0, rank=2, A=0.10, B=0.05 -> delta = 2 * (2 * 0.05 * 0.10) = 0.02f */
+                const auto g_base_b = read_slice_bytes(f_base,  bdl_v2.hdr.layers[0].moe_gate_weight.offset, bdl_v2.hdr.layers[0].moe_gate_weight.bytes);
+                const auto g_st_b   = read_slice_bytes(f_stack, bdl_st.hdr.layers[0].moe_gate_weight.offset, bdl_st.hdr.layers[0].moe_gate_weight.bytes);
+                const float* g_base = reinterpret_cast<const float*>(g_base_b.data());
+                const float* g_st   = reinterpret_cast<const float*>(g_st_b.data());
+                float max_gate_err = 0.0f;
+                for (size_t gi = 0U; gi < g_base_b.size() / sizeof(float); ++gi) {
+                    const float err = std::fabs((g_st[gi] - g_base[gi]) - 0.02f);
+                    if (err > max_gate_err) max_gate_err = err;
+                }
+
+                /* Exact dequantized numeric delta check on NVFP4 experts (`w1`=+0.0256, `w3`=+0.0196, `w2`=+0.0144) */
+                auto mean_nvfp4_delta = [&](const StrataInkling2ExpertMatrix& mb, const StrataInkling2ExpertMatrix& ms,
+                                            uint32_t row_beg, uint32_t row_end) -> double {
+                    static constexpr float kE2M1[16] = {
+                        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+                    };
+                    auto e4m3_to_f32 = [](uint8_t b) -> float {
+                        const float sgn = (b & 0x80U) ? -1.0f : 1.0f;
+                        const int exp = (b >> 3) & 0xF;
+                        const int man = b & 0x7;
+                        if (exp == 0) return sgn * std::ldexp(static_cast<float>(man) / 8.0f, -6);
+                        return sgn * std::ldexp(1.0f + static_cast<float>(man) / 8.0f, exp - 7);
+                    };
+                    const auto wb = read_slice_bytes(f_base,  mb.weight_off, mb.weight_bytes);
+                    const auto sb = read_slice_bytes(f_base,  mb.scales_off, mb.scales_bytes);
+                    const auto eb = read_slice_bytes(f_base,  mb.expert_scale_off, mb.expert_scale_bytes);
+                    const auto ws = read_slice_bytes(f_stack, ms.weight_off, ms.weight_bytes);
+                    const auto ss = read_slice_bytes(f_stack, ms.scales_off, ms.scales_bytes);
+                    const auto es = read_slice_bytes(f_stack, ms.expert_scale_off, ms.expert_scale_bytes);
+                    const float* esb = reinterpret_cast<const float*>(eb.data());
+                    const float* ess = reinterpret_cast<const float*>(es.data());
+                    const uint32_t C = mb.cols;
+                    const uint32_t Rtot = mb.rows_per_expert;
+                    double sum = 0.0;
+                    uint64_t cnt = 0ULL;
+                    for (uint32_t e = 0U; e < mb.num_experts; ++e) {
+                        for (uint32_t r = row_beg; r < row_end; ++r) {
+                            const uint64_t row_i = static_cast<uint64_t>(e) * Rtot + r;
+                            for (uint32_t b16 = 0U; b16 < C / 16U; ++b16) {
+                                const uint64_t bi = row_i * (C / 16U) + b16;
+                                const float sc_b = e4m3_to_f32(sb[bi]) * esb[e];
+                                const float sc_s = e4m3_to_f32(ss[bi]) * ess[e];
+                                for (uint32_t k = 0U; k < 8U; ++k) {
+                                    const uint8_t pb = wb[bi * 8ULL + k];
+                                    const uint8_t ps = ws[bi * 8ULL + k];
+                                    sum += (kE2M1[ps & 0xFU] * sc_s) - (kE2M1[pb & 0xFU] * sc_b);
+                                    sum += (kE2M1[(ps >> 4) & 0xFU] * sc_s) - (kE2M1[(pb >> 4) & 0xFU] * sc_b);
+                                    cnt += 2ULL;
+                                }
+                            }
+                        }
+                    }
+                    return (cnt > 0ULL) ? (sum / static_cast<double>(cnt)) : 0.0;
+                };
+                const double nv_w1_d = has_nv ? mean_nvfp4_delta(bdl_v2.hdr.layers[nv_l].experts_w13, bdl_st.hdr.layers[nv_l].experts_w13, 0U, IFF) : 0.0256;
+                const double nv_w3_d = has_nv ? mean_nvfp4_delta(bdl_v2.hdr.layers[nv_l].experts_w13, bdl_st.hdr.layers[nv_l].experts_w13, IFF, 2U * IFF) : 0.0196;
+                const double nv_w2_d = has_nv ? mean_nvfp4_delta(bdl_v2.hdr.layers[nv_l].experts_w2,  bdl_st.hdr.layers[nv_l].experts_w2,  0U, H) : 0.0144;
+                const double mx_w2_d = has_mx ? mean_nvfp4_delta(bdl_v2.hdr.layers[mx_l].experts_w2,  bdl_st.hdr.layers[mx_l].experts_w2,  0U, H) : 0.01875;
+                const bool nv_num_ok = (std::fabs(nv_w1_d - 0.0256) < 0.006 &&
+                                        std::fabs(nv_w3_d - 0.0196) < 0.006 &&
+                                        std::fabs(nv_w2_d - 0.0144) < 0.006 &&
+                                        std::fabs(mx_w2_d - 0.01875) < 0.006);
+
+                if (!wq_chg || !wo_chg1 || !wo_chg2 || !wr_chg || !sink_chg || !gate_chg ||
+                    !unem_chg || !frsp_chg || !ctrl_chg || !nv13_chg || !nv2_chg || !mx13_chg || !mx2_chg ||
+                    !nv_num_ok || max_gate_err > 1e-4f) {
+                    std::fprintf(stderr,
+                                 "  [FAIL] inkling2_turbo: LoRA delta verify failed (wq=%d wo1=%d wo2=%d wr=%d sink=%d gate=%d unem=%d frsp=%d ctrl=%d nv13=%d nv2=%d mx13=%d mx2=%d nv_d=(%.4f,%.4f,%.4f,%.4f) gate_err=%.5f)\n",
+                                 wq_chg, wo_chg1, wo_chg2, wr_chg, sink_chg, gate_chg, unem_chg, frsp_chg,
+                                 ctrl_chg, nv13_chg, nv2_chg, mx13_chg, mx2_chg, nv_w1_d, nv_w3_d, nv_w2_d, mx_w2_d, max_gate_err);
+                    lora_test_ok = false;
+                } else {
+                    /* Run live Metal GPU K=0 == K=7 forward pass on the multi-module + MoE LoRA-merged bundle */
+                    StrataInkling2GpuEngine* leng = strata_inkling2_gpu_create_ex(&bdl_st, 256U, STRATA_INKLING2_KV_DTYPE_F16);
+                    if (!leng) {
+                        std::fprintf(stderr, "  [FAIL] inkling2_turbo: GPU create failed on LoRA-merged bundle\n");
+                        lora_test_ok = false;
+                    } else {
+                        const uint32_t lp_ids[8] = {3U, 17U, 31U, 45U, 59U, 73U, 87U, 101U};
+                        StrataInkling2SamplingParams lg{};
+                        lg.greedy = true; lg.repetition_penalty = 1.0f; lg.rng_seed = 7ULL;
+                        auto run_l = [&](uint32_t dk, std::vector<uint32_t>& out) -> bool {
+                            out.clear();
+                            strata_inkling2_gpu_reset(leng);
+                            strata_inkling2_gpu_penalties_reset(leng);
+                            uint32_t t0 = 0U;
+                            if (strata_inkling2_gpu_prefill(leng, lp_ids, 8U, &lg, &t0, nullptr) != 0) return false;
+                            out.push_back(t0);
+                            uint32_t p = t0;
+                            while (out.size() < 8U) {
+                                if (dk == 0U) {
+                                    uint32_t n = 0U;
+                                    if (strata_inkling2_gpu_decode_step(leng, p, &lg, &n, nullptr) != 0) return false;
+                                    out.push_back(n); p = n;
+                                } else {
+                                    uint32_t em[STRATA_INKLING2_MAX_SPEC_DRAFT_K + 2U] = {}, ne = 0U, na = 0U;
+                                    if (strata_inkling2_gpu_spec_decode_step(leng, p, dk, &lg, em, &ne, &na) != 0 || ne == 0U) return false;
+                                    for (uint32_t j = 0U; j < ne && out.size() < 8U; ++j) out.push_back(em[j]);
+                                    p = em[ne - 1U];
+                                }
+                            }
+                            return true;
+                        };
+                        std::vector<uint32_t> lk0, lk7;
+                        if (!run_l(0U, lk0) || !run_l(STRATA_INKLING2_MAX_SPEC_DRAFT_K, lk7) || lk0 != lk7) {
+                            std::fprintf(stderr, "  [FAIL] inkling2_turbo: GPU K=7 != K=0 on LoRA-merged bundle\n");
+                            lora_test_ok = false;
+                        }
+                        strata_inkling2_gpu_destroy(leng);
+                    }
+                }
+            }
+            strata_inkling2_free_bundle(&bdl_one);
+            strata_inkling2_free_bundle(&bdl_st);
+        }
+
+        remove_tree(lora1_dir);
+        remove_tree(lora2_dir);
+        remove_tree(bad_dir);
+        remove_tree(dst_one);
+        remove_tree(dst_stack);
+        remove_tree(dst_bad);
+        if (!lora_test_ok) {
+            strata_inkling2_free_bundle(&bdl_v1);
+            strata_inkling2_free_bundle(&bdl_v2);
+            return false;
+        }
+    }
     bool repack_ok = (bdl_v2.hdr.version == STRATA_INKLING2_FORMAT_VERSION &&
                       bdl_v2.hdr.mtp.enabled == 1U &&
                       bdl_v2.hdr.mtp.markov_rnn_weight.dtype == STRATA_INKLING2_DTYPE_Q8_0 &&
@@ -1970,7 +2305,8 @@ int main() {
             (strata_inkling2_slot_seq_pos(nullptr) == 0U) &&
             !strata_inkling2_slot_mtp_synced(nullptr) &&
             (strata_inkling2_slot_memory_bytes(nullptr) == 0U) &&
-            (strata_inkling2_gpu_decode_batch(nullptr, nullptr, 0U) != 0);
+            (strata_inkling2_gpu_decode_batch(nullptr, nullptr, 0U) != 0) &&
+            (strata_inkling2_gpu_prefill_batch(nullptr, nullptr, 0U) != 0);
 
         const bool compact_abi_ok =
             (STRATA_QWEN_FLASH_KV_LOC_UMA_BIT == 0x80000000U) &&

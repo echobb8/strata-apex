@@ -25,10 +25,25 @@ STRATA_CACHE="${STRATA_APEX_CACHE_DIR:-${STRATA_CACHE_DIR:-$HOME/.cache/strata-a
 [[ ! -d "$STRATA_CACHE" && -d "$HOME/.cache/strata" ]] && STRATA_CACHE="$HOME/.cache/strata"
 
 BUNDLE_ARGS=()
-if [[ -f "$STRATA_CACHE/inkling-2-mini-fast/inkling2_uma.strata" ]]; then
-  BUNDLE_ARGS=(--bundle "$STRATA_CACHE/inkling-2-mini-fast")
-elif [[ -f "$HOME/.cache/strata/inkling-2-mini-fast/inkling2_uma.strata" ]]; then
-  BUNDLE_ARGS=(--bundle "$HOME/.cache/strata/inkling-2-mini-fast")
+HAS_BUNDLE_ARG=0
+for arg in "$@"; do
+  if [[ "$arg" == "--bundle" || "$arg" == --bundle=* ]]; then
+    HAS_BUNDLE_ARG=1
+    break
+  fi
+done
+
+if (( ! HAS_BUNDLE_ARG )); then
+  for candidate in \
+    "$STRATA_CACHE/inkling-2-mini-unified-v3-fast" \
+    "$HOME/.cache/strata/inkling-2-mini-unified-v3-fast" \
+    "$STRATA_CACHE/inkling-2-mini-fast" \
+    "$HOME/.cache/strata/inkling-2-mini-fast"; do
+    if [[ -f "$candidate/inkling2_uma.strata" ]]; then
+      BUNDLE_ARGS=(--bundle "$candidate")
+      break
+    fi
+  done
 fi
 
 exec caffeinate -dimsu "$STRATA_BIN" serve \
@@ -38,9 +53,14 @@ exec caffeinate -dimsu "$STRATA_BIN" serve \
   --port 8080 \
   --draft-k 7 \
   --effort medium \
-  --penalty-window 256 \
+  --temperature 0.85 \
+  --top-p 0.95 \
+  --top-k 64 \
+  --penalty-window 512 \
+  --penalty-seed-tokens 0 \
   --presence-penalty 0.6 \
-  --frequency-penalty 0.08 \
+  --frequency-penalty 0.01 \
+  --max-think-tokens 4096 \
   --max-seq-len 65536 \
   --max-tokens 32768 \
   "$@"

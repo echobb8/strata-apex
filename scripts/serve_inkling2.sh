@@ -1,8 +1,8 @@
 #!/usr/bin/env zsh
-# Strata Apex — OpenAI-Compatible Server for OpenCode: Inkling-2-Mini (26B Looped -fast Q4_A/Q8_0/NVFP4 + 3-Layer Q4_A DSpark Block-8 MTP Adaptive K=0..7 + 32K FR-Spec)
-# Endpoint: http://127.0.0.1:8080/v1 (forward any extra flags like `--no-refusal --port 8081 --effort high --kv-cache q8 --max-seq-len 1048576`)
+# Strata Apex — OpenAI-Compatible Server for OpenCode: Inkling-2-Mini (26B Looped -fast Q4_A/Q8_0/NVFP4 + DFlash2+VCAP+BV / 3L DSpark MTP K=0..7 + 32K FR-Spec)
+# Endpoint: http://127.0.0.1:8080/v1 (defaults: 256K ctx + Q8 KV; override with e.g. `--kv-cache f16 --int8-prefill --port 8081 --effort high --max-seq-len 1048576`)
 # Add `--no-refusal` to also hot-load the ~80 MiB `inkling-2-mini-norefusal` wo overlay on the same server (routed via OpenCode `/no-refusal`).
-# Auto-loads `inkling2_vision.strata` (multimodal `image_url` on both stock & `--no-refusal`), Dynamic W=4 Beam Tree (`--tree-spec`), and 2-Stage Bitplane Head (`--bitplane-head`).
+# Auto-loads `inkling2_vision.strata` (multimodal `image_url`), `inkling2_dflash2.strata` (DFlash2+VCAP+BV), Dynamic W=4 Beam Tree (`--tree-spec`), and 2-Stage Bitplane Head (`--bitplane-head`).
 # Add `--max-batch 8` (1..64; e.g. `--max-batch 8 --max-seq-len 16384` or `--max-batch 16 --kv-cache q8`) for opt-in iteration-level continuous batching across concurrent agent swarms (default solo c=1).
 set -euo pipefail
 
@@ -61,6 +61,7 @@ exec caffeinate -dimsu "$STRATA_BIN" serve \
   --presence-penalty 0.6 \
   --frequency-penalty 0.01 \
   --max-think-tokens 4096 \
-  --max-seq-len 65536 \
+  --kv-cache q8 \
+  --max-seq-len 262144 \
   --max-tokens 32768 \
   "$@"

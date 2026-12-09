@@ -38,7 +38,7 @@ constexpr uint32_t kSwaPrefillRingLen = 8192U; // Lazy engine-shared 8192-slot p
 constexpr uint32_t kSwaCkptLen        = 1024U; // Active window saved per checkpoint
 constexpr uint32_t kMaxDecodeSplits   = 36U;   // SWA (B=32 => <=33 splits) & Global (<=32 splits)
 constexpr uint32_t kMtpMaxSplits      = 32U;
-constexpr uint32_t kNgramHashSize     = 65536U;
+[[maybe_unused]] constexpr uint32_t kNgramHashSize = 65536U; /* P2-MTL4-SAM */
 
 constexpr uint32_t kOutF16            = 0U;
 constexpr uint32_t kOutF32            = 1U;
@@ -454,6 +454,14 @@ struct SikRegnaxPermParamsHost {
     uint32_t N;
     uint32_t K;
     uint32_t is_w13;
+};
+
+/* P2-MOE-CODECS */
+struct SikP2CodecDimParamsHost {
+    uint32_t E;
+    uint32_t N;
+    uint32_t K;
+    uint32_t pad0;
 };
 
 struct SikMtpFoldParamsHost {
@@ -1176,6 +1184,278 @@ static_assert(sizeof(SikPrefillRaggedAttnParamsHost) == 104U, "SikPrefillRaggedA
 static_assert(sizeof(SikGatherLastParamsHost) == 16U,     "SikGatherLastParamsHost size mismatch");
 static_assert(sizeof(SikGreedyCommitParamsHost) == 80U,      "SikGreedyCommitParamsHost size mismatch");      /* P1-FP16-CTL */
 
+/* P2-MTL4-SAM: GPU Dinkelbach RowSkip parameters + Super-L2 Suffix Automaton (`<= 2.5 MiB`) */
+struct SikRowSkipParamsHost {
+    uint32_t M_max;
+    uint32_t is_tree;
+    uint32_t min_live_m;
+    uint32_t pad0;
+    float    lambda_hat;
+    float    cal;
+    float    draft_ms;
+    float    sib_disc;
+    float    moe_frac;
+    float    pad1;
+    float    pad2;
+    float    pad3;
+    float    ver_ms[8];
+};
+static_assert(sizeof(SikRowSkipParamsHost) == 80U, "SikRowSkipParamsHost size mismatch");
+
+struct SikSamState {
+    int32_t  link;
+    int32_t  len;
+    uint32_t last_pos;
+    uint32_t prev_pos;
+    uint32_t head_edge;
+    uint32_t occ;
+};
+
+struct SikSamEdge {
+    uint32_t tok;
+    uint32_t to;
+    uint32_t next_edge;
+};
+
+struct SikSamMatch {
+    uint32_t match_len = 0U;
+    uint32_t end_pos   = 0xFFFFFFFFU;
+    uint32_t avail     = 0U;
+    uint32_t occ       = 0U;
+};
+
+static constexpr uint32_t kSamMaxTokens = 16384U; // <= 2.43 MiB worst-case (fits inside 16 MiB Super-core L2!)
+static constexpr uint32_t kSamMaxStates = 32766U; // 15-bit state IDs
+static constexpr uint32_t kSamMaxTokId  = (1U << 18U); // 262,144 > 200,058 vocab
+
+struct SikSamAutomaton {
+    uint32_t                 base_offset = 0U;
+    uint32_t                 last_state  = 0U;
+    uint32_t                 num_toks    = 0U;
+    uint32_t                 ht_mask     = 0U;
+    uint32_t                 ht_count    = 0U;
+    std::vector<SikSamState> states;
+    std::vector<SikSamEdge>  edges;
+    std::vector<uint64_t>    edge_ht; // packed: (state << 33) | (tok << 15) | to  (0 == empty)
+
+    static inline uint32_t hash_key(uint32_t st, uint32_t tok) {
+        uint64_t h = (static_cast<uint64_t>(st) * 0x9E3779B97F4A7C15ULL) ^
+                     (static_cast<uint64_t>(tok) * 0xBF58476D1CE4E5B9ULL);
+        h ^= (h >> 33ULL);
+        h *= 0xFF51AFD7ED558CCDULL;
+        return static_cast<uint32_t>(h >> 32ULL);
+    }
+
+    inline void clear() {
+        base_offset = 0U;
+        last_state  = 0U;
+        num_toks    = 0U;
+        ht_mask     = 0U;
+        ht_count    = 0U;
+        states.clear();
+        edges.clear();
+        edge_ht.clear();
+    }
+
+    inline void ensure_init() {
+        if (!states.empty()) return;
+        states.reserve(2048U);
+        edges.reserve(3072U);
+        states.push_back(SikSamState{-1, 0, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0U});
+        edge_ht.assign(2048U, 0ULL);
+        ht_mask  = 2047U;
+        ht_count = 0U;
+        last_state = 0U;
+    }
+
+    inline void rehash(uint32_t new_cap) {
+        std::vector<uint64_t> nht(new_cap, 0ULL);
+        const uint32_t nmask = new_cap - 1U;
+        for (uint64_t e : edge_ht) {
+            if (e == 0ULL) continue;
+            const uint32_t st  = static_cast<uint32_t>(e >> 33ULL);
+            const uint32_t tok = static_cast<uint32_t>((e >> 15ULL) & 0x3FFFFULL);
+            uint32_t idx = hash_key(st, tok) & nmask;
+            while (nht[idx] != 0ULL) idx = (idx + 1U) & nmask;
+            nht[idx] = e;
+        }
+        edge_ht.swap(nht);
+        ht_mask = nmask;
+    }
+
+    inline uint32_t find_edge(uint32_t st, uint32_t tok) const {
+        if (edge_ht.empty() || tok >= kSamMaxTokId) return 0U;
+        const uint64_t key = (static_cast<uint64_t>(st) << 33ULL) | (static_cast<uint64_t>(tok) << 15ULL);
+        uint32_t idx = hash_key(st, tok) & ht_mask;
+        for (;;) {
+            const uint64_t e = edge_ht[idx];
+            if (e == 0ULL) return 0U;
+            if ((e & ~0x7FFFULL) == key) return static_cast<uint32_t>(e & 0x7FFFULL);
+            idx = (idx + 1U) & ht_mask;
+        }
+    }
+
+    inline void set_edge(uint32_t st, uint32_t tok, uint32_t to, bool update_existing_list) {
+        if (tok >= kSamMaxTokId || st >= kSamMaxStates || to == 0U || to >= kSamMaxStates) return;
+        if ((ht_count + 1U) * 2U >= static_cast<uint32_t>(edge_ht.size()) && edge_ht.size() < 131072U) {
+            rehash(static_cast<uint32_t>(edge_ht.size()) * 2U);
+        }
+        const uint64_t key = (static_cast<uint64_t>(st) << 33ULL) | (static_cast<uint64_t>(tok) << 15ULL);
+        uint32_t idx = hash_key(st, tok) & ht_mask;
+        for (;;) {
+            const uint64_t e = edge_ht[idx];
+            if (e == 0ULL) {
+                edge_ht[idx] = key | static_cast<uint64_t>(to);
+                ++ht_count;
+                const uint32_t ei = static_cast<uint32_t>(edges.size());
+                edges.push_back(SikSamEdge{tok, to, states[st].head_edge});
+                states[st].head_edge = ei;
+                return;
+            }
+            if ((e & ~0x7FFFULL) == key) {
+                edge_ht[idx] = key | static_cast<uint64_t>(to);
+                if (update_existing_list) {
+                    for (uint32_t ei = states[st].head_edge; ei != 0xFFFFFFFFU; ei = edges[ei].next_edge) {
+                        if (edges[ei].tok == tok) {
+                            edges[ei].to = to;
+                            break;
+                        }
+                    }
+                }
+                return;
+            }
+            idx = (idx + 1U) & ht_mask;
+        }
+    }
+
+    inline void extend_raw(uint32_t tok, uint32_t global_pos) {
+        ensure_init();
+        if (tok >= kSamMaxTokId) {
+            last_state = 0U;
+            ++num_toks;
+            return;
+        }
+        const uint32_t cur = static_cast<uint32_t>(states.size());
+        states.push_back(SikSamState{
+            0, states[last_state].len + 1, global_pos, 0xFFFFFFFFU, 0xFFFFFFFFU, 1U
+        });
+        int32_t p = static_cast<int32_t>(last_state);
+        while (p != -1 && find_edge(static_cast<uint32_t>(p), tok) == 0U) {
+            set_edge(static_cast<uint32_t>(p), tok, cur, false);
+            p = states[static_cast<uint32_t>(p)].link;
+        }
+        if (p == -1) {
+            states[cur].link = 0;
+        } else {
+            const uint32_t q = find_edge(static_cast<uint32_t>(p), tok);
+            if (states[static_cast<uint32_t>(p)].len + 1 == states[q].len) {
+                states[cur].link = static_cast<int32_t>(q);
+            } else {
+                const uint32_t clone = static_cast<uint32_t>(states.size());
+                const SikSamState q_copy = states[q];
+                states.push_back(SikSamState{
+                    q_copy.link, states[static_cast<uint32_t>(p)].len + 1,
+                    q_copy.last_pos, q_copy.prev_pos, 0xFFFFFFFFU, q_copy.occ
+                });
+                for (uint32_t ei = q_copy.head_edge; ei != 0xFFFFFFFFU; ei = edges[ei].next_edge) {
+                    const SikSamEdge ev = edges[ei];
+                    set_edge(clone, ev.tok, ev.to, false);
+                }
+                while (p != -1 && find_edge(static_cast<uint32_t>(p), tok) == q) {
+                    set_edge(static_cast<uint32_t>(p), tok, clone, true);
+                    p = states[static_cast<uint32_t>(p)].link;
+                }
+                states[q].link   = static_cast<int32_t>(clone);
+                states[cur].link = static_cast<int32_t>(clone);
+            }
+        }
+        last_state = cur;
+        ++num_toks;
+        int32_t v = states[cur].link;
+        for (uint32_t hops = 0U; v > 0 && hops < 32U; ++hops) {
+            SikSamState& sv = states[static_cast<uint32_t>(v)];
+            if (sv.last_pos != global_pos) {
+                sv.prev_pos = sv.last_pos;
+                sv.last_pos = global_pos;
+                sv.occ     += 1U;
+            }
+            v = sv.link;
+        }
+    }
+
+    inline void rebuild_tail(const uint32_t* hist, uint32_t hist_len, uint32_t keep_max) {
+        clear();
+        if (!hist || hist_len == 0U) return;
+        const uint32_t start = (hist_len > keep_max) ? (hist_len - keep_max) : 0U;
+        base_offset = start;
+        ensure_init();
+        for (uint32_t i = start; i < hist_len; ++i) {
+            extend_raw(hist[i], i);
+        }
+    }
+
+    inline void extend_checked(const uint32_t* hist, uint32_t global_pos) {
+        if (num_toks >= kSamMaxTokens || states.size() + 2U >= kSamMaxStates ||
+            edges.size() + 128U >= 65536U || ht_count + 128U >= 65536U) {
+            rebuild_tail(hist, global_pos + 1U, kSamMaxTokens / 2U);
+            return;
+        }
+        extend_raw(hist[global_pos], global_pos);
+    }
+
+    inline SikSamMatch query_suffix(const uint32_t* hist, uint32_t sz, uint32_t pending_tok) const {
+        SikSamMatch out{};
+        if (!hist || sz < 3U || states.empty() || edge_ht.empty() || pending_tok >= kSamMaxTokId) return out;
+        const uint32_t win   = (sz > 64U) ? 64U : sz;
+        const uint32_t start = sz - win;
+        uint32_t v = 0U;
+        uint32_t l = 0U;
+        for (uint32_t i = start; i <= sz; ++i) {
+            const uint32_t ch = (i < sz) ? hist[i] : pending_tok;
+            while (v != 0U && find_edge(v, ch) == 0U) {
+                v = static_cast<uint32_t>(states[v].link);
+                l = static_cast<uint32_t>(states[v].len);
+            }
+            const uint32_t nxt = find_edge(v, ch);
+            if (nxt != 0U) {
+                v = nxt;
+                ++l;
+            } else {
+                v = 0U;
+                l = 0U;
+            }
+        }
+        uint32_t cur_v = v;
+        uint32_t cur_l = l;
+        while (cur_v > 0U && cur_l >= 3U) {
+            uint32_t ep = states[cur_v].last_pos;
+            if (ep == 0xFFFFFFFFU || ep + 1U >= sz) {
+                ep = states[cur_v].prev_pos;
+            }
+            if (ep != 0xFFFFFFFFU && ep + 1U < sz && hist[ep] == pending_tok) {
+                // Exact verification of matched suffix length against `hist`
+                const uint32_t check_n = std::min<uint32_t>(cur_l - 1U, std::min<uint32_t>(ep, sz));
+                uint32_t real_l = 1U;
+                while (real_l <= check_n && hist[ep - real_l] == hist[sz - real_l]) {
+                    ++real_l;
+                }
+                if (real_l >= 3U) {
+                    out.match_len = real_l;
+                    out.end_pos   = ep;
+                    out.avail     = sz - 1U - ep;
+                    out.occ       = states[cur_v].occ;
+                    return out;
+                }
+            }
+            const int32_t lk = states[cur_v].link;
+            if (lk <= 0) break;
+            cur_v = static_cast<uint32_t>(lk);
+            cur_l = static_cast<uint32_t>(states[cur_v].len);
+        }
+        return out;
+    }
+};
+
 inline StrataInkling2TensorSlice sik_df2_slice_as_ik2(const StrataDFlash2TensorSlice& s) {
     StrataInkling2TensorSlice out{};
     out.offset     = s.offset;
@@ -1402,6 +1682,239 @@ void sik_detach_residency_set(id<MTLCommandQueue> queue, id<MTLResidencySet> rse
 
 } // namespace
 
+/* P2-MTL4-SAM: Native macOS 26+/Metal 4.1 (`MTL4ComputeCommandEncoder` + `MTL4ArgumentTable`) Adapter */
+API_AVAILABLE(macos(26.0))
+@interface SikMtl4ComputeAdapter : NSObject {
+@public
+    id<MTL4ComputeCommandEncoder> _enc;
+    id<MTL4ArgumentTable>         _arg;
+    uint8_t*                      _bump_cpu;
+    uint64_t                      _bump_gpu;
+    uint32_t                      _bump_base;
+    uint32_t                      _bump_off;
+    uint32_t                      _bump_end;
+    const void*                   _last_pso_ptr;
+    const void*                   _bound_ptr[24];
+    NSUInteger                    _bound_off[24];
+    uint64_t                      _bound_addr[24];
+    uint64_t                      _bound_buf_base[24];
+    const void*                   _addr_key[128];
+    uint64_t                      _addr_val[128];
+    uint32_t                      _need_barrier;
+    uint32_t                      _conc_depth;
+    uint32_t                      _conc_first;
+    Class                         _enc_cls;
+    Class                         _arg_cls;
+    void (*_set_addr_fn)(__unsafe_unretained id, SEL, MTLGPUAddress, NSUInteger);
+    void (*_set_pso_fn)(__unsafe_unretained id, SEL, __unsafe_unretained id<MTLComputePipelineState>);
+    void (*_barrier_fn)(__unsafe_unretained id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
+    void (*_disp_tg_fn)(__unsafe_unretained id, SEL, MTLSize, MTLSize);
+    void (*_disp_ind_fn)(__unsafe_unretained id, SEL, MTLGPUAddress, MTLSize);
+}
+- (void)attachArgTable:(id<MTL4ArgumentTable>)arg bumpCpu:(uint8_t*)cpu bumpGpu:(uint64_t)gpu;
+- (void)beginEncoder:(id<MTL4ComputeCommandEncoder>)enc bumpBase:(uint32_t)base bumpEnd:(uint32_t)end;
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state;
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index;
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope;
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                         threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage;
+- (void)useResources:(const id<MTLResource> _Nonnull [_Nonnull])resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage;
+- (void)memoryBarrierWithResources:(const id<MTLResource> _Nonnull [_Nonnull])resources count:(NSUInteger)count;
+- (void)setBuffers:(const id<MTLBuffer> _Nullable [_Nonnull])buffers
+           offsets:(const NSUInteger[_Nonnull])offsets
+         withRange:(NSRange)range;
+- (void)setLabel:(NSString*)label;
+- (void)endEncoding;
+@end
+
+@implementation SikMtl4ComputeAdapter
+- (void)attachArgTable:(id<MTL4ArgumentTable>)arg bumpCpu:(uint8_t*)cpu bumpGpu:(uint64_t)gpu {
+    _arg      = arg;
+    _bump_cpu = cpu;
+    _bump_gpu = gpu;
+    _arg_cls  = [arg class];
+    const IMP imp_addr = [static_cast<NSObject*>(_arg) methodForSelector:@selector(setAddress:atIndex:)];
+    _set_addr_fn = reinterpret_cast<void (*)(__unsafe_unretained id, SEL, MTLGPUAddress, NSUInteger)>(imp_addr);
+}
+- (void)beginEncoder:(id<MTL4ComputeCommandEncoder>)enc bumpBase:(uint32_t)base bumpEnd:(uint32_t)end {
+    _enc          = enc;
+    _bump_base    = base;
+    _bump_off     = base;
+    _bump_end     = end;
+    _last_pso_ptr = nullptr;
+    _need_barrier = 0U;
+    _conc_depth   = 0U;
+    _conc_first   = 0U;
+    for (uint32_t i = 0U; i < 24U; ++i) {
+        _bound_ptr[i]      = nullptr;
+        _bound_off[i]      = 0U;
+        _bound_addr[i]     = UINT64_MAX;
+        _bound_buf_base[i] = 0ULL;
+    }
+    std::memset(_addr_key, 0, sizeof(_addr_key));
+    Class cls = [enc class];
+    if (cls != _enc_cls) {
+        _enc_cls = cls;
+        NSObject* eo = static_cast<NSObject*>(enc);
+        _set_pso_fn  = reinterpret_cast<void (*)(__unsafe_unretained id, SEL, __unsafe_unretained id<MTLComputePipelineState>)>(
+            [eo methodForSelector:@selector(setComputePipelineState:)]);
+        _barrier_fn  = reinterpret_cast<void (*)(__unsafe_unretained id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions)>(
+            [eo methodForSelector:@selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:)]);
+        _disp_tg_fn  = reinterpret_cast<void (*)(__unsafe_unretained id, SEL, MTLSize, MTLSize)>(
+            [eo methodForSelector:@selector(dispatchThreadgroups:threadsPerThreadgroup:)]);
+        _disp_ind_fn = reinterpret_cast<void (*)(__unsafe_unretained id, SEL, MTLGPUAddress, MTLSize)>(
+            [eo methodForSelector:@selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:)]);
+    }
+    [_enc setArgumentTable:_arg];
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+    const void* ptr = (__bridge const void*)state;
+    if (ptr != _last_pso_ptr) {
+        _set_pso_fn(_enc, @selector(setComputePipelineState:), state);
+        _last_pso_ptr = ptr;
+    }
+}
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (buffer != nil && index < 24U) {
+        const void* ptr = (__bridge const void*)buffer;
+        if (_bound_ptr[index] == ptr && _bound_off[index] == offset) return;
+        const uint32_t slot = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(ptr) >> 4U) & 127U);
+        uint64_t base;
+        if (_addr_key[slot] == ptr) {
+            base = _addr_val[slot];
+        } else {
+            base = static_cast<uint64_t>([buffer gpuAddress]);
+            _addr_key[slot] = ptr;
+            _addr_val[slot] = base;
+        }
+        const uint64_t addr = base + static_cast<uint64_t>(offset);
+        _bound_ptr[index]      = ptr;
+        _bound_off[index]      = offset;
+        _bound_buf_base[index] = base;
+        if (_bound_addr[index] != addr) {
+            _bound_addr[index] = addr;
+            _set_addr_fn(_arg, @selector(setAddress:atIndex:), addr, index);
+        }
+    }
+}
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index < 24U && _bound_buf_base[index] != 0ULL) {
+        _bound_off[index] = offset;
+        const uint64_t addr = _bound_buf_base[index] + static_cast<uint64_t>(offset);
+        if (_bound_addr[index] != addr) {
+            _bound_addr[index] = addr;
+            _set_addr_fn(_arg, @selector(setAddress:atIndex:), addr, index);
+        }
+    }
+}
+- (void)setBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (!bytes || length == 0U || index >= 24U) return;
+    uint32_t off = (_bump_off + 15U) & ~15U;
+    if (off + static_cast<uint32_t>(length) > _bump_end) off = _bump_base;
+    std::memcpy(_bump_cpu + off, bytes, length);
+    const uint64_t addr = _bump_gpu + static_cast<uint64_t>(off);
+    _bump_off = off + static_cast<uint32_t>(length);
+    _bound_ptr[index]      = nullptr;
+    _bound_off[index]      = 0U;
+    _bound_buf_base[index] = 0ULL;
+    _bound_addr[index]     = addr;
+    _set_addr_fn(_arg, @selector(setAddress:atIndex:), addr, index);
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    [_enc setThreadgroupMemoryLength:length atIndex:index];
+}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    (void)scope;
+    _barrier_fn(_enc, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice);
+    _need_barrier = 0U;
+}
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_need_barrier && (_conc_depth == 0U || _conc_first != 0U)) {
+        _barrier_fn(_enc, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                    MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice);
+    }
+    _conc_first = 0U;
+    _disp_tg_fn(_enc, @selector(dispatchThreadgroups:threadsPerThreadgroup:), threadgroupsPerGrid, threadsPerThreadgroup);
+    _need_barrier = 1U;
+}
+- (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_need_barrier && (_conc_depth == 0U || _conc_first != 0U)) {
+        _barrier_fn(_enc, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                    MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice);
+    }
+    _conc_first = 0U;
+    [_enc dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
+    _need_barrier = 1U;
+}
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                         threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_need_barrier && (_conc_depth == 0U || _conc_first != 0U)) {
+        _barrier_fn(_enc, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                    MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice);
+    }
+    _conc_first = 0U;
+    const void* ptr = (__bridge const void*)indirectBuffer;
+    const uint32_t slot = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(ptr) >> 4U) & 127U);
+    uint64_t base;
+    if (_addr_key[slot] == ptr) {
+        base = _addr_val[slot];
+    } else {
+        base = static_cast<uint64_t>([indirectBuffer gpuAddress]);
+        _addr_key[slot] = ptr;
+        _addr_val[slot] = base;
+    }
+    const MTLGPUAddress addr = base + static_cast<uint64_t>(indirectBufferOffset);
+    _disp_ind_fn(_enc, @selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:), addr, threadsPerThreadgroup);
+    _need_barrier = 1U;
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+    // All engine & slot buffers are resident via `eng->residency_set` attached to `eng->mtl4_queue`.
+    (void)resource;
+    (void)usage;
+}
+- (void)useResources:(const id<MTLResource> _Nonnull [_Nonnull])resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage {
+    (void)resources;
+    (void)count;
+    (void)usage;
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> _Nonnull [_Nonnull])resources count:(NSUInteger)count {
+    (void)resources;
+    (void)count;
+    _barrier_fn(_enc, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice);
+    _need_barrier = 0U;
+}
+- (void)setBuffers:(const id<MTLBuffer> _Nullable [_Nonnull])buffers
+           offsets:(const NSUInteger[_Nonnull])offsets
+         withRange:(NSRange)range {
+    for (NSUInteger i = 0U; i < range.length; ++i) {
+        [self setBuffer:buffers[i] offset:offsets[i] atIndex:(range.location + i)];
+    }
+}
+- (void)setLabel:(NSString*)label {
+    if (_enc != nil) _enc.label = label;
+}
+- (void)endEncoding {
+    if (_enc != nil) {
+        [_enc endEncoding];
+        _enc = nil;
+    }
+}
+@end
+
 /* ============================================================================
  * Context Slot & Engine Structs
  * ============================================================================ */
@@ -1445,6 +1958,14 @@ struct StrataInkling2ContextSlot {
     std::vector<uint32_t> ngram5_ht;
     std::vector<uint32_t> ngram4_ht;
     uint32_t              ngram_cooldown = 0U;
+    /* P2-MTL4-SAM: Super-L2 (<= 2.5 MiB) O(1) Incremental Suffix Automaton + per-length online confidence */
+    SikSamAutomaton       sam;
+    double                sam_acc_num[4]      = {1.65, 2.22, 2.52, 2.76};
+    double                sam_acc_den[4]      = {3.00, 3.00, 3.00, 3.00};
+    uint64_t              sam_bypass_hits     = 0ULL;
+    uint64_t              sam_bypass_acc      = 0ULL;
+    uint64_t              sam_bypass_draft    = 0ULL;
+    uint64_t              sam_tree_injects    = 0ULL;
 };
 
 struct StrataInkling2GpuEngine {
@@ -1647,6 +2168,7 @@ struct StrataInkling2GpuEngine {
     id<MTLComputePipelineState> pso_moe_gather_x_f16;
     id<MTLComputePipelineState> pso_moe_gather_x_i8;
     id<MTLComputePipelineState> pso_moe_topk_bin_small;
+    id<MTLComputePipelineState> pso_moe_topk_bin_small_vcap;    /* P2-MTL4-SAM */
     id<MTLComputePipelineState> pso_moe_topk_m1;
     id<MTLComputePipelineState> pso_moe_nvfp4_w13_b[4]; // max_b in {1, 2, 4, 8}
     id<MTLComputePipelineState> pso_moe_w13_nvfp4_m1_topk;
@@ -1743,6 +2265,47 @@ struct StrataInkling2GpuEngine {
     /* P1-REGNAX */ id<MTLComputePipelineState> pso_moe_prefill_mxfp8_reg_nax_w2_m32;
     /* P1-REGNAX */ id<MTLComputePipelineState> pso_moe_prefill_mxfp8_reg_nax_w2_m64;
     /* P1-REGNAX */ id<MTLComputePipelineState> pso_moe_prefill_mxfp8_reg_nax_w2_m128;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_perm_nvfp4_sc5;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_verify_perm_nvfp4_sc5;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_perm_mxfp8_ue3;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_verify_perm_mxfp8_ue3;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_encode_dec_nvfp4_sc5_w13;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_verify_dec_nvfp4_sc5_w13;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_encode_dec_nvfp4_sc5_w2;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_verify_dec_nvfp4_sc5_w2;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_encode_dec_mxfp8_ue3_w13;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_verify_dec_mxfp8_ue3_w13;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_encode_dec_mxfp8_ue3_w2;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_verify_dec_mxfp8_ue3_w2;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_bin_tokens_cap64;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_nvfp4_sc5_w13_m16;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_nvfp4_sc5_w13_m32;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_nvfp4_sc5_w13_m48;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_nvfp4_sc5_w13_m64;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_nvfp4_sc5_w13_m128;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_nvfp4_sc5_w2_m16;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_nvfp4_sc5_w2_m32;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_nvfp4_sc5_w2_m48;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_nvfp4_sc5_w2_m64;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_nvfp4_sc5_w2_m128;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_mxfp8_ue3_w13_m16;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_mxfp8_ue3_w13_m32;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_mxfp8_ue3_w13_m48;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_mxfp8_ue3_w13_m64;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_mxfp8_ue3_w13_m128;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_mxfp8_ue3_w2_m16;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_mxfp8_ue3_w2_m32;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_mxfp8_ue3_w2_m48;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_mxfp8_ue3_w2_m64;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_prefill_mxfp8_ue3_w2_m128;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_w13_nvfp4_sc5_m1_topk;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_w2_nvfp4_sc5_m1_fused_sconv;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_w13_mxfp8_ue3_m1_topk;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_w2_mxfp8_ue3_m1_fused_sconv;
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_nvfp4_sc5_w13_b[4];
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_nvfp4_sc5_w2_b[4];
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_mxfp8_ue3_w13_b[4];
+    /* P2-MOE-CODECS */ id<MTLComputePipelineState> pso_p2_moe_mxfp8_ue3_w2_b[4];
 
     id<MTLComputePipelineState> pso_mtp_fold_head_nax;
     id<MTLComputePipelineState> pso_mtp_fuse_taps_norm;
@@ -1792,6 +2355,30 @@ struct StrataInkling2GpuEngine {
     id<MTLComputePipelineState> pso_bp16_stage3_exact_f16;
     id<MTLComputePipelineState> pso_bp16_cand_sample_greedy;
     id<MTLComputePipelineState> pso_bp16_cand_sample_stoch_s1;
+    /* P2-PREFILL-HEAD */
+    id<MTLComputePipelineState> pso_bp16_build_index_nax;
+    id<MTLComputePipelineState> pso_bp16_stage1_hi4_nax;
+    id<MTLComputePipelineState> pso_bp16_stage15_seed_1024;
+    id<MTLComputePipelineState> pso_bp16_filter_compact_v2;
+    id<MTLComputePipelineState> pso_bp16_stage2_lo4_v2;
+    id<MTLComputePipelineState> pso_rmsnorm3_1pass_256;
+    id<MTLComputePipelineState> pso_rmsnorm1_1pass_256;
+    id<MTLComputePipelineState> pso_cross_pass_hoist_scores_256;
+    id<MTLComputePipelineState> pso_cross_pass_hoist_softmax_exact;
+    id<MTLComputePipelineState> pso_prefill_pre_attn_mix_prep_256;
+    id<MTLComputePipelineState> pso_prefill_pre_moe_prep1_256;
+    id<MTLComputePipelineState> pso_loop_prep_down_f16_exact_m[6];
+    id<MTLComputePipelineState> pso_attn_res_f32blk_f16_256;
+    id<MTLComputePipelineState> pso_cross_pass_batch12_256;
+    id<MTLComputePipelineState> pso_loop_ctrl_down_splitbuf_tg128_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_loop_ctrl_apply3_f16_v2_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_loop_ctrl_apply_f16_v2_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_attn_sconv_qkvr_prep_prefill_tiled16;
+    id<MTLComputePipelineState> pso_loop_ctrl_down_nax_f16_m32_n64;
+    id<MTLComputePipelineState> pso_loop_ctrl_down_nax_f16_m16_n64;
+    id<MTLComputePipelineState> pso_loop_ctrl_apply_nax_f16_m64_f4;
+    id<MTLComputePipelineState> pso_f16_small_n_prefill_m4r8;
+    id<MTLComputePipelineState> pso_sconv_static_prefill_f4;
     id<MTLComputePipelineState> pso_mtp_w1_row_normsq_f16;
     id<MTLComputePipelineState> pso_mtp_short_gather_unembed_f16;
     id<MTLComputePipelineState> pso_mtp_short_append_tail_f16;
@@ -1829,10 +2416,13 @@ struct StrataInkling2GpuEngine {
     id<MTLComputePipelineState> pso_moe_combine_sconv_tree;
     id<MTLComputePipelineState> pso_compact_kv_tree;
     id<MTLComputePipelineState> pso_compact_taps_tree;
-    id<MTLComputePipelineState> pso_greedy_commit_resolve; /* P1-FP16-CTL */
-    id<MTLComputePipelineState> pso_greedy_commit_kv;      /* P1-FP16-CTL */
-    id<MTLComputePipelineState> pso_greedy_commit_taps;    /* P1-FP16-CTL */
-    id<MTLComputePipelineState> pso_greedy_commit_sconv;   /* P1-FP16-CTL */
+    id<MTLComputePipelineState> pso_greedy_commit_resolve;      /* P1-FP16-CTL */
+    id<MTLComputePipelineState> pso_greedy_commit_resolve_vcap; /* P2-MTL4-SAM */
+    id<MTLComputePipelineState> pso_greedy_commit_kv;           /* P1-FP16-CTL */
+    id<MTLComputePipelineState> pso_greedy_commit_taps;         /* P1-FP16-CTL */
+    id<MTLComputePipelineState> pso_greedy_commit_sconv;        /* P1-FP16-CTL */
+    id<MTLComputePipelineState> pso_tree_expand_top4_ecotree;   /* P2-MTL4-SAM */
+    id<MTLComputePipelineState> pso_spec_dinkelbach_rowskip;    /* P2-MTL4-SAM */
 
     // True GPU-Batched Continuous-Batching Multi-Stream Decode PSOs (`B = 1..64`)
     id<MTLComputePipelineState> pso_sconv_kv_qkvr_prep_batched;
@@ -1889,6 +2479,19 @@ struct StrataInkling2GpuEngine {
     id<MTLComputePipelineState> pso_attn_prefill_nax_v2_ragged_glob_q8;
     id<MTLComputePipelineState> pso_gather_last_rows_f16;
 
+    /* P2-BF16-CODEC */
+    id<MTLComputePipelineState> pso_f16c12_pack_count_mb256;
+    id<MTLComputePipelineState> pso_f16c12_write_esc;
+    id<MTLComputePipelineState> pso_f16c12_verify_mb256;
+    id<MTLComputePipelineState> pso_f16c12_gemv_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_f16c12_mtp_short_unembed_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_attn_qgrs_f16c12_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_f16c12_wo_sconv_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_f16c12_wo_sconv_tree_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_mtp_qkv_f16c12_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_mtp_kv_ctx_f16c12_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_mtp_gate_up_silu_f16c12_m[kMaxSpecBatch];
+
     // Bundle & Config
     const StrataInkling2Bundle* bundle = nullptr;
     StrataInkling2Header        hdr{};
@@ -1930,6 +2533,7 @@ struct StrataInkling2GpuEngine {
     bool         bitplane_head_enabled = false;
     bool         bp_ready              = false;
     bool         bp_f16_ready          = false; /* P1-HEAD-MTP */
+    bool         bp_f16_nax_ready      = false; /* P2-PREFILL-HEAD */
     bool         bp_multirow_eligible  = false; /* P1-HEAD-MTP */
     bool         bp_multirow_mask_tool = false; /* P1-HEAD-MTP */
     uint32_t     bp_multirow_handled_M = 0U;    /* P1-HEAD-MTP */
@@ -1962,6 +2566,24 @@ struct StrataInkling2GpuEngine {
     double       ema_lam_toks        = 0.0; /* P1-FP16-CTL */
     double       ema_lam_ms          = 0.0; /* P1-FP16-CTL */
     double       ema_lambda_tps      = 0.0; /* P1-FP16-CTL */
+    /* P2-MTL4-SAM: Pre-DSpark Super-L2 SAM + MoE-VCAP (`U_obs`) + Calibrated EcoTree + RowSkip */
+    uint32_t     sam_min_bypass_len  = 5U;
+    bool         sam_enabled         = true;
+    bool         vcap_moe_enabled    = true;
+    bool         vcap_debug          = false;
+    uint32_t     vcap_rowskip_mode   = 1U;     // 0=off, 1=State B fused CB, 2=State B + State C fused
+    bool         vcap_rowskip_active = false;  // Per-call flag read by `sik_encode_backbone_forward`
+    double       vcap_beta_lin       = 0.56;   // Live unique-expert overlap ratio (linear chain)
+    double       vcap_beta_tree      = 0.42;   // Live unique-expert overlap ratio (tree siblings)
+    double       vcap_c_exp_ms       = 0.0086; // Live ms per weighted unique expert
+    double       vcap_t_fixed_ms     = 8.60;   // Live non-MoE verify baseline ms
+    uint32_t     vcap_nv4_visits     = 44U;
+    uint32_t     vcap_mx8_visits     = 4U;
+    double       vcap_mx8_weight     = 1.8332;
+    uint64_t     vcap_uobs_steps     = 0ULL;
+    double       vcap_uobs_avg_sum   = 0.0;
+    uint64_t     vcap_rowskip_hits   = 0ULL;
+    uint64_t     vcap_rowskip_saved  = 0ULL;
 
     // Strides (bytes)
     uint64_t swa_kv_layer_stride      = 0ULL;
@@ -1991,6 +2613,46 @@ struct StrataInkling2GpuEngine {
     /* P1-REGNAX */ uint64_t regnax_perm_bytes    = 0ULL;
     /* P1-REGNAX */ id<MTLBuffer> b_regnax_perm_w13[STRATA_INKLING2_MAX_PHYS_LAYERS];
     /* P1-REGNAX */ id<MTLBuffer> b_regnax_perm_w2[STRATA_INKLING2_MAX_PHYS_LAYERS];
+    /* P2-MOE-CODECS */ bool     p2_moe_codec_disabled = false;
+    /* P2-MOE-CODECS */ bool     p2_moe_prefill_ready  = false;
+    /* P2-MOE-CODECS */ bool     p2_moe_dec_ready      = false;
+    /* P2-MOE-CODECS */ uint32_t p2_moe_dec_layers     = 0U;
+    /* P2-MOE-CODECS */ uint64_t p2_moe_dec_bytes      = 0ULL;
+    /* P2-MOE-CODECS */ id<MTLBuffer> b_p2_dec_sc_w13[STRATA_INKLING2_MAX_PHYS_LAYERS];
+    /* P2-MOE-CODECS */ id<MTLBuffer> b_p2_dec_sc_w2[STRATA_INKLING2_MAX_PHYS_LAYERS];
+    /* P2-BF16-CODEC */
+    struct SikF16C12Slice {
+        uint64_t packed_off = 0ULL;
+        uint64_t offs_off   = 0ULL;
+        uint32_t rows       = 0U;
+        uint32_t cols       = 0U;
+        uint32_t ready      = 0U;
+    };
+    struct SikF16C12LayerDescs {
+        SikF16C12Slice attn[8];
+        SikF16C12Slice wo;
+        bool           attn_ready = false;
+    };
+    struct SikF16C12MtpLayerDescs {
+        SikF16C12Slice q_proj, k_proj, v_proj;
+        SikF16C12Slice k_proj_ctx, v_proj_ctx;
+        SikF16C12Slice o_proj;
+        SikF16C12Slice gate_proj, up_proj, down_proj;
+        bool           qkv_ready    = false;
+        bool           kv_ctx_ready = false;
+        bool           ffn_ready    = false;
+    };
+    bool                    f16c12_disabled       = false;
+    bool                    f16c12_ready          = false;
+    uint64_t                f16c12_bytes          = 0ULL;
+    uint64_t                f16c12_esc_total      = 0ULL;
+    id<MTLBuffer>           b_f16c12_packed;
+    id<MTLBuffer>           b_f16c12_offs;
+    id<MTLBuffer>           b_f16c12_esc;
+    SikF16C12LayerDescs     f16c12_layers[STRATA_INKLING2_MAX_PHYS_LAYERS]{};
+    SikF16C12MtpLayerDescs  f16c12_mtp_layers[STRATA_INKLING2_MAX_MTP_LAYERS]{};
+    SikF16C12Slice          f16c12_mtp_short_unembed{};
+    /* END P2-BF16-CODEC */
     uint32_t metal_cache_hit           = 0U;
     double   pso_load_ms               = 0.0;
     uint64_t uma_mapped_bytes          = 0ULL;
@@ -2040,6 +2702,21 @@ struct StrataInkling2GpuEngine {
     uint64_t                   spin_fence_seq  = 0ULL;
     double                     ema_k0_gpu_ms   = 0.0;
     bool                       spin_fence_disabled = false;
+    /* P2-MTL4-SAM: Native Metal 4 (`MTL4CommandQueue`/`MTL4CommandBuffer`/`MTL4ArgumentTable`) fast path */
+    bool                       mtl4_ready          = false;
+    bool                       mtl4_enabled        = false;
+    bool                       mtl4_split_2cb      = true;
+    bool                       mtl4_in_flight      = false;
+    bool                       mtl4_measure_unprof = false;
+    uint32_t                   mtl4_cb_slot        = 0U;
+    double                     mtl4_cb0_gpu_start  = 0.0;
+    dispatch_semaphore_t       mtl4_cb0_sem        = nil;
+    id                         mtl4_queue          = nil;
+    id                         mtl4_alloc[2]       = {nil, nil};
+    id                         mtl4_cb[2]          = {nil, nil};
+    id                         mtl4_arg            = nil;
+    id                         mtl4_adapter        = nil;
+    id<MTLBuffer>              b_mtl4_bump         = nil;
 
     // Private GPU Scratch Workspaces (`kMaxPrefillChunk = 512`)
     id<MTLBuffer> b_cur;
@@ -2270,29 +2947,8 @@ struct StrataInkling2GpuEngine {
 namespace {
 
 /* ============================================================================
- * Upgraded Longest-Match-First 5-Gram -> 4-Gram Suffix Drafter (0.00 ms GPU)
+ * Pre-DSpark Super-L2 (<= 2.5 MiB) Suffix Automaton (`SAM`) + MoE-VCAP Helpers (P2-MTL4-SAM)
  * ============================================================================ */
-
-inline uint32_t sik_ngram5_hash(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e) {
-    uint64_t h = (static_cast<uint64_t>(a) * 0x9E3779B97F4A7C15ULL) ^
-                 (static_cast<uint64_t>(b) * 0xBF58476D1CE4E5B9ULL) ^
-                 (static_cast<uint64_t>(c) * 0x94D049BB133111EBULL) ^
-                 (static_cast<uint64_t>(d) * 0xD6E8FEB86659FD93ULL) ^
-                 static_cast<uint64_t>(e);
-    h ^= (h >> 33ULL);
-    h *= 0xFF51AFD7ED558CCDULL;
-    return static_cast<uint32_t>((h >> 32ULL) & (kNgramHashSize - 1U));
-}
-
-inline uint32_t sik_ngram4_hash(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    uint64_t h = (static_cast<uint64_t>(a) * 0xBF58476D1CE4E5B9ULL) ^
-                 (static_cast<uint64_t>(b) * 0x94D049BB133111EBULL) ^
-                 (static_cast<uint64_t>(c) * 0xD6E8FEB86659FD93ULL) ^
-                 static_cast<uint64_t>(d);
-    h ^= (h >> 33ULL);
-    h *= 0xC4CEB9FE1A85EC53ULL;
-    return static_cast<uint32_t>((h >> 32ULL) & (kNgramHashSize - 1U));
-}
 
 inline void sik_ngram_reset(StrataInkling2ContextSlot* s) {
     if (!s) return;
@@ -2300,42 +2956,160 @@ inline void sik_ngram_reset(StrataInkling2ContextSlot* s) {
     if (!s->ngram5_ht.empty()) std::fill(s->ngram5_ht.begin(), s->ngram5_ht.end(), 0xFFFFFFFFU);
     if (!s->ngram4_ht.empty()) std::fill(s->ngram4_ht.begin(), s->ngram4_ht.end(), 0xFFFFFFFFU);
     s->ngram_cooldown = 0U;
+    /* P2-MTL4-SAM */
+    s->sam.clear();
+    s->sam_acc_num[0] = 1.65; s->sam_acc_num[1] = 2.22; s->sam_acc_num[2] = 2.52; s->sam_acc_num[3] = 2.76;
+    s->sam_acc_den[0] = 3.00; s->sam_acc_den[1] = 3.00; s->sam_acc_den[2] = 3.00; s->sam_acc_den[3] = 3.00;
+    s->sam_bypass_hits  = 0ULL;
+    s->sam_bypass_acc   = 0ULL;
+    s->sam_bypass_draft = 0ULL;
+    s->sam_tree_injects = 0ULL;
 }
 
 inline void sik_ngram_append(StrataInkling2ContextSlot* s, const uint32_t* toks, uint32_t n) {
     if (!s || !toks || n == 0U) return;
-    if (s->ngram5_ht.empty()) {
-        s->ngram5_ht.assign(kNgramHashSize, 0xFFFFFFFFU);
-        s->ngram4_ht.assign(kNgramHashSize, 0xFFFFFFFFU);
-    }
     const size_t base = s->ngram_hist.size();
     s->ngram_hist.insert(s->ngram_hist.end(), toks, toks + n);
     const uint32_t* h   = s->ngram_hist.data();
     const size_t    end = s->ngram_hist.size();
-    for (size_t i = (base >= 3U) ? base : 3U; i < end; ++i) {
-        s->ngram4_ht[sik_ngram4_hash(h[i - 3U], h[i - 2U], h[i - 1U], h[i])] = static_cast<uint32_t>(i);
-        if (i >= 4U) {
-            s->ngram5_ht[sik_ngram5_hash(h[i - 4U], h[i - 3U], h[i - 2U], h[i - 1U], h[i])] = static_cast<uint32_t>(i);
-        }
+    /* P2-MTL4-SAM: O(1) incremental Super-L2 Suffix Automaton extend (<= 2.5 MiB hard cap!) */
+    for (size_t i = base; i < end; ++i) {
+        s->sam.extend_checked(h, static_cast<uint32_t>(i));
     }
 }
 
 inline void sik_ngram_rewind(StrataInkling2ContextSlot* s, uint32_t new_len) {
     if (!s) return;
     if (new_len < s->ngram_hist.size()) s->ngram_hist.resize(new_len);
-    if (!s->ngram5_ht.empty()) {
-        std::fill(s->ngram5_ht.begin(), s->ngram5_ht.end(), 0xFFFFFFFFU);
-        std::fill(s->ngram4_ht.begin(), s->ngram4_ht.end(), 0xFFFFFFFFU);
-        const uint32_t* h   = s->ngram_hist.data();
-        const size_t    end = s->ngram_hist.size();
-        for (size_t i = 3U; i < end; ++i) {
-            s->ngram4_ht[sik_ngram4_hash(h[i - 3U], h[i - 2U], h[i - 1U], h[i])] = static_cast<uint32_t>(i);
-            if (i >= 4U) {
-                s->ngram5_ht[sik_ngram5_hash(h[i - 4U], h[i - 3U], h[i - 2U], h[i - 1U], h[i])] = static_cast<uint32_t>(i);
-            }
+    s->ngram_cooldown = 0U;
+    /* P2-MTL4-SAM */
+    s->sam.rebuild_tail(s->ngram_hist.data(), static_cast<uint32_t>(s->ngram_hist.size()), kSamMaxTokens);
+}
+
+/* P2-MTL4-SAM: MoE-VCAP helper math (i.i.d. expert union, live sibling discount, EcoTree floor) */
+static inline double sik_vcap_u_iid(uint32_t M, uint32_t E, uint32_t top_k) {
+    if (M <= 1U || E == 0U) return static_cast<double>(top_k);
+    const double miss = 1.0 - static_cast<double>(top_k) / static_cast<double>(E);
+    return static_cast<double>(E) * (1.0 - std::pow(miss, static_cast<double>(M)));
+}
+
+static inline double sik_vcap_rho_sib(const StrataInkling2GpuEngine* eng) {
+    if (!eng || !eng->vcap_moe_enabled) return 0.65;
+    return std::clamp<double>(eng->vcap_beta_tree / std::max(eng->vcap_beta_lin, 0.20), 0.45, 0.88);
+}
+
+static inline double sik_vcap_eco_sib_min(const StrataInkling2GpuEngine* eng, double lambda_hat) {
+    if (!eng || !eng->vcap_moe_enabled) return 0.19;
+    // Exact MoE-VCAP marginal cost of adding one tree sibling at typical tree size M=4->5:
+    // Delta_T_MoE(sib) = c_exp * w_vis * beta_tree * (U_iid(5) - U_iid(4)) + non_moe_marg
+    const uint32_t E_cnt   = std::max<uint32_t>(1U, eng->cfg.num_experts);
+    const uint32_t tk      = std::max<uint32_t>(1U, eng->cfg.num_experts_per_tok);
+    const double   w_vis   = static_cast<double>(eng->vcap_nv4_visits) +
+                             eng->vcap_mx8_weight * static_cast<double>(eng->vcap_mx8_visits);
+    const double   du_tree = std::max(1.0, sik_vcap_u_iid(5U, E_cnt, tk) - sik_vcap_u_iid(4U, E_cnt, tk));
+    const double   d_t_sib = eng->vcap_c_exp_ms * w_vis * eng->vcap_beta_tree * du_tree + 0.28;
+    return std::clamp<double>(lambda_hat * d_t_sib, 0.13, 0.26);
+}
+
+static inline uint32_t sik_sam_bucket(uint32_t match_len) {
+    if (match_len <= 5U) return 0U;
+    if (match_len == 6U) return 1U;
+    if (match_len == 7U) return 2U;
+    return 3U;
+}
+
+/* P2-MTL4-SAM: Pre-DSpark Super-L2 SAM proposer (Tier 1: n>=5 0.00 ms bypass w/ Dinkelbach depth;
+ * Tier 2: n=3..4 or non-bypass n>=5 root candidate hint for EcoTree injection!) */
+inline uint32_t sik_sam_propose(
+    const StrataInkling2GpuEngine*   eng,
+    const StrataInkling2ContextSlot* s,
+    uint32_t                         pending_tok,
+    uint32_t                         max_k,
+    double                           lambda_hat,
+    bool                             in_cooldown,
+    uint32_t*                        out_drafts,
+    uint32_t*                        out_match_len,
+    uint32_t*                        out_hint_tok,
+    float*                           out_hint_prior
+) {
+    if (out_match_len)  *out_match_len  = 0U;
+    if (out_hint_tok)   *out_hint_tok   = 0xFFFFFFFFU;
+    if (out_hint_prior) *out_hint_prior = 0.0f;
+    if (!eng || !s || !out_drafts || max_k == 0U || !eng->sam_enabled) return 0U;
+    const uint32_t sz = static_cast<uint32_t>(s->ngram_hist.size());
+    if (sz < 3U) return 0U;
+
+    const SikSamMatch m = s->sam.query_suffix(s->ngram_hist.data(), sz, pending_tok);
+    if (m.match_len < 3U || m.avail == 0U || m.end_pos == 0xFFFFFFFFU) return 0U;
+    if (out_match_len) *out_match_len = m.match_len;
+
+    const uint32_t* h = s->ngram_hist.data();
+    const uint32_t next_tok = h[m.end_pos + 1U];
+
+    // Tier 2 hint (always computed when match_len >= 3 so EcoTree can inject/boost if bypass doesn't trigger!)
+    if (out_hint_tok && out_hint_prior) {
+        float prior = (m.match_len == 3U) ? 0.34f
+                    : (m.match_len == 4U) ? 0.46f
+                    : (m.match_len == 5U) ? 0.56f : 0.66f;
+        if (m.occ == 1U)      prior = std::min<float>(0.72f, prior + 0.05f);
+        else if (m.occ >= 4U) prior = std::max<float>(0.22f, prior - 0.08f);
+        *out_hint_tok   = next_tok;
+        *out_hint_prior = prior;
+    }
+
+    // Tier 1: High-certainty Pre-DSpark 0.00 ms GPU-draft bypass (`match_len >= sam_min_bypass_len`)
+    const uint32_t min_len = std::max<uint32_t>(3U, eng->sam_min_bypass_len);
+    if (m.match_len < min_len) return 0U;
+    // Shorter 5-gram matches only bypass DSpark when unique (`m.occ == 1`) so ambiguous boilerplate goes to Tier-2 EcoTree!
+    if (m.match_len <= 5U && m.occ > 1U && !in_cooldown) return 0U;
+    // Allow long exact verbatim copies (`L >= 9`) to break out of short SAM cooldown immediately
+    if (s->ngram_cooldown > 0U && m.match_len < 9U) return 0U;
+
+    const uint32_t bkt     = sik_sam_bucket(m.match_len);
+    const double   p_raw   = std::clamp<double>(s->sam_acc_num[bkt] / std::max(s->sam_acc_den[bkt], 1e-3), 0.25, 0.96);
+    const double   p_sam   = (m.match_len <= 6U && m.occ > 1U) ? (p_raw * 0.88) : p_raw;
+    const uint32_t min_av  = (m.match_len >= 8U || in_cooldown) ? 2U : 3U;
+    if (m.avail < min_av) return 0U;
+    if (m.match_len < 8U && p_sam < 0.52) return 0U;
+
+    const uint32_t max_k_len = (m.match_len <= 5U) ? 4U : 7U;
+    const uint32_t cap_k     = std::min<uint32_t>(std::min<uint32_t>(max_k, max_k_len), m.avail);
+    // Dinkelbach optimal SAM verify depth (`draft_ms = 0.0`!)
+    uint32_t best_k       = 0U;
+    double   best_surplus = 1.0 - lambda_hat * std::max(eng->ema_ver_ms[0], 0.5);
+    double   cum_p        = 1.0;
+    double   exp_toks     = 1.0;
+    for (uint32_t k = 1U; k <= cap_k; ++k) {
+        cum_p    *= p_sam;
+        exp_toks += cum_p;
+        const double sur = exp_toks - lambda_hat * std::max(eng->ema_ver_ms[k], 0.5);
+        if (sur > best_surplus) {
+            best_surplus = sur;
+            best_k       = k;
         }
     }
-    s->ngram_cooldown = 0U;
+    if (best_k == 0U) return 0U;
+
+    // Zero-loss gate for shorter `L == 5` matches: require SAM's 0.00 ms surplus to beat expected DSpark surplus
+    // (so shaky 5-gram boilerplate never steals from a red-hot DSpark streak, while long L >= 6 always wins!)
+    if (m.match_len == 5U && !in_cooldown) {
+        const double p_dsp = std::clamp<double>(eng->ema_geom_p, 0.25, 0.95);
+        double dsp_best = -1e9;
+        double d_cp = 1.0, d_et = 1.0;
+        for (uint32_t k = 1U; k <= max_k; ++k) {
+            d_cp *= p_dsp;
+            d_et += d_cp;
+            const double d_ms = eng->ema_draft_ms * (0.45 + 0.55 * static_cast<double>(k) / 7.0);
+            const double sur  = d_et - lambda_hat * std::max(d_ms + eng->ema_ver_ms[k], 0.5);
+            if (sur > dsp_best) dsp_best = sur;
+        }
+        if (best_surplus < dsp_best) return 0U;
+    }
+
+    for (uint32_t k = 0U; k < best_k; ++k) {
+        out_drafts[k] = h[m.end_pos + 1U + k];
+    }
+    return best_k;
 }
 
 inline uint32_t sik_ngram_propose(
@@ -2345,28 +3119,16 @@ inline uint32_t sik_ngram_propose(
     uint32_t*                        out_drafts,
     bool                             in_cooldown = false
 ) {
-    if (!s || !out_drafts || max_k == 0U || s->ngram_cooldown > 0U || s->ngram5_ht.empty()) return 0U;
-    const size_t sz = s->ngram_hist.size();
-    if (sz < 4U) return 0U;
-    const uint32_t* h = s->ngram_hist.data();
-
-    // 1. Strict 10-gram verbatim-copy drafter (`0.00 ms` ONLY on exact long verbatim loops >= 10 tokens
-    //    with full `avail >= max_k` so 4/5/8-gram boilerplate collisions NEVER steal ~1.05 ms Q4_A DSpark
-    //    steps on code, refactors, or prose!).
-    if (sz >= 10U) {
-        const uint32_t a = h[sz - 4U], b = h[sz - 3U], c = h[sz - 2U], d = h[sz - 1U], e = pending_tok;
-        const uint32_t pos = s->ngram5_ht[sik_ngram5_hash(a, b, c, d, e)];
-        if (pos != 0xFFFFFFFFU && pos >= 9U && static_cast<size_t>(pos) + 1U < sz &&
-            h[pos - 4U] == a && h[pos - 3U] == b && h[pos - 2U] == c && h[pos - 1U] == d && h[pos] == e &&
-            h[pos - 5U] == h[sz - 5U] && h[pos - 6U] == h[sz - 6U] && h[pos - 7U] == h[sz - 7U] &&
-            h[pos - 8U] == h[sz - 8U] && h[pos - 9U] == h[sz - 9U]) {
-            const uint32_t avail = static_cast<uint32_t>(sz - 1U - static_cast<size_t>(pos));
-            const uint32_t min_k = std::min<uint32_t>(max_k, in_cooldown ? 4U : max_k);
-            if (avail >= min_k) {
-                const uint32_t eff_k = std::min<uint32_t>(std::min<uint32_t>(max_k, 7U), avail);
-                for (uint32_t k = 0U; k < eff_k; ++k) out_drafts[k] = h[static_cast<size_t>(pos) + 1U + k];
-                return eff_k;
-            }
+    if (!s || !out_drafts || max_k == 0U || s->ngram_cooldown > 0U) return 0U;
+    const uint32_t sz = static_cast<uint32_t>(s->ngram_hist.size());
+    if (sz < 10U) return 0U;
+    const SikSamMatch m = s->sam.query_suffix(s->ngram_hist.data(), sz, pending_tok);
+    if (m.match_len >= 10U && m.end_pos != 0xFFFFFFFFU) {
+        const uint32_t min_k = std::min<uint32_t>(max_k, in_cooldown ? 4U : max_k);
+        if (m.avail >= min_k) {
+            const uint32_t eff_k = std::min<uint32_t>(std::min<uint32_t>(max_k, 7U), m.avail);
+            for (uint32_t k = 0U; k < eff_k; ++k) out_drafts[k] = s->ngram_hist[m.end_pos + 1U + k];
+            return eff_k;
         }
     }
     return 0U;
@@ -2556,6 +3318,197 @@ bool sik_wait_spin_fence(
     return ([cb status] != MTLCommandBufferStatusError);
 }
 
+/* P2-MTL4-SAM: Native Metal 4 (`MTL4CommandQueue`/`MTL4CommandBuffer`/`MTL4ArgumentTable`) helpers */
+static inline bool sik_mtl4_can_use(const StrataInkling2GpuEngine* eng) {
+    return eng && eng->mtl4_enabled && eng->mtl4_ready &&
+           !eng->prof_active && !eng->spin_fence_disabled &&
+           eng->mtl_shared_event != nil;
+}
+
+static inline void sik_mtl4_conc_begin(StrataInkling2GpuEngine* eng) {
+    if (@available(macOS 26.0, *)) {
+        if (eng && eng->mtl4_in_flight && eng->mtl4_adapter != nil) {
+            SikMtl4ComputeAdapter* ad = static_cast<SikMtl4ComputeAdapter*>(eng->mtl4_adapter);
+            ++ad->_conc_depth;
+            if (ad->_conc_depth == 1U) ad->_conc_first = 1U;
+        }
+    }
+}
+
+static inline void sik_mtl4_conc_end(StrataInkling2GpuEngine* eng) {
+    if (@available(macOS 26.0, *)) {
+        if (eng && eng->mtl4_in_flight && eng->mtl4_adapter != nil) {
+            SikMtl4ComputeAdapter* ad = static_cast<SikMtl4ComputeAdapter*>(eng->mtl4_adapter);
+            if (ad->_conc_depth > 0U) {
+                --ad->_conc_depth;
+                if (ad->_conc_depth == 0U) ad->_need_barrier = 1U;
+            }
+        }
+    }
+}
+
+static inline id<MTLComputeCommandEncoder> sik_mtl4_begin(StrataInkling2GpuEngine* eng) {
+    if (!sik_mtl4_can_use(eng)) return nil;
+    if (eng->prev_spin_cb != nil || eng->pending_fix_cb != nil) {
+        if (!sik_drain_pending_fix(eng)) return nil;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandAllocator> alloc0 = eng->mtl4_alloc[0];
+        id<MTL4CommandBuffer>    cb0    = eng->mtl4_cb[0];
+        SikMtl4ComputeAdapter*   ad     = static_cast<SikMtl4ComputeAdapter*>(eng->mtl4_adapter);
+        [alloc0 reset];
+        [cb0 beginCommandBufferWithAllocator:alloc0];
+        id<MTL4ComputeCommandEncoder> e4 = [cb0 computeCommandEncoder];
+        if (!e4) return nil;
+        const uint32_t b_end = eng->mtl4_split_2cb ? (256U * 1024U) : (512U * 1024U);
+        [ad beginEncoder:e4 bumpBase:0U bumpEnd:b_end];
+        eng->mtl4_in_flight = true;
+        eng->mtl4_cb_slot   = 0U;
+        return reinterpret_cast<id<MTLComputeCommandEncoder>>(ad);
+    }
+    return nil;
+}
+
+static inline void sik_mtl4_split_commit_cb0(StrataInkling2GpuEngine* eng) {
+    if (!eng || !eng->mtl4_in_flight || eng->mtl4_cb_slot != 0U) return;
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue>     q4     = eng->mtl4_queue;
+        id<MTL4CommandBuffer>    cb0    = eng->mtl4_cb[0];
+        id<MTL4CommandAllocator> alloc1 = eng->mtl4_alloc[1];
+        id<MTL4CommandBuffer>    cb1    = eng->mtl4_cb[1];
+        SikMtl4ComputeAdapter*   ad     = static_cast<SikMtl4ComputeAdapter*>(eng->mtl4_adapter);
+        if (ad->_enc != nil) {
+            [ad->_enc barrierAfterStages:MTLStageDispatch
+                       beforeQueueStages:MTLStageDispatch
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+        }
+        [ad endEncoding];
+        [cb0 endCommandBuffer];
+        id<MTL4CommandBuffer> cbs[1] = { cb0 };
+        if (eng->mtl4_measure_unprof) {
+            dispatch_semaphore_t s0 = dispatch_semaphore_create(0);
+            eng->mtl4_cb0_gpu_start = 0.0;
+            eng->mtl4_cb0_sem       = s0;
+            MTL4CommitOptions* opts0 = [[MTL4CommitOptions alloc] init];
+            [opts0 addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                eng->mtl4_cb0_gpu_start = fb.GPUStartTime;
+                dispatch_semaphore_signal(s0);
+            }];
+            [q4 commit:cbs count:1 options:opts0];
+        } else {
+            [q4 commit:cbs count:1];
+        }
+
+        [alloc1 reset];
+        [cb1 beginCommandBufferWithAllocator:alloc1];
+        id<MTL4ComputeCommandEncoder> e4_1 = [cb1 computeCommandEncoder];
+        [ad beginEncoder:e4_1 bumpBase:(256U * 1024U) bumpEnd:(512U * 1024U)];
+        eng->mtl4_cb_slot = 1U;
+    }
+}
+
+static inline bool sik_mtl4_commit_and_wait(
+    StrataInkling2GpuEngine* eng,
+    double                   max_spin_ms,
+    double                   pre_sleep_ms,
+    double*                  out_enc_done_wall_ms = nullptr,
+    std::chrono::steady_clock::time_point* t_ref  = nullptr,
+    double*                  out_gpu_ms           = nullptr,
+    double*                  out_spin_wall_ms     = nullptr
+) {
+    if (!eng || !eng->mtl4_in_flight) return false;
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue>  q4     = eng->mtl4_queue;
+        id<MTL4CommandBuffer> cb_cur = eng->mtl4_cb[eng->mtl4_cb_slot];
+        SikMtl4ComputeAdapter* ad    = static_cast<SikMtl4ComputeAdapter*>(eng->mtl4_adapter);
+        [ad endEncoding];
+        [cb_cur endCommandBuffer];
+        eng->mtl4_in_flight = false;
+
+        if (out_enc_done_wall_ms && t_ref) {
+            *out_enc_done_wall_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - *t_ref).count();
+        }
+
+        id<MTL4CommandBuffer> cbs[1] = { cb_cur };
+        dispatch_semaphore_t fb_sem = nil;
+        __block double fb_gpu_start = 0.0;
+        __block double fb_gpu_end   = 0.0;
+        __block NSError* fb_err     = nil;
+        if (out_gpu_ms != nullptr) {
+            fb_sem = dispatch_semaphore_create(0);
+            MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
+            [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                if (fb.error) fb_err = fb.error;
+                fb_gpu_start = fb.GPUStartTime;
+                fb_gpu_end   = fb.GPUEndTime;
+                dispatch_semaphore_signal(fb_sem);
+            }];
+            [q4 commit:cbs count:1 options:opts];
+        } else {
+            [q4 commit:cbs count:1];
+        }
+
+        id<MTLSharedEvent> ev = eng->mtl_shared_event;
+        const uint64_t seq = ++eng->spin_fence_seq;
+        [q4 signalEvent:ev value:seq];
+
+        if (pre_sleep_ms > 0.35) {
+            sik_precise_sleep_ms(pre_sleep_ms, ev, seq);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const int64_t spin_cap_ns = static_cast<int64_t>(std::max(0.5, max_spin_ms) * 1e6);
+        bool signaled = false;
+        for (uint32_t iter = 0U; ; ++iter) {
+            if ([ev signaledValue] >= seq) {
+                signaled = true;
+                break;
+            }
+            if ((iter & 63U) == 63U) {
+                const int64_t el = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                if (el >= spin_cap_ns) break;
+            }
+#if defined(__aarch64__)
+            __builtin_arm_yield();
+#endif
+        }
+        if (!signaled) {
+            // Bounded low-power sleep loop for unexpectedly long GPU steps (up to 10s safety cap)
+            for (uint32_t w = 0U; w < 20000U; ++w) {
+                if ([ev signaledValue] >= seq) {
+                    signaled = true;
+                    break;
+                }
+                sik_precise_sleep_ms(0.5, ev, seq);
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (out_spin_wall_ms && t_ref) {
+            *out_spin_wall_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - *t_ref).count();
+        }
+        if (out_gpu_ms != nullptr && fb_sem != nil) {
+            dispatch_semaphore_wait(fb_sem, dispatch_time(DISPATCH_TIME_NOW, 200LL * 1000000LL));
+            double g_start = fb_gpu_start;
+            if (eng->mtl4_cb0_sem != nil) {
+                dispatch_semaphore_wait(eng->mtl4_cb0_sem, dispatch_time(DISPATCH_TIME_NOW, 200LL * 1000000LL));
+                if (eng->mtl4_cb0_gpu_start > 0.0) g_start = eng->mtl4_cb0_gpu_start;
+                eng->mtl4_cb0_sem       = nil;
+                eng->mtl4_cb0_gpu_start = 0.0;
+            }
+            *out_gpu_ms = (fb_gpu_end > g_start && g_start > 0.0) ? ((fb_gpu_end - g_start) * 1000.0) : 0.0;
+            if (fb_err != nil) {
+                std::fprintf(stderr, "[strata_inkling2_gpu] MTL4 commit feedback error: %s\n",
+                             [[fb_err localizedDescription] UTF8String]);
+                return false;
+            }
+        }
+        return signaled;
+    }
+    return false;
+}
+
 /* ============================================================================
  * Unified Mixed-Precision (`FP16`, `Q8_0`, `Q4_A`) Dense Linear Dispatcher
  * ============================================================================ */
@@ -2636,13 +3589,14 @@ void sik_encode_dense_linear(
         }
         if (sl.dtype == STRATA_INKLING2_DTYPE_F16) {
             // Direct-Device `static_slice` `K=dynamic_extent` FP16 NAX (`58.6 TF`!)
+            /* P2-PREFILL-HEAD: Upgrade wr(384)->64x64_sg4 (`4x` less in_q traffic + direct hardware store!) */
             uint32_t bm = 16U, bn = 32U, th = 64U;
             id<MTLComputePipelineState> pso = eng->pso_f16_gemm_nax_16x32_sg2;
             if (M_padded >= 256U && rows >= 2048U) {
                 bm = 64U; bn = 128U; th = 128U; pso = eng->pso_f16_gemm_nax_64x128_sg4;
-            } else if (M_padded >= 64U && rows >= 1024U) {
+            } else if (M_padded >= 64U && rows >= 384U) {
                 bm = 64U; bn = 64U; th = 128U; pso = eng->pso_f16_gemm_nax_64x64_sg4;
-            } else if (M_padded >= 32U && rows >= 512U) {
+            } else if (M_padded >= 32U && rows >= 256U) {
                 bm = 32U; bn = 64U; th = 64U; pso = eng->pso_f16_gemm_nax_32x64_sg2;
             }
             const uint32_t N_padded = (rows + bn - 1U) & ~(bn - 1U);
@@ -2662,6 +3616,18 @@ void sik_encode_dense_linear(
     // 2. Prefill small-N FP16 path (`rows < 64`, `M > 8`)
     if (!force_gemv && M_valid > kMaxSpecBatch && rows < 64U && sl.dtype == STRATA_INKLING2_DTYPE_F16) {
         SikGemvBatchParamsHost gp{M_valid, rows, cols, out_mode, softcap, 0U, 0U, 0U};
+        /* P2-PREFILL-HEAD: Exact 0-ULP M4R8 Small-N FP16 GEMM (`8x` fewer `x_in` reads, 0.000000 ULP!) */
+        if (eng->pso_f16_small_n_prefill_m4r8 != nil && (cols & 7U) == 0U) {
+            [enc setComputePipelineState:eng->pso_f16_small_n_prefill_m4r8];
+            [enc setBuffer:weight_buf offset:static_cast<NSUInteger>(w_off) atIndex:0];
+            [enc setBuffer:x_in_f16 offset:x_off atIndex:1];
+            [enc setBuffer:(y_f16 ? y_f16 : x_in_f16) offset:(y_f16 ? y_f16_off : 0U) atIndex:2];
+            [enc setBuffer:(y_f32 ? y_f32 : x_in_f16) offset:(y_f32 ? y_f32_off : 0U) atIndex:3];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((rows + 7U) / 8U, (M_valid + 3U) / 4U, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         [enc setComputePipelineState:eng->pso_f16_small_n_prefill];
         [enc setBuffer:weight_buf offset:static_cast<NSUInteger>(w_off) atIndex:0];
         [enc setBuffer:x_in_f16 offset:x_off atIndex:1];
@@ -2857,7 +3823,9 @@ void sik_encode_rmsnorm(
         has_weight ? 1U : 0U, write_f32 ? 1U : 0U,
         tap_capture ? 1U : 0U, tap_idx
     };
-    [enc setComputePipelineState:eng->pso_rmsnorm];
+    /* P2-PREFILL-HEAD: 1-pass exact 8-SG (256-th) register-resident RMSNorm for D==2304 */
+    [enc setComputePipelineState:((eng->cfg.hidden_size == 2304U && eng->pso_rmsnorm1_1pass_256 != nil)
+        ? eng->pso_rmsnorm1_1pass_256 : eng->pso_rmsnorm)];
     [enc setBuffer:x_in offset:x_off atIndex:0];
     [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(norm_w_off) atIndex:1];
     [enc setBuffer:out_f16 offset:0 atIndex:2];
@@ -3067,18 +4035,24 @@ static void sik_encode_loop_ctrl_batch_impl(
             [enc dispatchThreadgroups:MTLSizeMake(R / 64U, M_padded / bm, num_ctrls)
                 threadsPerThreadgroup:MTLSizeMake(th, 1, 1)];
         } else {
-            // 2. High-Occupancy `BK=128` Prefill NAX `down` (`BM=32` for `M>=256`, `BM=16` for smaller chunks)
+            // 2. High-Occupancy `BK=128` Prefill NAX `down` (`BM=32/16, BN=64` for FP16 -> 2x fewer `cat_f16` reads!)
             const bool     down_m32 = (M_padded >= 256U && (M_padded % 32U) == 0U);
-            const uint32_t down_bm  = down_m32 ? 32U : 16U;
+            /* P2-PREFILL-HEAD: BM=32,BN=64 on Down3 (48 TGs) & BM=16,BN=64 on Down1 (32 TGs) -> 2x fewer cat_f16 reads, 0-ULP! */
+            const bool     use_f16_m32_n64 = (!is_q8 && down_m32 && R == 64U && num_ctrls == 3U && eng->pso_loop_ctrl_down_nax_f16_m32_n64 != nil);
+            const bool     use_f16_m16_n64 = (!is_q8 && !use_f16_m32_n64 && (M_padded % 16U) == 0U && R == 64U && eng->pso_loop_ctrl_down_nax_f16_m16_n64 != nil);
+            const uint32_t down_bm  = use_f16_m16_n64 ? 16U : (down_m32 ? 32U : 16U);
+            const bool     use_n64  = (use_f16_m32_n64 || use_f16_m16_n64);
             id<MTLComputePipelineState> pso_dn = is_q8
                 ? (down_m32 ? eng->pso_loop_ctrl_down_nax_q8_m32  : eng->pso_loop_ctrl_down_nax_q8)
-                : (down_m32 ? eng->pso_loop_ctrl_down_nax_f16_m32 : eng->pso_loop_ctrl_down_nax_f16);
+                : (use_f16_m32_n64 ? eng->pso_loop_ctrl_down_nax_f16_m32_n64
+                                   : (use_f16_m16_n64 ? eng->pso_loop_ctrl_down_nax_f16_m16_n64
+                                                      : (down_m32 ? eng->pso_loop_ctrl_down_nax_f16_m32 : eng->pso_loop_ctrl_down_nax_f16)));
             [enc setComputePipelineState:pso_dn];
             [enc setBuffer:eng->b_uma offset:0 atIndex:0];
             [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:1];
             [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:2];
             [enc setBytes:&down_off length:sizeof(down_off) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(R / 32U, M_padded / down_bm, num_ctrls)
+            [enc dispatchThreadgroups:MTLSizeMake(use_n64 ? 1U : (R / 32U), M_padded / down_bm, num_ctrls)
                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
 
@@ -3086,9 +4060,13 @@ static void sik_encode_loop_ctrl_batch_impl(
         const bool use_m64 = (M_padded >= 64U && (M_padded % 64U) == 0U);
         const uint32_t bm  = use_m64 ? 64U : 16U;
         const uint32_t th  = use_m64 ? 128U : 64U;
+        /* P2-PREFILL-HEAD: Constant-K=64 + Vectorized float4 epilogue (`4x` fewer DRAM ops/thread, 0-ULP exact!) */
+        id<MTLComputePipelineState> pso_f16_m64 = (eng->pso_loop_ctrl_apply_nax_f16_m64_f4 != nil && R == 64U && (D & 3U) == 0U)
+            ? eng->pso_loop_ctrl_apply_nax_f16_m64_f4
+            : eng->pso_loop_ctrl_apply_nax_f16_m64;
         id<MTLComputePipelineState> pso_ap = is_q8
-            ? (use_m64 ? eng->pso_loop_ctrl_apply_nax_q8_m64  : eng->pso_loop_ctrl_apply_nax_q8_m16)
-            : (use_m64 ? eng->pso_loop_ctrl_apply_nax_f16_m64 : eng->pso_loop_ctrl_apply_nax_f16_m16);
+            ? (use_m64 ? eng->pso_loop_ctrl_apply_nax_q8_m64 : eng->pso_loop_ctrl_apply_nax_q8_m16)
+            : (use_m64 ? pso_f16_m64                         : eng->pso_loop_ctrl_apply_nax_f16_m16);
         [enc setComputePipelineState:pso_ap];
         [enc setBuffer:eng->b_uma offset:0 atIndex:0];
         [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:1];
@@ -3161,15 +4139,18 @@ static void sik_encode_loop_ctrl_batch_impl(
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex   = eng->prof_pass_count * 2U + 1U;
                 enc = [cb computeCommandEncoderWithDescriptor:cpd];
             }
-        } else if (is_f16 && M_valid <= kMaxSpecBatch && R == 64U) { /* P1-FP16-CTL */
+        } else if (is_f16 && M_valid <= kMaxSpecBatch && R == 64U) { /* P1-FP16-CTL / P2-PREFILL-HEAD */
             if (h_msg_buf != nil) {
-                [enc setComputePipelineState:eng->pso_loop_ctrl_down3_left_f16_m[M_valid - 1U]];
+                /* P2-PREFILL-HEAD: Exact 0-ULP 128-th (4-SG) Split-Buffer Down3 reading cat_left + L2-hot msg_norm12! */
+                SikLoopCtrl3OffsetsHost sb_off = down_off;
+                sb_off.M_padded = (c1 == c0 && c2 == c0) ? 0xFFFFFFFFU : 0U;
+                [enc setComputePipelineState:eng->pso_loop_ctrl_down_splitbuf_tg128_m[M_valid - 1U]];
                 [enc setBuffer:eng->b_uma offset:0 atIndex:0];
                 [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:1];
                 [enc setBuffer:h_msg_buf offset:h_msg_off atIndex:2];
                 [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:3];
-                [enc setBytes:&down_off length:sizeof(down_off) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(R, 3, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc setBytes:&sb_off length:sizeof(sb_off) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(R, 3, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 SikGemvBatchParamsHost gp{M_valid, R, 2U * D, kOutF32, 0.0f, 0U, 0U, 0U};
                 [enc setComputePipelineState:eng->pso_loop_ctrl_down3_m[M_valid - 1U]];
@@ -3191,7 +4172,8 @@ static void sik_encode_loop_ctrl_batch_impl(
                 enc = [cb computeCommandEncoderWithDescriptor:cpd];
             }
 
-            [enc setComputePipelineState:eng->pso_loop_ctrl_apply3_f16_m[M_valid - 1U]];
+            /* P2-PREFILL-HEAD: Zero-tg_h-barrier exact 0-ULP FP16 Apply3! */
+            [enc setComputePipelineState:eng->pso_loop_ctrl_apply3_f16_v2_m[M_valid - 1U]];
             [enc setBuffer:eng->b_uma offset:0 atIndex:0];
             [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:1];
             [enc setBuffer:c0 offset:c0_off atIndex:2];
@@ -3304,14 +4286,17 @@ static void sik_encode_loop_ctrl_batch_impl(
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex   = eng->prof_pass_count * 2U + 1U;
                 enc = [cb computeCommandEncoderWithDescriptor:cpd];
             }
-        } else if (is_f16 && M_valid <= kMaxSpecBatch && R == 64U) { /* P1-FP16-CTL */
+        } else if (is_f16 && M_valid <= kMaxSpecBatch && R == 64U) { /* P1-FP16-CTL / P2-PREFILL-HEAD */
             if (h_msg_buf != nil) {
-                [enc setComputePipelineState:eng->pso_loop_ctrl_down1_left_f16_m[M_valid - 1U]];
+                /* P2-PREFILL-HEAD: Exact 0-ULP 128-th (4-SG) Split-Buffer Down1 reading cat_left + L2-hot msg_norm12! */
+                SikLoopCtrl3OffsetsHost sb_off = down_off;
+                sb_off.M_padded = 0U;
+                [enc setComputePipelineState:eng->pso_loop_ctrl_down_splitbuf_tg128_m[M_valid - 1U]];
                 [enc setBuffer:eng->b_uma offset:0 atIndex:0];
                 [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:1];
                 [enc setBuffer:h_msg_buf offset:h_msg_off atIndex:2];
                 [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:3];
-                [enc setBytes:&down_off length:sizeof(down_off) atIndex:4];
+                [enc setBytes:&sb_off length:sizeof(sb_off) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 sik_encode_dense_linear(enc, eng, ctrls[0].down_weight, eng->b_ctrl_cat_f16, 0,
@@ -3328,7 +4313,8 @@ static void sik_encode_loop_ctrl_batch_impl(
             }
 
             SikLoopCtrlApplyParamsHost ap{M_valid, M_valid, D, R};
-            [enc setComputePipelineState:eng->pso_loop_ctrl_apply_f16_m[M_valid - 1U]];
+            /* P2-PREFILL-HEAD: Zero-tg_h-barrier exact 0-ULP FP16 Apply1! */
+            [enc setComputePipelineState:eng->pso_loop_ctrl_apply_f16_v2_m[M_valid - 1U]];
             [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(apply_off.w_off[0]) atIndex:0];
             [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(apply_off.f_off[0]) atIndex:1];
             [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:2];
@@ -3446,15 +4432,22 @@ void sik_encode_sconv_static(
     };
     if (M_valid > kMaxSpecBatch && save_snap_mask == 0U) {
         // 2D `(c, m)` Parallel FIR-4 Prefill SConv (saturates all 40 cores!) + tiny `<1 us` tail state save!
-        [enc setComputePipelineState:eng->pso_sconv_static_prefill];
+        /* P2-PREFILL-HEAD: Vectorized float4 Prefill SConv (`4x` fewer memory ops, 0-ULP exact!) */
+        const bool use_f4 = ((channels & 3U) == 0U && eng->pso_sconv_static_prefill_f4 != nil);
+        [enc setComputePipelineState:(use_f4 ? eng->pso_sconv_static_prefill_f4 : eng->pso_sconv_static_prefill)];
         [enc setBuffer:x_in offset:0 atIndex:0];
         [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(weight_off) atIndex:1];
         [enc setBuffer:eng->b_sconv_state offset:static_cast<NSUInteger>(state_byte_off) atIndex:2];
         [enc setBuffer:out_or_cur offset:out_or_cur_off atIndex:3];
         [enc setBuffer:(block_dst ? block_dst : out_or_cur) offset:(block_dst ? block_dst_off : out_or_cur_off) atIndex:4];
         [enc setBytes:&sp length:sizeof(sp) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((channels + 255U) / 256U, (M_valid + 15U) / 16U, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (use_f4) {
+            [enc dispatchThreadgroups:MTLSizeMake(((channels >> 2U) + 127U) / 128U, (M_valid + 15U) / 16U, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc dispatchThreadgroups:MTLSizeMake((channels + 255U) / 256U, (M_valid + 15U) / 16U, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
 
         [enc setComputePipelineState:eng->pso_sconv_save_tail];
         [enc setBuffer:x_in offset:0 atIndex:0];
@@ -3578,14 +4571,22 @@ inline void sik_prof_dump(const StrataInkling2GpuEngine* eng, const char* tag, u
         "Wo+AttnSConv", "PreMoE/Loop", "MoE_Rtr/Bin", "MoE_W13", "MoE_W2",
         "MoE_Comb+SConv", "Head+MTP"
     };
+    /* P2-PREFILL-HEAD: Print detail buckets [12..22] in Prefill when STRATA_PROFILE_INKLING2=2 */
+    const uint32_t max_b = eng->prof_detail ? 23U : 12U;
+    static const char* kDetNames[11] = {
+        "PassCopy+Tap", "PreAttn_ARNorm", "PreAttn_Prep3", "PreAttn_Down3", "PreAttn_Apply3",
+        "PreAttn_RMS3", "PreMoE_ARNorm",  "PreMoE_Prep1",  "PreMoE_Down1",  "PreMoE_Apply1",
+        "PreMoE_RMS1"
+    };
     double tot = 0.0;
-    for (uint32_t i = 0U; i < 12U; ++i) tot += eng->prof_ms[i];
+    for (uint32_t i = 0U; i < max_b; ++i) tot += eng->prof_ms[i];
     std::fprintf(stderr, "[STRATA_PROFILE_INKLING2] %s (M=%u, pos=%u, total=%.2f ms, %.1f tok/s):\n",
                  tag, M_valid, pos, tot, (tot > 0.0) ? (1000.0 * M_valid / tot) : 0.0);
-    for (uint32_t i = 0U; i < 12U; ++i) {
+    for (uint32_t i = 0U; i < max_b; ++i) {
         if (eng->prof_ms[i] > 0.001) {
+            const char* nm = (i < 12U) ? kNames[i] : kDetNames[i - 12U];
             std::fprintf(stderr, "  [%2u] %-15s : %7.2f ms (%5.1f%%)\n",
-                         i, kNames[i], eng->prof_ms[i], (tot > 0.0) ? (100.0 * eng->prof_ms[i] / tot) : 0.0);
+                         i, nm, eng->prof_ms[i], (tot > 0.0) ? (100.0 * eng->prof_ms[i] / tot) : 0.0);
         }
     }
 }
@@ -3817,8 +4818,9 @@ void sik_encode_backbone_forward(
             }
         }
     }
+    /* P2-PREFILL-HEAD: Enable exact 0-ULP 8-SG (256-th) Batch-12 + exact-128 SplitBuf decode loop for FP16! */
     const bool use_batch12_loop = (!is_prefill_nax && M_valid <= kMaxSpecBatch &&
-                                   D == 2304U && loop_ctrl_all_q8); /* P1-FP16-CTL: exact FP16 stays on 0-ULP 256-th AttnRes + 128-th Down (faster at M>1!) + apply3/apply_f16 + rmsnorm_fast */
+                                   D == 2304U && (loop_ctrl_all_q8 || loop_ctrl_all_f16));
 
     // Opt-in ultra-low-KL toggle (`30/30`, `mean_kl_t1 < 0.003`): guard Pass 0+1 + final 2 coda visits in exact FP16
     // (with exact FP32 residual/bank staging); fast `--int8-prefill` default (`47/48`, `il >= 1`): guards only `il == 0`
@@ -3840,6 +4842,11 @@ void sik_encode_backbone_forward(
         use_t22_f16 = false;
     }
     const bool use_t22_f16_blk = (use_t22_f16 && ((t22_mask & 8U) != 0U));
+    /* P2-PREFILL-HEAD: Exact 0-ULP 8-SG Hoisted CrossPass + 1-Dispatch Fused PreAttn/PreMoE Prefill! */
+    const bool use_p2_prefill_f16 = (is_prefill_nax && !use_t22_f16 && D == 2304U &&
+                                     cfg.loop_gate_rank == 64U && loop_ctrl_all_f16 &&
+                                     eng->b_bank_gram != nil && eng->b_cross_scores != nil &&
+                                     eng->b_cross_prob != nil);
 
     // 2. 48 Logical Layer Visits (`il = 0..47`)
     for (uint32_t il = 0U; il < n_visits; ++il) {
@@ -3911,6 +4918,45 @@ void sik_encode_backbone_forward(
                         [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                         num_blocks = prelude_num_blocks;
+                    } else if (use_p2_prefill_f16) {
+                        /* P2-PREFILL-HEAD: Exact 0-ULP Raw Bank Copy + Exact 8-SG Hoisted Scores + Exact Softmax! */
+                        const uint32_t bank_S = bank_count + 1U;
+                        SikPassCopyParamsHost cp{
+                            M_valid, D, bank_count, src_start,
+                            blk_stride_elems, 0U, 0U, 0U
+                        };
+                        [enc setComputePipelineState:eng->pso_pass_boundary_copy];
+                        [enc setBuffer:eng->b_blocks offset:0 atIndex:0];
+                        [enc setBuffer:eng->b_prelude_cur offset:0 atIndex:1];
+                        [enc setBuffer:eng->b_cur offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_bank offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_bank_last offset:0 atIndex:4];
+                        [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(((D / 4U) + 255U) / 256U, M_valid, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                        SikPassNormParamsHost pnp{
+                            M_valid, M_padded, D, bank_count, src_start,
+                            blk_stride_elems, cfg.rms_norm_eps, core_len
+                        };
+                        [enc setComputePipelineState:eng->pso_cross_pass_hoist_scores_256];
+                        [enc setBuffer:eng->b_bank offset:0 atIndex:0];
+                        [enc setBuffer:eng->b_bank_last offset:0 atIndex:1];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(eng->hdr.cross_pass_queries.offset) atIndex:2];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(eng->hdr.cross_pass_kv_queries.offset) atIndex:3];
+                        [enc setBuffer:eng->b_cross_scores offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_bank_gram offset:0 atIndex:5];
+                        [enc setBytes:&pnp length:sizeof(pnp) atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(M_valid, bank_S, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                        [enc setComputePipelineState:eng->pso_cross_pass_hoist_softmax_exact];
+                        [enc setBuffer:eng->b_cross_scores offset:0 atIndex:0];
+                        [enc setBuffer:eng->b_cross_prob offset:0 atIndex:1];
+                        [enc setBytes:&pnp length:sizeof(pnp) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        num_blocks = prelude_num_blocks;
                     } else {
                     // Single-Dispatch Fused Pass-Boundary Copy (replaces 6 serial copy dispatches!)
                     SikPassCopyParamsHost cp{
@@ -3935,7 +4981,10 @@ void sik_encode_backbone_forward(
                             M_valid, D, bank_count, blk_stride_elems,
                             core_len, cfg.rms_norm_eps, 0U, 0U
                         };
-                        [enc setComputePipelineState:eng->pso_cross_pass_batch12_576];
+                        /* P2-PREFILL-HEAD: Use exact 8-SG (256-th) batch12 for FP16 controllers! */
+                        [enc setComputePipelineState:(loop_ctrl_all_f16
+                            ? eng->pso_cross_pass_batch12_256
+                            : eng->pso_cross_pass_batch12_576)];
                         [enc setBuffer:eng->b_bank offset:0 atIndex:0];
                         [enc setBuffer:eng->b_bank_last offset:0 atIndex:1];
                         [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(eng->hdr.cross_pass_queries.offset) atIndex:2];
@@ -3944,29 +4993,30 @@ void sik_encode_backbone_forward(
                         [enc setBuffer:eng->b_msg_norm12_f16 offset:0 atIndex:5];
                         [enc setBytes:&bp length:sizeof(bp) atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(M_valid, core_len, 1)
-                            threadsPerThreadgroup:MTLSizeMake(576, 1, 1)];
+                            threadsPerThreadgroup:MTLSizeMake(loop_ctrl_all_f16 ? 256 : 576, 1, 1)];
 
-                        SikLoopBatch12OffsetsHost bo{};
-                        bo.M_valid    = M_valid;
-                        bo.D          = D;
-                        bo.gate_rank  = cfg.loop_gate_rank;
-                        bo.num_layers = core_len;
-                        for (uint32_t li = 0U; li < core_len; ++li) {
-                            const StrataInkling2LayerDesc& cld = eng->hdr.layers[core_beg + li];
-                            for (uint32_t j = 0U; j < 4U; ++j) {
-                                uint64_t dummy_b = 0ULL;
-                                sik_slice_sub_offsets(cld.controllers[j].down_weight, bo.w_off[li][j], bo.s_off[li][j], dummy_b);
+                        if (!loop_ctrl_all_f16) {
+                            /* Q8 still uses precomputed down_right_batch12; FP16 uses exact-128 splitbuf directly on L2-hot msg_norm12 (0-ULP & saves 0.16ms!) */
+                            SikLoopBatch12OffsetsHost bo{};
+                            bo.M_valid    = M_valid;
+                            bo.D          = D;
+                            bo.gate_rank  = cfg.loop_gate_rank;
+                            bo.num_layers = core_len;
+                            for (uint32_t li = 0U; li < core_len; ++li) {
+                                const StrataInkling2LayerDesc& cld = eng->hdr.layers[core_beg + li];
+                                for (uint32_t j = 0U; j < 4U; ++j) {
+                                    uint64_t dummy_b = 0ULL;
+                                    sik_slice_sub_offsets(cld.controllers[j].down_weight, bo.w_off[li][j], bo.s_off[li][j], dummy_b);
+                                }
                             }
+                            [enc setComputePipelineState:eng->pso_loop_ctrl_down_right_batch12_q8_m[M_valid - 1U]];
+                            [enc setBuffer:eng->b_uma offset:0 atIndex:0];
+                            [enc setBuffer:eng->b_msg_norm12_f16 offset:0 atIndex:1];
+                            [enc setBuffer:eng->b_ctrl_h_msg12 offset:0 atIndex:2];
+                            [enc setBytes:&bo length:sizeof(bo) atIndex:3];
+                            [enc dispatchThreadgroups:MTLSizeMake(cfg.loop_gate_rank, 4, core_len)
+                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                         }
-                        [enc setComputePipelineState:(loop_ctrl_all_f16
-                            ? eng->pso_loop_ctrl_down_right_batch12_f16_m[M_valid - 1U]
-                            : eng->pso_loop_ctrl_down_right_batch12_q8_m[M_valid - 1U])]; /* P1-FP16-CTL */
-                        [enc setBuffer:eng->b_uma offset:0 atIndex:0];
-                        [enc setBuffer:eng->b_msg_norm12_f16 offset:0 atIndex:1];
-                        [enc setBuffer:eng->b_ctrl_h_msg12 offset:0 atIndex:2];
-                        [enc setBytes:&bo length:sizeof(bo) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(cfg.loop_gate_rank, 4, core_len)
-                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     }
                     } // !use_t22_f16
                 }
@@ -3997,7 +5047,8 @@ void sik_encode_backbone_forward(
         const bool has_attn_res_q = (ip > 0U && ld.attn_res_query.elem_count > 0U);
         const bool t22_pre_attn   = ((t22_mask & 4U) != 0U && has_msgs && has_attn_res_q && use_t22_f16);
         const bool fused_pre_attn = (has_msgs && has_attn_res_q && !is_prefill_nax && M_valid <= kMaxSpecBatch);
-        if (has_msgs && !fused_pre_attn && !t22_pre_attn) {
+        const bool p2_pre_attn    = (use_p2_prefill_f16 && has_msgs && has_attn_res_q); /* P2-PREFILL-HEAD */
+        if (has_msgs && !fused_pre_attn && !t22_pre_attn && !p2_pre_attn) {
             if (use_t22_f16 && ((t22_mask & 32U) != 0U)) {
                 SikLoopCtrlT22ParamsHost tp{};
                 tp.M_valid = M_valid; tp.M_padded = M_padded; tp.D = D;
@@ -4044,7 +5095,67 @@ void sik_encode_backbone_forward(
         id<MTLBuffer> xs_k = eng->b_x_blk_sum[1];
         id<MTLBuffer> xs_v = eng->b_x_blk_sum[2];
 
-        if (t22_pre_attn) {
+        if (p2_pre_attn) {
+            /* P2-PREFILL-HEAD: Exact 0-ULP 8-SG 1-Dispatch (CrossPass Mix4 + AttnRes + Prep3) + Stock Down/Apply + 1-Pass RMSNorm3! */
+            const uint32_t nq = is_local ? 1U : 3U;
+            id<MTLBuffer> i0 = is_local ? eng->b_x_f32 : eng->b_inputs[0];
+            id<MTLBuffer> i1 = is_local ? eng->b_x_f32 : eng->b_inputs[1];
+            id<MTLBuffer> i2 = is_local ? eng->b_x_f32 : eng->b_inputs[2];
+            SikLoopPreAttnParamsHost lp{
+                M_valid, D, bank_count, num_blocks, blk_stride_elems,
+                nq, cfg.rms_norm_eps, ((ip - core_beg) & 0xFFFFU) | (M_padded << 16U)
+            };
+            [enc setComputePipelineState:eng->pso_prefill_pre_attn_mix_prep_256];
+            [enc setBuffer:eng->b_bank offset:0 atIndex:0];
+            [enc setBuffer:eng->b_bank_last offset:0 atIndex:1];
+            [enc setBuffer:eng->b_cross_prob offset:0 atIndex:2];
+            [enc setBuffer:eng->b_bank_gram offset:0 atIndex:3];
+            [enc setBuffer:eng->b_blocks offset:0 atIndex:4];
+            [enc setBuffer:eng->b_cur offset:0 atIndex:5];
+            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.attn_res_query.offset) atIndex:6];
+            [enc setBuffer:eng->b_messages[0] offset:0 atIndex:7];
+            [enc setBuffer:eng->b_messages[1] offset:0 atIndex:8];
+            [enc setBuffer:eng->b_messages[2] offset:0 atIndex:9];
+            [enc setBuffer:eng->b_messages[3] offset:0 atIndex:10];
+            [enc setBuffer:i0 offset:0 atIndex:11];
+            [enc setBuffer:i1 offset:0 atIndex:12];
+            [enc setBuffer:i2 offset:0 atIndex:13];
+            [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:14];
+            [enc setBytes:&lp length:sizeof(lp) atIndex:15];
+            [enc dispatchThreadgroups:MTLSizeMake(M_padded, 2, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            sik_prof_mark_detail(eng, cb, enc, 14U);
+
+            sik_encode_loop_ctrl_batch(
+                cb, enc, eng, &ld.controllers[0], 3U,
+                i0, i1, i2,
+                eng->b_messages[0], eng->b_messages[1], eng->b_messages[2],
+                eng->b_inputs[0], eng->b_inputs[1], eng->b_inputs[2],
+                M_valid, M_padded, force_gemv, /*skip_prep=*/true
+            );
+            sik_prof_mark_detail(eng, cb, enc, 16U);
+
+            const uint64_t nw0 = is_local ? ld.attn_norm.offset : ld.q_input_norm.offset;
+            const uint64_t nw1 = is_local ? ld.attn_norm.offset : ld.k_input_norm.offset;
+            const uint64_t nw2 = is_local ? ld.attn_norm.offset : ld.v_input_norm.offset;
+            SikRmsNormParamsHost np{M_valid, M_padded, D, cfg.rms_norm_eps, 1U, 0U, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_rmsnorm3_1pass_256];
+            [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:0];
+            [enc setBuffer:eng->b_inputs[1] offset:0 atIndex:1];
+            [enc setBuffer:eng->b_inputs[2] offset:0 atIndex:2];
+            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(nw0) atIndex:3];
+            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(nw1) atIndex:4];
+            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(nw2) atIndex:5];
+            [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:6];
+            [enc setBuffer:eng->b_in_f16[1] offset:0 atIndex:7];
+            [enc setBuffer:eng->b_in_f16[2] offset:0 atIndex:8];
+            [enc setBytes:&np length:sizeof(np) atIndex:9];
+            [enc setBuffer:eng->b_x_blk_sum[0] offset:0 atIndex:10];
+            [enc setBuffer:eng->b_x_blk_sum[1] offset:0 atIndex:11];
+            [enc setBuffer:eng->b_x_blk_sum[2] offset:0 atIndex:12];
+            [enc dispatchThreadgroups:MTLSizeMake(M_padded, 3, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (t22_pre_attn) {
             // Phase 3 Tier 2.2: 1-Pass Hoist-Mix4 + Zero-`cat_f16` Dual-Down + Msg-Apply + 1-Pass `rmsnorm3_fast`!
             const uint32_t nq = is_local ? 1U : 3U;
             id<MTLBuffer> cur_f16_0 = use_t22_f16_blk ? eng->b_messages[0] : eng->b_in_f16[0];
@@ -4248,9 +5359,11 @@ void sik_encode_backbone_forward(
         } else {
             id<MTLBuffer> inp_src[3] = {eng->b_cur, eng->b_cur, eng->b_cur};
             const bool batch12_here = (fused_pre_attn && use_batch12_loop);
-            const bool fused_prep_down_attn = (batch12_here && cfg.loop_gate_rank == 64U);
+            /* P2-PREFILL-HEAD: FP16 M==1 uses 1-dispatch exact 0-ULP Fused Prep+Down3; M=2..8 uses 1-copy cat_left + exact-128 splitbuf! */
+            const bool fused_prep_down_attn = (batch12_here && cfg.loop_gate_rank == 64U &&
+                                               (loop_ctrl_all_q8 || (loop_ctrl_all_f16 && M_valid == 1U)));
             if (fused_prep_down_attn) {
-                // Phase 2 Tier 1E: Multi-TG All-40-Core Fused `AttnRes + CatLeft + Down3_Left(Q8) + h_msg` (`66` TGs!)
+                // Phase 2 Tier 1E / P2-PREFILL-HEAD: Multi-TG Fused `AttnRes + TG-SRAM CatLeft + Down3`!
                 const uint32_t li = ip - core_beg;
                 id<MTLBuffer> i0 = is_local ? eng->b_x_f32 : eng->b_inputs[0];
                 id<MTLBuffer> i1 = is_local ? eng->b_x_f32 : eng->b_inputs[1];
@@ -4265,25 +5378,41 @@ void sik_encode_backbone_forward(
                 pd.gate_rank     = cfg.loop_gate_rank;
                 pd.msg_slot_base = li * 4U;
                 pd.eps           = cfg.rms_norm_eps;
+                pd.pad0          = 4U; // 4 rows/TG -> 16 x 3 = 48 TGs for FP16 exact
                 for (uint32_t j = 0U; j < 3U; ++j) {
                     uint64_t db = 0ULL;
                     sik_slice_sub_offsets(ld.controllers[j].down_weight, pd.dw_off[j], pd.ds_off[j], db);
                 }
-                [enc setComputePipelineState:(loop_ctrl_all_f16
-                    ? eng->pso_loop_prep_down_f16
-                    : eng->pso_loop_prep_down_q8)]; /* P1-FP16-CTL */
-                [enc setBuffer:eng->b_uma offset:0 atIndex:0];
-                [enc setBuffer:eng->b_blocks offset:0 atIndex:1];
-                [enc setBuffer:eng->b_cur offset:0 atIndex:2];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.attn_res_query.offset) atIndex:3];
-                [enc setBuffer:eng->b_ctrl_h_msg12 offset:0 atIndex:4];
-                [enc setBuffer:i0 offset:0 atIndex:5];
-                [enc setBuffer:i1 offset:0 atIndex:6];
-                [enc setBuffer:i2 offset:0 atIndex:7];
-                [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:8];
-                [enc setBytes:&pd length:sizeof(pd) atIndex:9];
-                [enc dispatchThreadgroups:MTLSizeMake((cfg.loop_gate_rank + 8U) / 9U, 3, M_valid)
-                    threadsPerThreadgroup:MTLSizeMake(576, 1, 1)];
+                if (loop_ctrl_all_f16) {
+                    [enc setComputePipelineState:eng->pso_loop_prep_down_f16_exact_m[M_valid - 1U]];
+                    [enc setBuffer:eng->b_uma offset:0 atIndex:0];
+                    [enc setBuffer:eng->b_blocks offset:0 atIndex:1];
+                    [enc setBuffer:eng->b_cur offset:0 atIndex:2];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.attn_res_query.offset) atIndex:3];
+                    [enc setBuffer:eng->b_msg_norm12_f16 offset:0 atIndex:4];
+                    [enc setBuffer:i0 offset:0 atIndex:5];
+                    [enc setBuffer:i1 offset:0 atIndex:6];
+                    [enc setBuffer:i2 offset:0 atIndex:7];
+                    [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:8];
+                    [enc setBytes:&pd length:sizeof(pd) atIndex:9];
+                    [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(M_valid) * D * sizeof(uint16_t) atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake((cfg.loop_gate_rank + 3U) / 4U, 3, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:eng->pso_loop_prep_down_q8];
+                    [enc setBuffer:eng->b_uma offset:0 atIndex:0];
+                    [enc setBuffer:eng->b_blocks offset:0 atIndex:1];
+                    [enc setBuffer:eng->b_cur offset:0 atIndex:2];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.attn_res_query.offset) atIndex:3];
+                    [enc setBuffer:eng->b_ctrl_h_msg12 offset:0 atIndex:4];
+                    [enc setBuffer:i0 offset:0 atIndex:5];
+                    [enc setBuffer:i1 offset:0 atIndex:6];
+                    [enc setBuffer:i2 offset:0 atIndex:7];
+                    [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:8];
+                    [enc setBytes:&pd length:sizeof(pd) atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake((cfg.loop_gate_rank + 8U) / 9U, 3, M_valid)
+                        threadsPerThreadgroup:MTLSizeMake(576, 1, 1)];
+                }
                 sik_prof_mark_detail(eng, cb, enc, 15U);
 
                 // Apply3 (`Q8` or `FP16`) directly on `b_ctrl_h_f32`!
@@ -4300,8 +5429,8 @@ void sik_encode_backbone_forward(
                     sik_slice_sub_offsets(ld.controllers[j].forget_weight, apply_off.f_off[j], apply_off.fs_off[j], db);
                 }
                 [enc setComputePipelineState:(loop_ctrl_all_f16
-                    ? eng->pso_loop_ctrl_apply3_f16_m[M_valid - 1U]
-                    : eng->pso_loop_ctrl_apply3_q8_m[M_valid - 1U])]; /* P1-FP16-CTL */
+                    ? eng->pso_loop_ctrl_apply3_f16_v2_m[M_valid - 1U]
+                    : eng->pso_loop_ctrl_apply3_q8_m[M_valid - 1U])]; /* P1-FP16-CTL / P2-PREFILL-HEAD */
                 [enc setBuffer:eng->b_uma offset:0 atIndex:0];
                 [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:1];
                 [enc setBuffer:i0 offset:0 atIndex:2];
@@ -4342,7 +5471,7 @@ void sik_encode_backbone_forward(
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             } else {
             if (batch12_here) {
-                // 576-Thread 1-Pass Block AttnRes + Left-Half RMSNorm (CrossPass & DownRight already precomputed!)
+                /* P2-PREFILL-HEAD: Zero-spill Exact 8-SG (256-th) Block AttnRes + Left-Half RMSNorm for FP16 M=1..8! */
                 SikAttnResParamsHost lp{
                     M_valid, D, num_blocks, blk_stride_elems,
                     is_local ? 1U : 3U, cfg.rms_norm_eps, 3U, 0U
@@ -4350,17 +5479,33 @@ void sik_encode_backbone_forward(
                 id<MTLBuffer> i0 = is_local ? eng->b_x_f32 : eng->b_inputs[0];
                 id<MTLBuffer> i1 = is_local ? eng->b_x_f32 : eng->b_inputs[1];
                 id<MTLBuffer> i2 = is_local ? eng->b_x_f32 : eng->b_inputs[2];
-                [enc setComputePipelineState:eng->pso_attn_res_prep_left_576];
-                [enc setBuffer:eng->b_blocks offset:0 atIndex:0];
-                [enc setBuffer:eng->b_cur offset:0 atIndex:1];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.attn_res_query.offset) atIndex:2];
-                [enc setBuffer:i0 offset:0 atIndex:3];
-                [enc setBuffer:i1 offset:0 atIndex:4];
-                [enc setBuffer:i2 offset:0 atIndex:5];
-                [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:6];
-                [enc setBytes:&lp length:sizeof(lp) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(576, 1, 1)];
+                if (loop_ctrl_all_f16) {
+                    [enc setComputePipelineState:eng->pso_attn_res_f32blk_f16_256];
+                    [enc setBuffer:eng->b_blocks offset:0 atIndex:0];
+                    [enc setBuffer:eng->b_cur offset:0 atIndex:1];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.attn_res_query.offset) atIndex:2];
+                    [enc setBuffer:i0 offset:0 atIndex:3];
+                    [enc setBuffer:i1 offset:0 atIndex:4];
+                    [enc setBuffer:i2 offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:6];
+                    [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:7];
+                    [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:8];
+                    [enc setBytes:&lp length:sizeof(lp) atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:eng->pso_attn_res_prep_left_576];
+                    [enc setBuffer:eng->b_blocks offset:0 atIndex:0];
+                    [enc setBuffer:eng->b_cur offset:0 atIndex:1];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.attn_res_query.offset) atIndex:2];
+                    [enc setBuffer:i0 offset:0 atIndex:3];
+                    [enc setBuffer:i1 offset:0 atIndex:4];
+                    [enc setBuffer:i2 offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:6];
+                    [enc setBytes:&lp length:sizeof(lp) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(576, 1, 1)];
+                }
                 sik_prof_mark_detail(eng, cb, enc, 14U);
                 inp_src[0] = i0; inp_src[1] = i1; inp_src[2] = i2;
             } else if (fused_pre_attn) {
@@ -4412,7 +5557,11 @@ void sik_encode_backbone_forward(
                 if (batch12_here) {
                     const uint32_t li = ip - core_beg;
                     const NSUInteger mslot = static_cast<NSUInteger>(M_valid) * D * sizeof(float);
-                    const NSUInteger hslot = static_cast<NSUInteger>(M_valid) * cfg.loop_gate_rank * sizeof(float);
+                    /* P2-PREFILL-HEAD: FP16 passes b_msg_norm12_f16 (for exact-128 splitbuf Down3); Q8 passes b_ctrl_h_msg12! */
+                    id<MTLBuffer>    hm_buf = loop_ctrl_all_f16 ? eng->b_msg_norm12_f16 : eng->b_ctrl_h_msg12;
+                    const NSUInteger hm_off = loop_ctrl_all_f16
+                        ? (static_cast<NSUInteger>(li * 4U + 0U) * static_cast<NSUInteger>(M_valid) * D * sizeof(uint16_t))
+                        : (static_cast<NSUInteger>(li * 4U + 0U) * static_cast<NSUInteger>(M_valid) * cfg.loop_gate_rank * sizeof(float));
                     sik_encode_loop_ctrl_batch(
                         cb, enc, eng, &ld.controllers[0], 3U,
                         inp_src[0], inp_src[1], inp_src[2],
@@ -4422,8 +5571,7 @@ void sik_encode_backbone_forward(
                         static_cast<NSUInteger>(li * 4U + 0U) * mslot,
                         static_cast<NSUInteger>(li * 4U + 1U) * mslot,
                         static_cast<NSUInteger>(li * 4U + 2U) * mslot,
-                        eng->b_ctrl_h_msg12,
-                        static_cast<NSUInteger>(li * 4U + 0U) * hslot
+                        hm_buf, hm_off
                     );
                 } else {
                     sik_encode_loop_ctrl_batch(
@@ -4431,7 +5579,7 @@ void sik_encode_backbone_forward(
                         inp_src[0], inp_src[1], inp_src[2],
                         eng->b_messages[0], eng->b_messages[1], eng->b_messages[2],
                         eng->b_inputs[0], eng->b_inputs[1], eng->b_inputs[2],
-                        M_valid, M_padded, force_gemv, /*skip_prep=*/fused_pre_attn
+                        M_valid, M_padded, force_gemv, /*skip_prep=*/(fused_pre_attn || p2_pre_attn) /* P2-PREFILL-HEAD */
                     );
                 }
                 inp_src[0] = eng->b_inputs[0];
@@ -4495,7 +5643,9 @@ void sik_encode_backbone_forward(
                 const uint64_t nw1 = is_local ? ld.attn_norm.offset : ld.k_input_norm.offset;
                 const uint64_t nw2 = is_local ? ld.attn_norm.offset : ld.v_input_norm.offset;
                 SikRmsNormParamsHost np{M_valid, M_padded, D, cfg.rms_norm_eps, 1U, 0U, 0U, 0U};
-                [enc setComputePipelineState:eng->pso_rmsnorm3];
+                /* P2-PREFILL-HEAD: 1-pass exact 8-SG (256-th) register-resident RMSNorm3 for D==2304! */
+                [enc setComputePipelineState:((D == 2304U && eng->pso_rmsnorm3_1pass_256 != nil)
+                    ? eng->pso_rmsnorm3_1pass_256 : eng->pso_rmsnorm3)];
                 [enc setBuffer:inp_src[0] offset:0 atIndex:0];
                 [enc setBuffer:inp_src[1] offset:0 atIndex:1];
                 [enc setBuffer:inp_src[2] offset:0 atIndex:2];
@@ -4543,43 +5693,76 @@ void sik_encode_backbone_forward(
 
         sik_prof_mark(eng, cb, enc, (eng->prof_detail) ? (has_msgs ? 17U : 13U) : 1U);
         if (!is_prefill_nax && M_valid <= kMaxSpecBatch) {
-            const StrataInkling2TensorSlice slices[8] = {
-                ld.wq, ld.gate_attn, ld.wr, ld.attn_sink_proj,
-                ld.wk, ld.wv,
-                is_local ? StrataInkling2TensorSlice{} : ld.k_sconv_proj,
-                is_local ? StrataInkling2TensorSlice{} : ld.v_sconv_proj
-            };
-            SikAttnQgrsMixedParamsHost qp{};
-            qp.M    = M_valid;
-            qp.cols = D;
-            uint32_t tot_rows = 0U;
-            for (uint32_t j = 0U; j < 8U; ++j) {
-                qp.rows[j]  = slices[j].shape0;
-                qp.dtype[j] = slices[j].dtype;
-                if (slices[j].shape0 > 0U) {
-                    sik_slice_sub_offsets(slices[j], qp.w_off[j], qp.s_off[j], qp.b_off[j]);
-                    tot_rows += slices[j].shape0;
+            if (eng->f16c12_ready && eng->f16c12_layers[ip].attn_ready) { /* P2-BF16-CODEC */
+                SikAttnQgrsMixedParamsHost qp{};
+                qp.M    = M_valid;
+                qp.cols = D;
+                uint32_t tot_rows = 0U;
+                const uint32_t n_proj = is_local ? 6U : 8U;
+                for (uint32_t j = 0U; j < n_proj; ++j) {
+                    const auto& csl = eng->f16c12_layers[ip].attn[j];
+                    qp.rows[j]  = csl.rows;
+                    qp.w_off[j] = csl.packed_off;
+                    qp.s_off[j] = csl.offs_off;
+                    tot_rows   += csl.rows;
                 }
+                [enc setComputePipelineState:eng->pso_attn_qgrs_f16c12_m[M_valid - 1U]];
+                [enc setBuffer:eng->b_f16c12_packed offset:0 atIndex:0];
+                [enc setBuffer:eng->b_f16c12_offs offset:0 atIndex:1];
+                [enc setBuffer:eng->b_f16c12_esc offset:0 atIndex:2];
+                [enc setBuffer:in_q offset:0 atIndex:3];
+                [enc setBuffer:in_k offset:0 atIndex:4];
+                [enc setBuffer:in_v offset:0 atIndex:5];
+                [enc setBuffer:eng->b_q_raw offset:0 atIndex:6];
+                [enc setBuffer:eng->b_gate_f32 offset:0 atIndex:7];
+                [enc setBuffer:eng->b_r_raw offset:0 atIndex:8];
+                [enc setBuffer:eng->b_sink_f32 offset:0 atIndex:9];
+                [enc setBuffer:eng->b_k_raw offset:0 atIndex:10];
+                [enc setBuffer:eng->b_v_raw offset:0 atIndex:11];
+                [enc setBuffer:eng->b_k_dyn offset:0 atIndex:12];
+                [enc setBuffer:eng->b_v_dyn offset:0 atIndex:13];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:14];
+                [enc dispatchThreadgroups:MTLSizeMake((tot_rows + 7U) / 8U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                const StrataInkling2TensorSlice slices[8] = {
+                    ld.wq, ld.gate_attn, ld.wr, ld.attn_sink_proj,
+                    ld.wk, ld.wv,
+                    is_local ? StrataInkling2TensorSlice{} : ld.k_sconv_proj,
+                    is_local ? StrataInkling2TensorSlice{} : ld.v_sconv_proj
+                };
+                SikAttnQgrsMixedParamsHost qp{};
+                qp.M    = M_valid;
+                qp.cols = D;
+                uint32_t tot_rows = 0U;
+                for (uint32_t j = 0U; j < 8U; ++j) {
+                    qp.rows[j]  = slices[j].shape0;
+                    qp.dtype[j] = slices[j].dtype;
+                    if (slices[j].shape0 > 0U) {
+                        sik_slice_sub_offsets(slices[j], qp.w_off[j], qp.s_off[j], qp.b_off[j]);
+                        tot_rows += slices[j].shape0;
+                    }
+                }
+                [enc setComputePipelineState:eng->pso_attn_qgrs_mixed_m[M_valid - 1U]];
+                [enc setBuffer:eng->b_uma offset:0 atIndex:0];
+                [enc setBuffer:in_q offset:0 atIndex:1];
+                [enc setBuffer:in_k offset:0 atIndex:2];
+                [enc setBuffer:in_v offset:0 atIndex:3];
+                [enc setBuffer:eng->b_q_raw offset:0 atIndex:4];
+                [enc setBuffer:eng->b_gate_f32 offset:0 atIndex:5];
+                [enc setBuffer:eng->b_r_raw offset:0 atIndex:6];
+                [enc setBuffer:eng->b_sink_f32 offset:0 atIndex:7];
+                [enc setBuffer:eng->b_k_raw offset:0 atIndex:8];
+                [enc setBuffer:eng->b_v_raw offset:0 atIndex:9];
+                [enc setBuffer:eng->b_k_dyn offset:0 atIndex:10];
+                [enc setBuffer:eng->b_v_dyn offset:0 atIndex:11];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:12];
+                [enc setBuffer:xs_q offset:0 atIndex:13];
+                [enc setBuffer:xs_k offset:0 atIndex:14];
+                [enc setBuffer:xs_v offset:0 atIndex:15];
+                [enc dispatchThreadgroups:MTLSizeMake((tot_rows + 7U) / 8U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc setComputePipelineState:eng->pso_attn_qgrs_mixed_m[M_valid - 1U]];
-            [enc setBuffer:eng->b_uma offset:0 atIndex:0];
-            [enc setBuffer:in_q offset:0 atIndex:1];
-            [enc setBuffer:in_k offset:0 atIndex:2];
-            [enc setBuffer:in_v offset:0 atIndex:3];
-            [enc setBuffer:eng->b_q_raw offset:0 atIndex:4];
-            [enc setBuffer:eng->b_gate_f32 offset:0 atIndex:5];
-            [enc setBuffer:eng->b_r_raw offset:0 atIndex:6];
-            [enc setBuffer:eng->b_sink_f32 offset:0 atIndex:7];
-            [enc setBuffer:eng->b_k_raw offset:0 atIndex:8];
-            [enc setBuffer:eng->b_v_raw offset:0 atIndex:9];
-            [enc setBuffer:eng->b_k_dyn offset:0 atIndex:10];
-            [enc setBuffer:eng->b_v_dyn offset:0 atIndex:11];
-            [enc setBytes:&qp length:sizeof(qp) atIndex:12];
-            [enc setBuffer:xs_q offset:0 atIndex:13];
-            [enc setBuffer:xs_k offset:0 atIndex:14];
-            [enc setBuffer:xs_v offset:0 atIndex:15];
-            [enc dispatchThreadgroups:MTLSizeMake((tot_rows + 7U) / 8U, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
             // Concurrent dispatch across all 6-8 independent Attention Projections (eliminates 5-7 tail barriers/visit!)
             [enc endEncoding];
@@ -4951,7 +6134,10 @@ void sik_encode_backbone_forward(
                 attn_scale, use_q8_kv ? STRATA_INKLING2_KV_DTYPE_Q8_0 : STRATA_INKLING2_KV_DTYPE_F16,
                 trim_final_visit ? 1U /* KV-only */ : 0U
             };
-            [enc setComputePipelineState:eng->pso_attn_sconv_qkvr_prep_prefill];
+            /* P2-PREFILL-HEAD: Sliding-window tiled16 SConvKV+QKVR-Prep (`22.3x` fewer TGs, `4x` fewer K/V reads, 0-ULP exact!) */
+            const bool use_tiled_sconv = (eng->pso_attn_sconv_qkvr_prep_prefill_tiled16 != nil && grid_y >= 16U);
+            [enc setComputePipelineState:(use_tiled_sconv ? eng->pso_attn_sconv_qkvr_prep_prefill_tiled16
+                                                          : eng->pso_attn_sconv_qkvr_prep_prefill)];
             [enc setBuffer:eng->b_q_raw offset:0 atIndex:0];
             [enc setBuffer:eng->b_k_raw offset:0 atIndex:1];
             [enc setBuffer:eng->b_v_raw offset:0 atIndex:2];
@@ -4970,8 +6156,13 @@ void sik_encode_backbone_forward(
             [enc setBytes:&pp length:sizeof(pp) atIndex:15];
             [enc setBuffer:k_cache_buf offset:kv_sc_off atIndex:16];
             [enc setBuffer:v_cache_buf offset:kv_sc_off atIndex:17];
-            [enc dispatchThreadgroups:MTLSizeMake(n_q + n_kv + n_kv + n_q, grid_y, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (use_tiled_sconv) {
+                [enc dispatchThreadgroups:MTLSizeMake(n_q + 2U * n_kv + (n_q + 3U) / 4U, (grid_y + 15U) / 16U, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc dispatchThreadgroups:MTLSizeMake(n_q + n_kv + n_kv + n_q, grid_y, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             if (trim_final_visit) {
                 // Pass 2 (QR-only): prep head-major Q/R for only the `kTrimAttnTail` (7) tail rows
                 SikAttnPrepParamsHost pp_qr = pp;
@@ -4981,8 +6172,13 @@ void sik_encode_backbone_forward(
                 pp_qr.kv_zero_tail   = 0U;
                 pp_qr.snap_stride_f4 = 2U; // QR-only
                 [enc setBytes:&pp_qr length:sizeof(pp_qr) atIndex:15];
-                [enc dispatchThreadgroups:MTLSizeMake(n_q + n_kv + n_kv + n_q, 32U, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (use_tiled_sconv) {
+                    [enc dispatchThreadgroups:MTLSizeMake(n_q + 2U * n_kv + (n_q + 3U) / 4U, 2U, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc dispatchThreadgroups:MTLSizeMake(n_q + n_kv + n_kv + n_q, 32U, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
             }
             SikSconvParamsHost sp{M_valid, kv_dim, 0U, 0U, hd, n_kv, v_state_off_f4, top_k};
             [enc setComputePipelineState:eng->pso_sconv_save_tail_kv];
@@ -5477,7 +6673,26 @@ void sik_encode_backbone_forward(
                 ? static_cast<NSUInteger>(num_blocks * blk_stride_bytes) : 0U;
             id<MTLBuffer>    blk_buf  = is_block_boundary ? eng->b_blocks : eng->b_cur;
             SikWoSconvParamsHost wp{M_valid, wo_sl.shape0, wo_sl.shape1, save_snap_mask, res_mode, snap_stride_f4, 0U, 0U};
-            if (tree_active) {
+            if (!use_alt_wo && eng->f16c12_ready && eng->f16c12_layers[ip].wo.ready) { /* P2-BF16-CODEC */
+                const auto& cwo = eng->f16c12_layers[ip].wo;
+                [enc setComputePipelineState:(tree_active
+                    ? eng->pso_f16c12_wo_sconv_tree_m[M_valid - 1U]
+                    : eng->pso_f16c12_wo_sconv_m[M_valid - 1U])];
+                [enc setBuffer:eng->b_f16c12_packed offset:static_cast<NSUInteger>(cwo.packed_off) atIndex:0];
+                [enc setBuffer:eng->b_f16c12_offs offset:static_cast<NSUInteger>(cwo.offs_off) atIndex:1];
+                [enc setBuffer:eng->b_f16c12_esc offset:0 atIndex:2];
+                [enc setBuffer:eng->b_attn_gated_f16 offset:0 atIndex:3];
+                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.attn_sconv_w.offset) atIndex:4];
+                [enc setBuffer:eng->b_sconv_state offset:static_cast<NSUInteger>(attn_sconv_off) atIndex:5];
+                [enc setBuffer:eng->b_cur offset:0 atIndex:6];
+                [enc setBuffer:blk_buf offset:blk_off atIndex:7];
+                [enc setBuffer:(eng->b_sconv_snaps ? eng->b_sconv_snaps : eng->b_sconv_state)
+                        offset:static_cast<NSUInteger>(attn_sconv_off) atIndex:8];
+                [enc setBytes:&wp length:sizeof(wp) atIndex:9];
+                if (tree_active) [enc setBuffer:eng->b_tree_meta offset:0 atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake((wo_sl.shape0 + 7U) / 8U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (tree_active) {
                 [enc setComputePipelineState:eng->pso_f16_wo_sconv_tree_m[M_valid - 1U]];
                 [enc setBuffer:wo_buf offset:static_cast<NSUInteger>(wo_sl.offset) atIndex:0];
                 [enc setBuffer:eng->b_attn_gated_f16 offset:0 atIndex:1];
@@ -5489,6 +6704,8 @@ void sik_encode_backbone_forward(
                         offset:static_cast<NSUInteger>(attn_sconv_off) atIndex:6];
                 [enc setBytes:&wp length:sizeof(wp) atIndex:7];
                 [enc setBuffer:eng->b_tree_meta offset:0 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake((wo_sl.shape0 + 7U) / 8U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:eng->pso_f16_wo_sconv_m[M_valid - 1U]];
                 [enc setBuffer:wo_buf offset:static_cast<NSUInteger>(wo_sl.offset) atIndex:0];
@@ -5500,9 +6717,9 @@ void sik_encode_backbone_forward(
                 [enc setBuffer:(eng->b_sconv_snaps ? eng->b_sconv_snaps : eng->b_sconv_state)
                         offset:static_cast<NSUInteger>(attn_sconv_off) atIndex:6];
                 [enc setBytes:&wp length:sizeof(wp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((wo_sl.shape0 + 7U) / 8U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc dispatchThreadgroups:MTLSizeMake((wo_sl.shape0 + 7U) / 8U, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             if (is_block_boundary && num_blocks < kMaxAttnResBlocks) ++num_blocks;
         } else {
             if (trim_final_visit) {
@@ -5603,8 +6820,10 @@ void sik_encode_backbone_forward(
         const bool is_fast_mlp_ctrl    = (has_msgs &&
             (ld.controllers[3].down_weight.dtype == STRATA_INKLING2_DTYPE_Q8_0 || is_f16_mlp_ctrl)); /* P1-FP16-CTL */
         const uint32_t moe_rms_sq_tiles = is_f16_mlp_ctrl ? ((D + 15U) / 16U) : ((D + 31U) / 32U); /* P1-FP16-CTL */
+        /* P2-PREFILL-HEAD: FP16 M==1 uses 1-dispatch exact 0-ULP Fused Prep+Down1; M=2..8 uses exact-128 splitbuf! */
         const bool fused_prep_down_moe = (has_msgs && !is_prefill_nax && M_valid <= kMaxSpecBatch &&
-                                          use_batch12_loop && cfg.loop_gate_rank == 64U);
+                                          use_batch12_loop && cfg.loop_gate_rank == 64U &&
+                                          (loop_ctrl_all_q8 || (loop_ctrl_all_f16 && M_valid == 1U)));
         const bool fuse_moe_rms        = (M_valid == 1U && is_fast_mlp_ctrl && !is_prefill_nax);
         const bool fast_moe_rms        = (M_valid > 1U && M_valid <= kMaxSpecBatch && is_fast_mlp_ctrl && !is_prefill_nax);
         if (!has_msgs) {
@@ -5622,6 +6841,33 @@ void sik_encode_backbone_forward(
                                             eng->b_in_f16[0], eng->b_x_f32, true, M_valid, M_padded,
                                             false, 0U, 0U, 0U, 0U, use_t22_f16_blk, blk_stride_elems);
             }
+        } else if (use_p2_prefill_f16 && has_msgs) {
+            /* P2-PREFILL-HEAD: Exact 0-ULP 8-SG 1-Dispatch Fused (AttnRes + Prep1) + Stock Down1/Apply1 + 1-Pass RMSNorm1! */
+            SikAttnResParamsHost arp{
+                M_valid, D, num_blocks, blk_stride_elems,
+                1U, cfg.rms_norm_eps, M_padded, 0U
+            };
+            [enc setComputePipelineState:eng->pso_prefill_pre_moe_prep1_256];
+            [enc setBuffer:eng->b_blocks offset:0 atIndex:0];
+            [enc setBuffer:eng->b_cur offset:0 atIndex:1];
+            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.mlp_res_query.offset) atIndex:2];
+            [enc setBuffer:eng->b_messages[3] offset:0 atIndex:3];
+            [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:4];
+            [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:5];
+            [enc setBytes:&arp length:sizeof(arp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(M_padded, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            sik_prof_mark_detail(eng, cb, enc, 19U);
+
+            sik_encode_loop_ctrl_batch(
+                cb, enc, eng, &ld.controllers[3], 1U,
+                eng->b_inputs[0], nil, nil, eng->b_messages[3], nil, nil,
+                eng->b_inputs[0], nil, nil, M_valid, M_padded, force_gemv, /*skip_prep=*/true
+            );
+            sik_prof_mark_detail(eng, cb, enc, 21U);
+
+            sik_encode_rmsnorm(enc, eng, eng->b_inputs[0], 0, ld.mlp_norm.offset, true,
+                               eng->b_in_f16[0], eng->b_x_f32, true, M_valid, M_padded);
         } else if (use_t22_f16 && ((t22_mask & 16U) != 0U)) {
             // Phase 3 Tier 2.2: Zero-`cat_f16` Dual-Down + Msg-Apply PreMoE Loop Gate + 1-Pass `rmsnorm1_fast`!
             id<MTLBuffer> cur_f16_0 = use_t22_f16_blk ? eng->b_messages[0] : eng->b_in_f16[0];
@@ -5756,23 +7002,39 @@ void sik_encode_backbone_forward(
             pd.gate_rank     = cfg.loop_gate_rank;
             pd.msg_slot_base = li * 4U + 3U;
             pd.eps           = cfg.rms_norm_eps;
+            pd.pad0          = 2U; // 2 rows/TG -> 32 TGs for FP16 M=1 (optimal 40-core fill!)
             uint64_t db = 0ULL;
             sik_slice_sub_offsets(ld.controllers[3].down_weight, pd.dw_off[0], pd.ds_off[0], db);
-            [enc setComputePipelineState:(loop_ctrl_all_f16
-                ? eng->pso_loop_prep_down_f16
-                : eng->pso_loop_prep_down_q8)]; /* P1-FP16-CTL */
-            [enc setBuffer:eng->b_uma offset:0 atIndex:0];
-            [enc setBuffer:eng->b_blocks offset:0 atIndex:1];
-            [enc setBuffer:eng->b_cur offset:0 atIndex:2];
-            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.mlp_res_query.offset) atIndex:3];
-            [enc setBuffer:eng->b_ctrl_h_msg12 offset:0 atIndex:4];
-            [enc setBuffer:(loop_ctrl_all_f16 ? eng->b_inputs[1] : eng->b_inputs[0]) offset:0 atIndex:5];
-            [enc setBuffer:(loop_ctrl_all_f16 ? eng->b_inputs[1] : eng->b_inputs[0]) offset:0 atIndex:6];
-            [enc setBuffer:(loop_ctrl_all_f16 ? eng->b_inputs[1] : eng->b_inputs[0]) offset:0 atIndex:7];
-            [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:8];
-            [enc setBytes:&pd length:sizeof(pd) atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake((cfg.loop_gate_rank + 3U) / 4U, 1, M_valid)
-                threadsPerThreadgroup:MTLSizeMake(576, 1, 1)];
+            if (loop_ctrl_all_f16) { /* P2-PREFILL-HEAD */
+                [enc setComputePipelineState:eng->pso_loop_prep_down_f16_exact_m[M_valid - 1U]];
+                [enc setBuffer:eng->b_uma offset:0 atIndex:0];
+                [enc setBuffer:eng->b_blocks offset:0 atIndex:1];
+                [enc setBuffer:eng->b_cur offset:0 atIndex:2];
+                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.mlp_res_query.offset) atIndex:3];
+                [enc setBuffer:eng->b_msg_norm12_f16 offset:0 atIndex:4];
+                [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:5];
+                [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:6];
+                [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:7];
+                [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:8];
+                [enc setBytes:&pd length:sizeof(pd) atIndex:9];
+                [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(M_valid) * D * sizeof(uint16_t) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake((cfg.loop_gate_rank + 1U) / 2U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:eng->pso_loop_prep_down_q8];
+                [enc setBuffer:eng->b_uma offset:0 atIndex:0];
+                [enc setBuffer:eng->b_blocks offset:0 atIndex:1];
+                [enc setBuffer:eng->b_cur offset:0 atIndex:2];
+                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.mlp_res_query.offset) atIndex:3];
+                [enc setBuffer:eng->b_ctrl_h_msg12 offset:0 atIndex:4];
+                [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:5];
+                [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:6];
+                [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:7];
+                [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:8];
+                [enc setBytes:&pd length:sizeof(pd) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((cfg.loop_gate_rank + 3U) / 4U, 1, M_valid)
+                    threadsPerThreadgroup:MTLSizeMake(576, 1, 1)];
+            }
             sik_prof_mark_detail(eng, cb, enc, 20U);
 
             const NSUInteger mslot = static_cast<NSUInteger>(M_valid) * D * sizeof(float);
@@ -5780,12 +7042,12 @@ void sik_encode_backbone_forward(
             sik_slice_sub_offsets(ld.controllers[3].gain_weight,   gw, gs, db);
             sik_slice_sub_offsets(ld.controllers[3].forget_weight, fw, fs, db);
             SikLoopCtrlApplyParamsHost ap{M_valid, M_valid, D, cfg.loop_gate_rank};
-            if (loop_ctrl_all_f16) { /* P1-FP16-CTL: 144 TGs (16 rows/TG, 8 lanes/row, unaliased b_inputs[1]->b_inputs[0]) */
-                [enc setComputePipelineState:eng->pso_loop_ctrl_apply_f16_m[M_valid - 1U]];
+            if (loop_ctrl_all_f16) { /* P1-FP16-CTL / P2-PREFILL-HEAD */
+                [enc setComputePipelineState:eng->pso_loop_ctrl_apply_f16_v2_m[M_valid - 1U]];
                 [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(gw) atIndex:0];
                 [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(fw) atIndex:1];
                 [enc setBuffer:eng->b_ctrl_h_f32 offset:0 atIndex:2];
-                [enc setBuffer:eng->b_inputs[1] offset:0 atIndex:3];
+                [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:3];
                 [enc setBuffer:eng->b_msg_bank12 offset:static_cast<NSUInteger>(li * 4U + 3U) * mslot atIndex:4];
                 [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:5];
                 [enc setBytes:&ap length:sizeof(ap) atIndex:6];
@@ -5825,22 +7087,38 @@ void sik_encode_backbone_forward(
             const bool fused_mlp_prep  = (!is_prefill_nax && M_valid <= kMaxSpecBatch);
             const bool batch12_mlp     = (fused_mlp_prep && use_batch12_loop);
             if (batch12_mlp) {
-                // 576-Thread 1-Pass Block AttnRes + Left-Half RMSNorm (msg3 & Down1_right already precomputed!)
+                /* P2-PREFILL-HEAD: Zero-spill Exact 8-SG (256-th) Block AttnRes + Left-Half RMSNorm for FP16 M=1..8! */
                 SikAttnResParamsHost ap{
                     M_valid, D, num_blocks, blk_stride_elems,
                     1U, cfg.rms_norm_eps, 1U, 0U
                 };
-                [enc setComputePipelineState:eng->pso_attn_res_prep_left_576];
-                [enc setBuffer:eng->b_blocks offset:0 atIndex:0];
-                [enc setBuffer:eng->b_cur offset:0 atIndex:1];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.mlp_res_query.offset) atIndex:2];
-                [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:3];
-                [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:4];
-                [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:5];
-                [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:6];
-                [enc setBytes:&ap length:sizeof(ap) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(576, 1, 1)];
+                if (loop_ctrl_all_f16) {
+                    [enc setComputePipelineState:eng->pso_attn_res_f32blk_f16_256];
+                    [enc setBuffer:eng->b_blocks offset:0 atIndex:0];
+                    [enc setBuffer:eng->b_cur offset:0 atIndex:1];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.mlp_res_query.offset) atIndex:2];
+                    [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:3];
+                    [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:4];
+                    [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:6];
+                    [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:7];
+                    [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:8];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:eng->pso_attn_res_prep_left_576];
+                    [enc setBuffer:eng->b_blocks offset:0 atIndex:0];
+                    [enc setBuffer:eng->b_cur offset:0 atIndex:1];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.mlp_res_query.offset) atIndex:2];
+                    [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:3];
+                    [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:4];
+                    [enc setBuffer:eng->b_inputs[0] offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_ctrl_cat_f16 offset:0 atIndex:6];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(576, 1, 1)];
+                }
                 sik_prof_mark_detail(eng, cb, enc, 19U);
             } else if (fused_mlp_prep) {
                 SikAttnResParamsHost ap{
@@ -5865,13 +7143,17 @@ void sik_encode_backbone_forward(
             if (batch12_mlp) {
                 const uint32_t li = ip - core_beg;
                 const NSUInteger mslot = static_cast<NSUInteger>(M_valid) * D * sizeof(float);
-                const NSUInteger hslot = static_cast<NSUInteger>(M_valid) * cfg.loop_gate_rank * sizeof(float);
+                /* P2-PREFILL-HEAD: FP16 passes b_msg_norm12_f16 (exact-128 splitbuf Down1); Q8 passes b_ctrl_h_msg12! */
+                id<MTLBuffer>    hm_buf = loop_ctrl_all_f16 ? eng->b_msg_norm12_f16 : eng->b_ctrl_h_msg12;
+                const NSUInteger hm_off = loop_ctrl_all_f16
+                    ? (static_cast<NSUInteger>(li * 4U + 3U) * static_cast<NSUInteger>(M_valid) * D * sizeof(uint16_t))
+                    : (static_cast<NSUInteger>(li * 4U + 3U) * static_cast<NSUInteger>(M_valid) * cfg.loop_gate_rank * sizeof(float));
                 sik_encode_loop_ctrl_batch(
                     cb, enc, eng, &ld.controllers[3], 1U,
                     eng->b_inputs[0], nil, nil, eng->b_msg_bank12, nil, nil,
                     eng->b_inputs[0], nil, nil, M_valid, M_padded, force_gemv, /*skip_prep=*/true,
                     static_cast<NSUInteger>(li * 4U + 3U) * mslot, 0U, 0U,
-                    eng->b_ctrl_h_msg12, static_cast<NSUInteger>(li * 4U + 3U) * hslot
+                    hm_buf, hm_off
                 );
             } else {
                 sik_encode_loop_ctrl_batch(
@@ -5922,65 +7204,137 @@ void sik_encode_backbone_forward(
             };
 
             // Helper: Single-Dispatch High-Occupancy Grouped-4 Indirect MoE (`b[1]` 2x occupancy, 0 extra barriers!)
+            /* P2-MOE-CODECS */
+            const bool use_p2_dec =
+                (eng->p2_moe_dec_ready && ip < eng->p2_moe_dec_layers &&
+                 eng->b_p2_dec_sc_w13[ip] != nil && eng->b_p2_dec_sc_w2[ip] != nil);
             auto encode_grouped_single = [&](uint32_t b_slot) {
                 if (is_nvfp4) {
-                    [enc setComputePipelineState:eng->pso_moe_nvfp4_w13_b[b_slot]];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:2];
-                    [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
-                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
-                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
-                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
-                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
-                                           indirectBufferOffset:0U
-                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    sik_prof_mark(eng, cb, enc, 8U);
+                    if (use_p2_dec) {
+                        /* P2-MOE-CODECS */
+                        [enc setComputePipelineState:eng->pso_p2_moe_nvfp4_sc5_w13_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_p2_dec_sc_w13[ip] offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:3];
+                        [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:7];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:8];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:0U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        sik_prof_mark(eng, cb, enc, 8U);
 
-                    [enc setComputePipelineState:eng->pso_moe_nvfp4_w2_b[b_slot]];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:2];
-                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
-                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
-                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
-                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
-                    [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:7];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
-                                           indirectBufferOffset:16U
-                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    sik_prof_mark(eng, cb, enc, 9U);
+                        [enc setComputePipelineState:eng->pso_p2_moe_nvfp4_sc5_w2_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_p2_dec_sc_w2[ip] offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:3];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:7];
+                        [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:8];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:16U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        sik_prof_mark(eng, cb, enc, 9U);
+                    } else {
+                        [enc setComputePipelineState:eng->pso_moe_nvfp4_w13_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:2];
+                        [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:0U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        sik_prof_mark(eng, cb, enc, 8U);
+
+                        [enc setComputePipelineState:eng->pso_moe_nvfp4_w2_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:2];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:7];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:16U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        sik_prof_mark(eng, cb, enc, 9U);
+                    }
                 } else {
-                    [enc setComputePipelineState:eng->pso_moe_mxfp8_w13_b[b_slot]];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
-                    [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:2];
-                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
-                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
-                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
-                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:6];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
-                                           indirectBufferOffset:0U
-                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    sik_prof_mark(eng, cb, enc, 8U);
+                    if (use_p2_dec) {
+                        /* P2-MOE-CODECS */
+                        [enc setComputePipelineState:eng->pso_p2_moe_mxfp8_ue3_w13_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_p2_dec_sc_w13[ip] offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:0U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        sik_prof_mark(eng, cb, enc, 8U);
 
-                    [enc setComputePipelineState:eng->pso_moe_mxfp8_w2_b[b_slot]];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
-                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:2];
-                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
-                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
-                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
-                    [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:6];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
-                                           indirectBufferOffset:16U
-                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    sik_prof_mark(eng, cb, enc, 9U);
+                        [enc setComputePipelineState:eng->pso_p2_moe_mxfp8_ue3_w2_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_p2_dec_sc_w2[ip] offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:7];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:16U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        sik_prof_mark(eng, cb, enc, 9U);
+                    } else {
+                        [enc setComputePipelineState:eng->pso_moe_mxfp8_w13_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:6];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:0U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        sik_prof_mark(eng, cb, enc, 8U);
+
+                        [enc setComputePipelineState:eng->pso_moe_mxfp8_w2_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:6];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:16U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        sik_prof_mark(eng, cb, enc, 9U);
+                    }
                 }
             };
 
@@ -6263,14 +7617,17 @@ void sik_encode_backbone_forward(
                            !eng->regnax_moe_disabled &&
                            (D % 128U) == 0U && (inter % 64U) == 0U &&
                            E <= 128U && top_k == 8U) {
-                    /* P1-REGNAX */
-                    // T1.1: Direct Register-to-NAX MoE Prefill (Zero-Bloat Lane-Permuted when >=48GiB, Zero-Copy fallback otherwise!)
-                    // 0 B TG weight SRAM, 0 K-loop barriers, 1x W-read on m64 (cT0+cT1), 2x W-read on m128!
+                    /* P1-REGNAX / P2-MOE-CODECS */
+                    // T1.1 + T1.6 + T2.2 + T2.4: Interleaved `NVFP4-sc5` & `UE8M0-3b` + `cap64` 2-cT Direct Reg-NAX Prefill!
+                    const bool use_p2_prefill =
+                        (eng->p2_moe_prefill_ready && ip < eng->regnax_perm_layers &&
+                         eng->b_regnax_perm_w13[ip] != nil && eng->b_regnax_perm_w2[ip] != nil);
                     const bool use_perm =
-                        (eng->regnax_perm_ready && ip < eng->regnax_perm_layers &&
+                        (!use_p2_prefill && eng->regnax_perm_ready && ip < eng->regnax_perm_layers &&
                          eng->b_regnax_perm_w13[ip] != nil && eng->b_regnax_perm_w2[ip] != nil);
                     mp.tile_cap = 128U;
-                    [enc setComputePipelineState:eng->pso_moe_bin_tokens_regnax];
+                    [enc setComputePipelineState:(use_p2_prefill ? eng->pso_p2_moe_bin_tokens_cap64
+                                                                 : eng->pso_moe_bin_tokens_regnax)];
                     [enc setBuffer:eng->b_topk_idx offset:0 atIndex:0];
                     [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:1];
                     [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:2];
@@ -6301,7 +7658,25 @@ void sik_encode_backbone_forward(
                         const NSUInteger tiles_off = bin_idx * kBinStrideBytes;
                         const NSUInteger ind_off   = bin_idx * 32U;
                         [cenc setComputePipelineState:p13];
-                        if (use_perm) {
+                        if (use_p2_prefill) {
+                            /* P2-MOE-CODECS */
+                            if (is_nvfp4) {
+                                [cenc setBuffer:eng->b_regnax_perm_w13[ip] offset:0 atIndex:0];
+                                [cenc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                                [cenc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:2];
+                                [cenc setBuffer:eng->b_moe_down_part offset:0 atIndex:3];
+                                [cenc setBuffer:eng->b_moe_work_tiles offset:tiles_off atIndex:4];
+                                [cenc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:5];
+                                [cenc setBytes:&mp length:sizeof(mp) atIndex:6];
+                            } else {
+                                [cenc setBuffer:eng->b_regnax_perm_w13[ip] offset:0 atIndex:0];
+                                [cenc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                                [cenc setBuffer:eng->b_moe_down_part offset:0 atIndex:2];
+                                [cenc setBuffer:eng->b_moe_work_tiles offset:tiles_off atIndex:3];
+                                [cenc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:4];
+                                [cenc setBytes:&mp length:sizeof(mp) atIndex:5];
+                            }
+                        } else if (use_perm) {
                             if (is_nvfp4) {
                                 [cenc setBuffer:eng->b_regnax_perm_w13[ip] offset:0 atIndex:0];
                                 [cenc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:1];
@@ -6341,7 +7716,27 @@ void sik_encode_backbone_forward(
                         const NSUInteger tiles_off = bin_idx * kBinStrideBytes;
                         const NSUInteger ind_off   = bin_idx * 32U + 16U;
                         [cenc setComputePipelineState:p2];
-                        if (use_perm) {
+                        if (use_p2_prefill) {
+                            /* P2-MOE-CODECS */
+                            if (is_nvfp4) {
+                                [cenc setBuffer:eng->b_regnax_perm_w2[ip] offset:0 atIndex:0];
+                                [cenc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                                [cenc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:2];
+                                [cenc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+                                [cenc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                                [cenc setBuffer:eng->b_moe_work_tiles offset:tiles_off atIndex:5];
+                                [cenc setBuffer:eng->b_moe_down_part offset:0 atIndex:6];
+                                [cenc setBytes:&mp length:sizeof(mp) atIndex:7];
+                            } else {
+                                [cenc setBuffer:eng->b_regnax_perm_w2[ip] offset:0 atIndex:0];
+                                [cenc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                                [cenc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:2];
+                                [cenc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
+                                [cenc setBuffer:eng->b_moe_work_tiles offset:tiles_off atIndex:4];
+                                [cenc setBuffer:eng->b_moe_down_part offset:0 atIndex:5];
+                                [cenc setBytes:&mp length:sizeof(mp) atIndex:6];
+                            }
+                        } else if (use_perm) {
                             if (is_nvfp4) {
                                 [cenc setBuffer:eng->b_regnax_perm_w2[ip] offset:0 atIndex:0];
                                 [cenc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:1];
@@ -6383,7 +7778,35 @@ void sik_encode_backbone_forward(
                     };
 
                     const bool regnax_use_cap32 = (eff_moe_M <= 1024U);
-                    if (use_perm) {
+                    const bool p2_use_cap64     = (!regnax_use_cap32 && eff_moe_M <= 2048U);
+                    if (use_p2_prefill) {
+                        /* P2-MOE-CODECS */
+                        if (is_nvfp4) {
+                            if (!regnax_use_cap32) {
+                                if (p2_use_cap64) {
+                                    dispatch_regnax_w13(eng->pso_p2_moe_prefill_nvfp4_sc5_w13_m64,  3U);
+                                    dispatch_regnax_w13(eng->pso_p2_moe_prefill_nvfp4_sc5_w13_m48,  2U);
+                                } else {
+                                    dispatch_regnax_w13(eng->pso_p2_moe_prefill_nvfp4_sc5_w13_m128, 3U);
+                                    dispatch_regnax_w13(eng->pso_p2_moe_prefill_nvfp4_sc5_w13_m64,  2U);
+                                }
+                            }
+                            dispatch_regnax_w13(eng->pso_p2_moe_prefill_nvfp4_sc5_w13_m32, 1U);
+                            dispatch_regnax_w13(eng->pso_p2_moe_prefill_nvfp4_sc5_w13_m16, 0U);
+                        } else {
+                            if (!regnax_use_cap32) {
+                                if (p2_use_cap64) {
+                                    dispatch_regnax_w13(eng->pso_p2_moe_prefill_mxfp8_ue3_w13_m64,  3U);
+                                    dispatch_regnax_w13(eng->pso_p2_moe_prefill_mxfp8_ue3_w13_m48,  2U);
+                                } else {
+                                    dispatch_regnax_w13(eng->pso_p2_moe_prefill_mxfp8_ue3_w13_m128, 3U);
+                                    dispatch_regnax_w13(eng->pso_p2_moe_prefill_mxfp8_ue3_w13_m64,  2U);
+                                }
+                            }
+                            dispatch_regnax_w13(eng->pso_p2_moe_prefill_mxfp8_ue3_w13_m32, 1U);
+                            dispatch_regnax_w13(eng->pso_p2_moe_prefill_mxfp8_ue3_w13_m16, 0U);
+                        }
+                    } else if (use_perm) {
                         if (is_nvfp4) {
                             if (!regnax_use_cap32) {
                                 dispatch_regnax_w13(eng->pso_moe_prefill_nvfp4_perm_w13_m128, 3U);
@@ -6427,7 +7850,34 @@ void sik_encode_backbone_forward(
                         [cenc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     }
 
-                    if (use_perm) {
+                    if (use_p2_prefill) {
+                        /* P2-MOE-CODECS */
+                        if (is_nvfp4) {
+                            if (!regnax_use_cap32) {
+                                if (p2_use_cap64) {
+                                    dispatch_regnax_w2(eng->pso_p2_moe_prefill_nvfp4_sc5_w2_m64,  3U);
+                                    dispatch_regnax_w2(eng->pso_p2_moe_prefill_nvfp4_sc5_w2_m48,  2U);
+                                } else {
+                                    dispatch_regnax_w2(eng->pso_p2_moe_prefill_nvfp4_sc5_w2_m128, 3U);
+                                    dispatch_regnax_w2(eng->pso_p2_moe_prefill_nvfp4_sc5_w2_m64,  2U);
+                                }
+                            }
+                            dispatch_regnax_w2(eng->pso_p2_moe_prefill_nvfp4_sc5_w2_m32, 1U);
+                            dispatch_regnax_w2(eng->pso_p2_moe_prefill_nvfp4_sc5_w2_m16, 0U);
+                        } else {
+                            if (!regnax_use_cap32) {
+                                if (p2_use_cap64) {
+                                    dispatch_regnax_w2(eng->pso_p2_moe_prefill_mxfp8_ue3_w2_m64,  3U);
+                                    dispatch_regnax_w2(eng->pso_p2_moe_prefill_mxfp8_ue3_w2_m48,  2U);
+                                } else {
+                                    dispatch_regnax_w2(eng->pso_p2_moe_prefill_mxfp8_ue3_w2_m128, 3U);
+                                    dispatch_regnax_w2(eng->pso_p2_moe_prefill_mxfp8_ue3_w2_m64,  2U);
+                                }
+                            }
+                            dispatch_regnax_w2(eng->pso_p2_moe_prefill_mxfp8_ue3_w2_m32, 1U);
+                            dispatch_regnax_w2(eng->pso_p2_moe_prefill_mxfp8_ue3_w2_m16, 0U);
+                        }
+                    } else if (use_perm) {
                         if (is_nvfp4) {
                             if (!regnax_use_cap32) {
                                 dispatch_regnax_w2(eng->pso_moe_prefill_nvfp4_perm_w2_m128, 3U);
@@ -6685,9 +8135,10 @@ void sik_encode_backbone_forward(
                     sik_prof_mark(eng, cb, enc, 10U);
                 }
             } else {
-                // Decode (`M <= 8`): Exact-M Router (fuses `PreMoE_RMS1` on loop visits + `sigmoid+bias` on M=1 NVFP4!)
+                // Decode (`M <= 8`): Exact-M Router (fuses `PreMoE_RMS1` on loop visits + `sigmoid+bias` on M=1 NVFP4 & P2 MXFP8!)
+                /* P2-MOE-CODECS */
                 const bool use_fused_m1_topk =
-                    (M_valid == 1U && is_nvfp4 && save_snap_mask == 0U && E <= 128U && top_k <= 8U);
+                    (M_valid == 1U && (is_nvfp4 || use_p2_dec) && save_snap_mask == 0U && E <= 128U && top_k <= 8U);
                 if (fuse_moe_rms) {
                     SikMoeRouterRmsParamsHost rmp{
                         M_valid, D, E, top_k, cfg.rms_norm_eps,
@@ -6740,18 +8191,38 @@ void sik_encode_backbone_forward(
                         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     } else {
-                        [enc setComputePipelineState:eng->pso_moe_topk_bin_small];
-                        [enc setBuffer:eng->b_router_logits offset:0 atIndex:0];
-                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.moe_gate_bias.offset) atIndex:1];
-                        [enc setBuffer:eng->b_topk_idx offset:0 atIndex:2];
-                        [enc setBuffer:eng->b_topk_w offset:0 atIndex:3];
-                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
-                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
-                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
-                        [enc setBuffer:eng->b_moe_indirect_args offset:0 atIndex:7];
-                        [enc setBytes:&rp length:sizeof(rp) atIndex:8];
-                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        /* P2-MTL4-SAM: Live MoE-VCAP `U_obs` atomic unique-expert counter + optional indirect RowSkip */
+                        if (eng->vcap_moe_enabled && eng->b_tree_commit != nil &&
+                            eng->pso_moe_topk_bin_small_vcap != nil && !prefill_ragged) {
+                            SikMoeRouterParamsHost rp_v = rp;
+                            rp_v.pad1 = (is_nvfp4 ? 0U : 1U) | (eng->vcap_rowskip_active ? 2U : 0U);
+                            [enc setComputePipelineState:eng->pso_moe_topk_bin_small_vcap];
+                            [enc setBuffer:eng->b_router_logits offset:0 atIndex:0];
+                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.moe_gate_bias.offset) atIndex:1];
+                            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:2];
+                            [enc setBuffer:eng->b_topk_w offset:0 atIndex:3];
+                            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                            [enc setBuffer:eng->b_moe_indirect_args offset:0 atIndex:7];
+                            [enc setBytes:&rp_v length:sizeof(rp_v) atIndex:8];
+                            [enc setBuffer:eng->b_tree_commit offset:0 atIndex:9];
+                            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        } else {
+                            [enc setComputePipelineState:eng->pso_moe_topk_bin_small];
+                            [enc setBuffer:eng->b_router_logits offset:0 atIndex:0];
+                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.moe_gate_bias.offset) atIndex:1];
+                            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:2];
+                            [enc setBuffer:eng->b_topk_w offset:0 atIndex:3];
+                            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                            [enc setBuffer:eng->b_moe_indirect_args offset:0 atIndex:7];
+                            [enc setBytes:&rp length:sizeof(rp) atIndex:8];
+                            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
                     }
                     sik_prof_mark(eng, cb, enc, eng->prof_detail ? 24U : 7U);
                 }
@@ -6765,16 +8236,48 @@ void sik_encode_backbone_forward(
                                 D, inter, E, top_k, cfg.route_scale,
                                 cfg.mlp_gate_softcap, cfg.mlp_up_softcap, 0U
                             };
-                            [enc setComputePipelineState:eng->pso_moe_w13_nvfp4_m1_topk];
+                            if (use_p2_dec) {
+                                /* P2-MOE-CODECS */
+                                [enc setComputePipelineState:eng->pso_p2_moe_w13_nvfp4_sc5_m1_topk];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                                [enc setBuffer:eng->b_p2_dec_sc_w13[ip] offset:0 atIndex:2];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:3];
+                                [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:4];
+                                [enc setBuffer:eng->b_router_logits offset:0 atIndex:5];
+                                [enc setBuffer:eng->b_topk_idx offset:0 atIndex:6];
+                                [enc setBuffer:eng->b_topk_w offset:0 atIndex:7];
+                                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:8];
+                                [enc setBytes:&w13p length:sizeof(w13p) atIndex:9];
+                                [enc dispatchThreadgroups:MTLSizeMake((inter + 7U) / 8U, top_k, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            } else {
+                                [enc setComputePipelineState:eng->pso_moe_w13_nvfp4_m1_topk];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:2];
+                                [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
+                                [enc setBuffer:eng->b_router_logits offset:0 atIndex:4];
+                                [enc setBuffer:eng->b_topk_idx offset:0 atIndex:5];
+                                [enc setBuffer:eng->b_topk_w offset:0 atIndex:6];
+                                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
+                                [enc setBytes:&w13p length:sizeof(w13p) atIndex:8];
+                                [enc dispatchThreadgroups:MTLSizeMake((inter + 7U) / 8U, top_k, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            }
+                        } else if (use_p2_dec) {
+                            /* P2-MOE-CODECS */
+                            [enc setComputePipelineState:eng->pso_p2_moe_nvfp4_sc5_w13_b[0]];
                             [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
                             [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
-                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:2];
-                            [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
-                            [enc setBuffer:eng->b_router_logits offset:0 atIndex:4];
-                            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:5];
-                            [enc setBuffer:eng->b_topk_w offset:0 atIndex:6];
-                            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
-                            [enc setBytes:&w13p length:sizeof(w13p) atIndex:8];
+                            [enc setBuffer:eng->b_p2_dec_sc_w13[ip] offset:0 atIndex:2];
+                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:3];
+                            [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:4];
+                            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:5];
+                            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:6];
+                            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:7];
+                            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:8];
+                            [enc setBytes:&mp length:sizeof(mp) atIndex:9];
                             [enc dispatchThreadgroups:MTLSizeMake((inter + 7U) / 8U, top_k, 1)
                                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                         } else {
@@ -6794,10 +8297,110 @@ void sik_encode_backbone_forward(
                         sik_prof_mark(eng, cb, enc, 8U);
 
                         if (save_snap_mask == 0U) {
-                            [enc setComputePipelineState:eng->pso_moe_w2_nvfp4_m1_fused_sconv];
+                            if (use_p2_dec) {
+                                /* P2-MOE-CODECS */
+                                [enc setComputePipelineState:eng->pso_p2_moe_w2_nvfp4_sc5_m1_fused_sconv];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                                [enc setBuffer:eng->b_p2_dec_sc_w2[ip] offset:0 atIndex:2];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:3];
+                                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:4];
+                                [enc setBuffer:eng->b_topk_idx offset:0 atIndex:5];
+                                [enc setBuffer:eng->b_topk_w offset:0 atIndex:6];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.mlp_sconv_w.offset) atIndex:7];
+                                [enc setBuffer:eng->b_sconv_state offset:static_cast<NSUInteger>(mlp_sconv_off) atIndex:8];
+                                [enc setBuffer:eng->b_cur offset:0 atIndex:9];
+                                [enc setBytes:&mp length:sizeof(mp) atIndex:10];
+                                [enc dispatchThreadgroups:MTLSizeMake((D + 3U) / 4U, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                            } else {
+                                [enc setComputePipelineState:eng->pso_moe_w2_nvfp4_m1_fused_sconv];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:2];
+                                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+                                [enc setBuffer:eng->b_topk_idx offset:0 atIndex:4];
+                                [enc setBuffer:eng->b_topk_w offset:0 atIndex:5];
+                                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.mlp_sconv_w.offset) atIndex:6];
+                                [enc setBuffer:eng->b_sconv_state offset:static_cast<NSUInteger>(mlp_sconv_off) atIndex:7];
+                                [enc setBuffer:eng->b_cur offset:0 atIndex:8];
+                                [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                                [enc dispatchThreadgroups:MTLSizeMake((D + 3U) / 4U, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                            }
+                            sik_prof_mark(eng, cb, enc, 9U);
+                            did_fused_m1_sconv = true;
+                        } else if (use_p2_dec) {
+                            /* P2-MOE-CODECS */
+                            [enc setComputePipelineState:eng->pso_p2_moe_nvfp4_sc5_w2_b[0]];
+                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                            [enc setBuffer:eng->b_p2_dec_sc_w2[ip] offset:0 atIndex:2];
+                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:3];
+                            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:4];
+                            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:5];
+                            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:6];
+                            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:7];
+                            [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:8];
+                            [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                            [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, top_k, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            sik_prof_mark(eng, cb, enc, 9U);
+                        } else {
+                            [enc setComputePipelineState:eng->pso_moe_nvfp4_w2_b[0]];
                             [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
                             [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
                             [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:2];
+                            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+                            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                            [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:7];
+                            [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                            [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, top_k, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            sik_prof_mark(eng, cb, enc, 9U);
+                        }
+                    } else if (use_p2_dec) {
+                        /* P2-MOE-CODECS */
+                        if (use_fused_m1_topk) {
+                            SikMoeW13M1ParamsHost w13p{
+                                D, inter, E, top_k, cfg.route_scale,
+                                cfg.mlp_gate_softcap, cfg.mlp_up_softcap, 0U
+                            };
+                            [enc setComputePipelineState:eng->pso_p2_moe_w13_mxfp8_ue3_m1_topk];
+                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                            [enc setBuffer:eng->b_p2_dec_sc_w13[ip] offset:0 atIndex:2];
+                            [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
+                            [enc setBuffer:eng->b_router_logits offset:0 atIndex:4];
+                            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:5];
+                            [enc setBuffer:eng->b_topk_w offset:0 atIndex:6];
+                            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
+                            [enc setBytes:&w13p length:sizeof(w13p) atIndex:8];
+                            [enc dispatchThreadgroups:MTLSizeMake((inter + 7U) / 8U, top_k, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        } else {
+                            [enc setComputePipelineState:eng->pso_p2_moe_mxfp8_ue3_w13_b[0]];
+                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                            [enc setBuffer:eng->b_p2_dec_sc_w13[ip] offset:0 atIndex:2];
+                            [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
+                            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
+                            [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                            [enc dispatchThreadgroups:MTLSizeMake((inter + 7U) / 8U, top_k, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
+                        sik_prof_mark(eng, cb, enc, 8U);
+
+                        if (save_snap_mask == 0U) {
+                            [enc setComputePipelineState:eng->pso_p2_moe_w2_mxfp8_ue3_m1_fused_sconv];
+                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                            [enc setBuffer:eng->b_p2_dec_sc_w2[ip] offset:0 atIndex:2];
                             [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
                             [enc setBuffer:eng->b_topk_idx offset:0 atIndex:4];
                             [enc setBuffer:eng->b_topk_w offset:0 atIndex:5];
@@ -6810,10 +8413,10 @@ void sik_encode_backbone_forward(
                             sik_prof_mark(eng, cb, enc, 9U);
                             did_fused_m1_sconv = true;
                         } else {
-                            [enc setComputePipelineState:eng->pso_moe_nvfp4_w2_b[0]];
+                            [enc setComputePipelineState:eng->pso_p2_moe_mxfp8_ue3_w2_b[0]];
                             [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
                             [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
-                            [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:2];
+                            [enc setBuffer:eng->b_p2_dec_sc_w2[ip] offset:0 atIndex:2];
                             [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
                             [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
                             [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
@@ -6881,10 +8484,17 @@ void sik_encode_backbone_forward(
         // 2-CB Pipelined Encode on unprofiled Decode/Verify (`M <= 8`): commit visits 0..5 (`~0.02 ms` CPU,
         // `~1.0 ms` GPU) so GPU wakes & runs while CPU encodes visits 6..47 + Head + Sample (`~0.15 ms` hidden!)
         if (!eng->prof_active && !is_prefill_nax && M_valid <= kMaxSpecBatch && il == 5U && n_visits >= 16U) {
-            [enc endEncoding];
-            [cb commit];
-            cb  = [eng->queue commandBufferWithUnretainedReferences];
-            enc = [cb computeCommandEncoder];
+            if (eng->mtl4_in_flight) {
+                /* P2-MTL4-SAM: Optional 2-CB pipelined commit on native MTL4 queue */
+                if (eng->mtl4_split_2cb) {
+                    sik_mtl4_split_commit_cb0(eng);
+                }
+            } else {
+                [enc endEncoding];
+                [cb commit];
+                cb  = [eng->queue commandBufferWithUnretainedReferences];
+                enc = [cb computeCommandEncoder];
+            }
         }
     }
 
@@ -7089,26 +8699,45 @@ void sik_encode_mtp_ctx_update(
         }
 
         if (eff_n <= kMaxSpecBatch) {
-            // Single-Dispatch Fused `k_proj_ctx + v_proj_ctx` (FP16/Q8_0/Q4_A w/ precomputed `x_blk_sum`!)
-            const StrataInkling2TensorSlice kv[2] = {ml.k_proj_ctx, ml.v_proj_ctx};
-            SikMtpQkvMixedParamsHost qp{};
-            qp.cols = D;
-            uint32_t tot_rows = 0U;
-            for (uint32_t j = 0U; j < 2U; ++j) {
-                qp.rows[j]  = kv[j].shape0;
-                qp.dtype[j] = kv[j].dtype;
-                sik_slice_sub_offsets(kv[j], qp.w_off[j], qp.s_off[j], qp.b_off[j]);
-                tot_rows += kv[j].shape0;
+            if (eng->f16c12_ready && eng->f16c12_mtp_layers[l].kv_ctx_ready) { /* P2-BF16-CODEC */
+                const auto& fml = eng->f16c12_mtp_layers[l];
+                SikMtpQkvMixedParamsHost qp{};
+                qp.cols    = D;
+                qp.rows[0] = fml.k_proj_ctx.rows; qp.w_off[0] = fml.k_proj_ctx.packed_off; qp.s_off[0] = fml.k_proj_ctx.offs_off;
+                qp.rows[1] = fml.v_proj_ctx.rows; qp.w_off[1] = fml.v_proj_ctx.packed_off; qp.s_off[1] = fml.v_proj_ctx.offs_off;
+                const uint32_t tot_rows = qp.rows[0] + qp.rows[1];
+                [enc setComputePipelineState:eng->pso_mtp_kv_ctx_f16c12_m[eff_n - 1U]];
+                [enc setBuffer:eng->b_f16c12_packed offset:0 atIndex:0];
+                [enc setBuffer:eng->b_f16c12_offs offset:0 atIndex:1];
+                [enc setBuffer:eng->b_f16c12_esc offset:0 atIndex:2];
+                [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
+                [enc setBuffer:eng->b_k_raw offset:0 atIndex:4];
+                [enc setBuffer:eng->b_v_raw offset:0 atIndex:5];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((tot_rows + 7U) / 8U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                // Single-Dispatch Fused `k_proj_ctx + v_proj_ctx` (FP16/Q8_0/Q4_A w/ precomputed `x_blk_sum`!)
+                const StrataInkling2TensorSlice kv[2] = {ml.k_proj_ctx, ml.v_proj_ctx};
+                SikMtpQkvMixedParamsHost qp{};
+                qp.cols = D;
+                uint32_t tot_rows = 0U;
+                for (uint32_t j = 0U; j < 2U; ++j) {
+                    qp.rows[j]  = kv[j].shape0;
+                    qp.dtype[j] = kv[j].dtype;
+                    sik_slice_sub_offsets(kv[j], qp.w_off[j], qp.s_off[j], qp.b_off[j]);
+                    tot_rows += kv[j].shape0;
+                }
+                [enc setComputePipelineState:eng->pso_mtp_kv_ctx_mixed_m[eff_n - 1U]];
+                [enc setBuffer:eng->b_uma offset:0 atIndex:0];
+                [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:1];
+                [enc setBuffer:eng->b_k_raw offset:0 atIndex:2];
+                [enc setBuffer:eng->b_v_raw offset:0 atIndex:3];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+                [enc setBuffer:eng->b_x_blk_sum[0] offset:0 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((tot_rows + 7U) / 8U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            [enc setComputePipelineState:eng->pso_mtp_kv_ctx_mixed_m[eff_n - 1U]];
-            [enc setBuffer:eng->b_uma offset:0 atIndex:0];
-            [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:1];
-            [enc setBuffer:eng->b_k_raw offset:0 atIndex:2];
-            [enc setBuffer:eng->b_v_raw offset:0 atIndex:3];
-            [enc setBytes:&qp length:sizeof(qp) atIndex:4];
-            [enc setBuffer:eng->b_x_blk_sum[0] offset:0 atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake((tot_rows + 7U) / 8U, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
             sik_encode_dense_linear(enc, eng, ml.k_proj_ctx, eng->b_in_f16[0], 0,
                                     nil, 0, eng->b_k_raw, 0, eff_n, M_padded, kOutF32, force_gemv);
@@ -7555,6 +9184,12 @@ void sik_encode_bitplane_f16_m1(
     bp.rng_lo           = rng_lo;
     bp.rng_hi           = rng_hi;
     bp.mask_tool_invoke = mask_tool ? 1U : 0U;
+    /* P2-PREFILL-HEAD */
+    const bool     use_bp16_nax = eng->bp_f16_nax_ready;
+    const uint32_t v_pad32      = (V + 31U) & ~31U;
+    const uint32_t num_s1_blks  = (v_pad32 + 255U) >> 8U;
+    bp.pad0 = use_bp16_nax ? v_pad32 : V;
+    bp.pad1 = use_bp16_nax ? num_s1_blks : 512U;
 
     id<MTLBuffer> dummy_tree = eng->b_tree_meta ? eng->b_tree_meta : eng->b_token_ids;
 
@@ -7569,21 +9204,37 @@ void sik_encode_bitplane_f16_m1(
     [enc setBytes:&bp length:sizeof(bp) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    // 2. Stage 1: Plane 0 (`hi4` + `w_s` + `rnorm4` = 246.5 MB!) -> `ub_est[V]` + 512 block winners
-    [enc setComputePipelineState:eng->pso_bp16_stage1_hi4_m1];
-    [enc setBuffer:eng->b_bp_hi4 offset:0 atIndex:0];
-    [enc setBuffer:eng->b_bp16_scales offset:0 atIndex:1];
-    [enc setBuffer:eng->b_bp_rnorm4 offset:0 atIndex:2];
-    [enc setBuffer:x_in_f16 offset:x_off atIndex:3];
-    [enc setBuffer:eng->b_bp_xprep offset:0 atIndex:4];
-    [enc setBuffer:eng->b_bp16_ub_est offset:0 atIndex:5];
-    [enc setBuffer:eng->b_bp_stage_v offset:0 atIndex:6];
-    [enc setBuffer:eng->b_bp_stage_i offset:0 atIndex:7];
-    [enc setBytes:&bp length:sizeof(bp) atIndex:8];
-    [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    // 2. Stage 1: Plane 0 (`hi4` + `w_s` + `rnorm4` = 246.5 MB!) -> `ub_est` + block winners
+    if (use_bp16_nax) {
+        /* P2-PREFILL-HEAD */
+        [enc setComputePipelineState:eng->pso_bp16_stage1_hi4_nax];
+        [enc setBuffer:eng->b_bp_hi4 offset:0 atIndex:0];
+        [enc setBuffer:eng->b_bp_rnorm4 offset:0 atIndex:1];
+        [enc setBuffer:x_in_f16 offset:x_off atIndex:2];
+        [enc setBuffer:eng->b_bp_xprep offset:0 atIndex:3];
+        [enc setBuffer:eng->b_bp16_ub_est offset:0 atIndex:4];
+        [enc setBuffer:eng->b_bp_stage_v offset:0 atIndex:5];
+        [enc setBuffer:eng->b_bp_stage_i offset:0 atIndex:6];
+        [enc setBuffer:eng->b_bp_cand_ids offset:0 atIndex:7];
+        [enc setBuffer:eng->b_bp16_meta offset:0 atIndex:8];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(num_s1_blks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        [enc setComputePipelineState:eng->pso_bp16_stage1_hi4_m1];
+        [enc setBuffer:eng->b_bp_hi4 offset:0 atIndex:0];
+        [enc setBuffer:eng->b_bp16_scales offset:0 atIndex:1];
+        [enc setBuffer:eng->b_bp_rnorm4 offset:0 atIndex:2];
+        [enc setBuffer:x_in_f16 offset:x_off atIndex:3];
+        [enc setBuffer:eng->b_bp_xprep offset:0 atIndex:4];
+        [enc setBuffer:eng->b_bp16_ub_est offset:0 atIndex:5];
+        [enc setBuffer:eng->b_bp_stage_v offset:0 atIndex:6];
+        [enc setBuffer:eng->b_bp_stage_i offset:0 atIndex:7];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
 
     // 3. Stage 1.5: Exact untouched F16 seed threshold on top `num_seeds` block winners
-    [enc setComputePipelineState:eng->pso_bp16_stage15_seed];
+    [enc setComputePipelineState:(use_bp16_nax ? eng->pso_bp16_stage15_seed_1024 : eng->pso_bp16_stage15_seed)];
     [enc setBuffer:eng->b_bp_stage_v offset:0 atIndex:0];
     [enc setBuffer:eng->b_bp_stage_i offset:0 atIndex:1];
     [enc setBuffer:eng->b_uma offset:uw atIndex:2];
@@ -7594,7 +9245,7 @@ void sik_encode_bitplane_f16_m1(
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     // 4. Filter & compact Stage-1 survivors (`<= 131072`)
-    [enc setComputePipelineState:eng->pso_bp16_filter_compact];
+    [enc setComputePipelineState:(use_bp16_nax ? eng->pso_bp16_filter_compact_v2 : eng->pso_bp16_filter_compact)];
     [enc setBuffer:eng->b_bp16_ub_est offset:0 atIndex:0];
     [enc setBuffer:eng->b_bp_cand_ids offset:0 atIndex:1];
     [enc setBuffer:eng->b_bp16_meta offset:0 atIndex:2];
@@ -7608,7 +9259,7 @@ void sik_encode_bitplane_f16_m1(
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
 
     // 6. Stage 2 (Indirect 0 TGs when `|S1| <= 128`!): sparse `+lo4` refinement -> `cand2_ids`
-    [enc setComputePipelineState:eng->pso_bp16_stage2_lo4];
+    [enc setComputePipelineState:(use_bp16_nax ? eng->pso_bp16_stage2_lo4_v2 : eng->pso_bp16_stage2_lo4)];
     [enc setBuffer:eng->b_bp16_lo4 offset:0 atIndex:0];
     [enc setBuffer:eng->b_bp16_scales offset:0 atIndex:1];
     [enc setBuffer:eng->b_bp16_rnorm8 offset:0 atIndex:2];
@@ -7815,6 +9466,12 @@ void sik_encode_bitplane_f16_multirow(
     bp.inv_temp         = 1.0f;
     bp.top_p            = 1.0f;
     bp.mask_tool_invoke = mask_tool ? 1U : 0U;
+    /* P2-PREFILL-HEAD */
+    const bool     use_bp16_nax = eng->bp_f16_nax_ready;
+    const uint32_t v_pad32      = (V + 31U) & ~31U;
+    const uint32_t num_s1_blks  = (v_pad32 + 255U) >> 8U;
+    bp.pad0 = use_bp16_nax ? v_pad32 : V;
+    bp.pad1 = use_bp16_nax ? num_s1_blks : 512U;
 
     id<MTLBuffer> tree_buf = (use_tree && eng->b_tree_meta) ? eng->b_tree_meta : eng->b_token_ids;
 
@@ -7830,22 +9487,38 @@ void sik_encode_bitplane_f16_multirow(
     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     // 2. Stage 1: Single Shared 246.5 MB `hi4` Scan across ALL `M` rows w/ In-Register Draft-Seed Fast-Filter!
-    [enc setComputePipelineState:eng->pso_bp16_stage1_hi4_batch_m[M - 1U]];
-    [enc setBuffer:eng->b_bp_hi4 offset:0 atIndex:0];
-    [enc setBuffer:eng->b_bp16_scales offset:0 atIndex:1];
-    [enc setBuffer:eng->b_bp_rnorm4 offset:0 atIndex:2];
-    [enc setBuffer:x_in_f16 offset:0 atIndex:3];
-    [enc setBuffer:eng->b_bp_xprep offset:0 atIndex:4];
-    [enc setBuffer:eng->b_bp16_ub_est offset:0 atIndex:5];
-    [enc setBuffer:eng->b_bp_stage_v offset:0 atIndex:6];
-    [enc setBuffer:eng->b_bp_stage_i offset:0 atIndex:7];
-    [enc setBuffer:eng->b_bp_cand_ids offset:0 atIndex:8];
-    [enc setBuffer:eng->b_bp16_meta offset:0 atIndex:9];
-    [enc setBytes:&bp length:sizeof(bp) atIndex:10];
-    [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (use_bp16_nax) {
+        /* P2-PREFILL-HEAD */
+        [enc setComputePipelineState:eng->pso_bp16_stage1_hi4_nax];
+        [enc setBuffer:eng->b_bp_hi4 offset:0 atIndex:0];
+        [enc setBuffer:eng->b_bp_rnorm4 offset:0 atIndex:1];
+        [enc setBuffer:x_in_f16 offset:0 atIndex:2];
+        [enc setBuffer:eng->b_bp_xprep offset:0 atIndex:3];
+        [enc setBuffer:eng->b_bp16_ub_est offset:0 atIndex:4];
+        [enc setBuffer:eng->b_bp_stage_v offset:0 atIndex:5];
+        [enc setBuffer:eng->b_bp_stage_i offset:0 atIndex:6];
+        [enc setBuffer:eng->b_bp_cand_ids offset:0 atIndex:7];
+        [enc setBuffer:eng->b_bp16_meta offset:0 atIndex:8];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(num_s1_blks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        [enc setComputePipelineState:eng->pso_bp16_stage1_hi4_batch_m[M - 1U]];
+        [enc setBuffer:eng->b_bp_hi4 offset:0 atIndex:0];
+        [enc setBuffer:eng->b_bp16_scales offset:0 atIndex:1];
+        [enc setBuffer:eng->b_bp_rnorm4 offset:0 atIndex:2];
+        [enc setBuffer:x_in_f16 offset:0 atIndex:3];
+        [enc setBuffer:eng->b_bp_xprep offset:0 atIndex:4];
+        [enc setBuffer:eng->b_bp16_ub_est offset:0 atIndex:5];
+        [enc setBuffer:eng->b_bp_stage_v offset:0 atIndex:6];
+        [enc setBuffer:eng->b_bp_stage_i offset:0 atIndex:7];
+        [enc setBuffer:eng->b_bp_cand_ids offset:0 atIndex:8];
+        [enc setBuffer:eng->b_bp16_meta offset:0 atIndex:9];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:10];
+        [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
 
     // 3. Stage 1.5: Exact untouched F16 seed threshold ONLY for unseeded leaf rows or overflowed rows!
-    [enc setComputePipelineState:eng->pso_bp16_stage15_seed];
+    [enc setComputePipelineState:(use_bp16_nax ? eng->pso_bp16_stage15_seed_1024 : eng->pso_bp16_stage15_seed)];
     [enc setBuffer:eng->b_bp_stage_v offset:0 atIndex:0];
     [enc setBuffer:eng->b_bp_stage_i offset:0 atIndex:1];
     [enc setBuffer:eng->b_uma offset:uw atIndex:2];
@@ -7856,7 +9529,7 @@ void sik_encode_bitplane_f16_multirow(
     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     // 4. Filter & compact ONLY rows that did not fast-filter in Stage 1
-    [enc setComputePipelineState:eng->pso_bp16_filter_compact];
+    [enc setComputePipelineState:(use_bp16_nax ? eng->pso_bp16_filter_compact_v2 : eng->pso_bp16_filter_compact)];
     [enc setBuffer:eng->b_bp16_ub_est offset:0 atIndex:0];
     [enc setBuffer:eng->b_bp_cand_ids offset:0 atIndex:1];
     [enc setBuffer:eng->b_bp16_meta offset:0 atIndex:2];
@@ -7870,7 +9543,7 @@ void sik_encode_bitplane_f16_multirow(
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
 
     // 6. Stage 2 (Indirect): Sparse `+lo4` refinement ONLY for rows with `|S1| > 128`!
-    [enc setComputePipelineState:eng->pso_bp16_stage2_lo4];
+    [enc setComputePipelineState:(use_bp16_nax ? eng->pso_bp16_stage2_lo4_v2 : eng->pso_bp16_stage2_lo4)];
     [enc setBuffer:eng->b_bp16_lo4 offset:0 atIndex:0];
     [enc setBuffer:eng->b_bp16_scales offset:0 atIndex:1];
     [enc setBuffer:eng->b_bp16_rnorm8 offset:0 atIndex:2];
@@ -8481,6 +10154,246 @@ bool sik_init_mtp_dyn_shortlist(StrataInkling2GpuEngine* eng) {
     return true;
 }
 
+/* P2-BF16-CODEC */
+struct SikF16C12PackParamsHost {
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t src_row_stride;
+    uint32_t src_col_off;
+};
+
+// Load-Time Lossless `F16C12` GPU Packer + Mandatory GPU Round-Trip Bit-Exactness Verification Gate!
+bool sik_init_f16c12_codec(StrataInkling2GpuEngine* eng) {
+    if (!eng || eng->f16c12_disabled) return false;
+    const uint64_t max_ws = static_cast<uint64_t>([eng->device recommendedMaxWorkingSetSize]);
+    if (max_ws < (32ULL << 30)) return false;
+
+    const StrataInkling2Config& cfg = eng->cfg;
+    const uint32_t D = cfg.hidden_size;
+
+    struct PackJob {
+        id<MTLBuffer>                          src_buf;
+        uint64_t                               src_byte_off;
+        uint32_t                               rows;
+        uint32_t                               cols;
+        uint32_t                               src_row_stride;
+        uint32_t                               src_col_off;
+        uint64_t                               packed_off;
+        uint64_t                               offs_off;
+        StrataInkling2GpuEngine::SikF16C12Slice* dst_slice;
+    };
+
+    std::vector<PackJob> jobs;
+    jobs.reserve(256U);
+
+    auto add_slice = [&](const StrataInkling2TensorSlice& sl,
+                         StrataInkling2GpuEngine::SikF16C12Slice* dst) {
+        if (sl.dtype != STRATA_INKLING2_DTYPE_F16 || sl.shape0 == 0U || sl.shape1 == 0U) return;
+        if ((sl.shape1 & 255U) != 0U) return;
+        jobs.push_back(PackJob{
+            eng->b_uma, sl.offset, sl.shape0, sl.shape1, sl.shape1, 0U, 0ULL, 0ULL, dst
+        });
+    };
+
+    for (uint32_t ip = 0U; ip < cfg.num_phys_layers; ++ip) {
+        const StrataInkling2LayerDesc& ld = eng->hdr.layers[ip];
+        auto& fl = eng->f16c12_layers[ip];
+        const bool is_local = (ld.is_local_swa != 0U);
+        add_slice(ld.wq,             &fl.attn[0]);
+        add_slice(ld.gate_attn,      &fl.attn[1]);
+        add_slice(ld.wr,             &fl.attn[2]);
+        add_slice(ld.attn_sink_proj, &fl.attn[3]);
+        add_slice(ld.wk,             &fl.attn[4]);
+        add_slice(ld.wv,             &fl.attn[5]);
+        if (!is_local) {
+            add_slice(ld.k_sconv_proj, &fl.attn[6]);
+            add_slice(ld.v_sconv_proj, &fl.attn[7]);
+        }
+        add_slice(ld.wo, &fl.wo);
+    }
+
+    if (!eng->dflash2_enabled && eng->hdr.mtp.enabled != 0U) {
+        const StrataInkling2MtpDesc& mtp = eng->hdr.mtp;
+        for (uint32_t l = 0U; l < mtp.num_layers && l < STRATA_INKLING2_MAX_MTP_LAYERS; ++l) {
+            const auto& ml = mtp.layers[l];
+            auto& fml = eng->f16c12_mtp_layers[l];
+            add_slice(ml.q_proj,     &fml.q_proj);
+            add_slice(ml.k_proj,     &fml.k_proj);
+            add_slice(ml.v_proj,     &fml.v_proj);
+            add_slice(ml.k_proj_ctx, &fml.k_proj_ctx);
+            add_slice(ml.v_proj_ctx, &fml.v_proj_ctx);
+            add_slice(ml.o_proj,     &fml.o_proj);
+            add_slice(ml.gate_proj,  &fml.gate_proj);
+            add_slice(ml.up_proj,    &fml.up_proj);
+            add_slice(ml.down_proj,  &fml.down_proj);
+        }
+        if (eng->mtp_short_ready && eng->b_mtp_short_unembed_f16 != nil &&
+            eng->mtp_short_base_count > 0U && (eng->mtp_short_base_count & 7U) == 0U && (D & 255U) == 0U) {
+            jobs.push_back(PackJob{
+                eng->b_mtp_short_unembed_f16, 0ULL, eng->mtp_short_base_count, D, D, 0U, 0ULL, 0ULL,
+                &eng->f16c12_mtp_short_unembed
+            });
+        }
+    }
+
+    if (jobs.empty()) return false;
+
+    uint64_t packed_total = 0ULL;
+    uint64_t offs_total   = 0ULL;
+    for (auto& jb : jobs) {
+        jb.packed_off = packed_total;
+        jb.offs_off   = offs_total;
+        const uint64_t p_sz = static_cast<uint64_t>(jb.rows) * static_cast<uint64_t>(jb.cols >> 8U) * 384ULL;
+        const uint64_t o_sz = static_cast<uint64_t>(jb.rows + 1U) * sizeof(uint32_t);
+        packed_total = sik_align_up_u64(packed_total + p_sz, STRATA_INKLING2_TENSOR_ALIGN);
+        offs_total   = sik_align_up_u64(offs_total   + o_sz, STRATA_INKLING2_TENSOR_ALIGN);
+    }
+
+    id<MTLBuffer> b_packed   = sik_alloc_private_aligned(eng->device, static_cast<size_t>(packed_total));
+    id<MTLBuffer> b_offs     = sik_alloc_private_aligned(eng->device, static_cast<size_t>(offs_total));
+    id<MTLBuffer> b_counts_s = sik_alloc_shared_prefaulted(eng->device, static_cast<size_t>(offs_total));
+    if (!b_packed || !b_offs || !b_counts_s) return false;
+
+    // Pass 1: GPU pack W_base + count per-row escapes
+    {
+        id<MTLCommandBuffer>         cb  = [eng->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:eng->pso_f16c12_pack_count_mb256];
+        for (const auto& jb : jobs) {
+            SikF16C12PackParamsHost pp{jb.rows, jb.cols, jb.src_row_stride, jb.src_col_off};
+            [enc setBuffer:jb.src_buf offset:static_cast<NSUInteger>(jb.src_byte_off) atIndex:0];
+            [enc setBuffer:b_packed offset:static_cast<NSUInteger>(jb.packed_off) atIndex:1];
+            [enc setBuffer:b_counts_s offset:static_cast<NSUInteger>(jb.offs_off) atIndex:2];
+            [enc setBytes:&pp length:sizeof(pp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((jb.rows + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) return false;
+    }
+
+    // CPU in-place global prefix sum over per-row escape counts (~0.2 ms)
+    uint64_t total_esc = 0ULL;
+    uint8_t* cbase = reinterpret_cast<uint8_t*>([b_counts_s contents]);
+    std::vector<uint32_t> job_esc_cnt(jobs.size(), 0U);
+    for (size_t ji = 0U; ji < jobs.size(); ++ji) {
+        const auto& jb = jobs[ji];
+        uint32_t* p = reinterpret_cast<uint32_t*>(cbase + jb.offs_off);
+        const uint64_t start_e = total_esc;
+        for (uint32_t r = 0U; r < jb.rows; ++r) {
+            const uint32_t cnt = p[r];
+            p[r] = static_cast<uint32_t>(total_esc);
+            total_esc += cnt;
+        }
+        p[jb.rows] = static_cast<uint32_t>(total_esc);
+        job_esc_cnt[ji] = static_cast<uint32_t>(total_esc - start_e);
+    }
+    if (total_esc > 0x7FFFFFFFULL) return false;
+
+    const size_t esc_bytes = static_cast<size_t>(std::max<uint64_t>(256ULL, total_esc * sizeof(uint32_t)));
+    id<MTLBuffer> b_esc   = sik_alloc_private_aligned(eng->device, esc_bytes);
+    id<MTLBuffer> b_errs  = sik_alloc_shared_prefaulted(eng->device, 16U);
+    if (!b_esc || !b_errs) return false;
+
+    // Pass 2: Blit global offs -> Private, emit sorted escapes, and run MANDATORY GPU Bit-Exact Verification!
+    {
+        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        {
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:b_counts_s sourceOffset:0 toBuffer:b_offs destinationOffset:0 size:static_cast<NSUInteger>(offs_total)];
+            [bl endEncoding];
+        }
+        {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:eng->pso_f16c12_write_esc];
+            for (size_t ji = 0U; ji < jobs.size(); ++ji) {
+                if (job_esc_cnt[ji] == 0U) continue;
+                const auto& jb = jobs[ji];
+                SikF16C12PackParamsHost pp{jb.rows, jb.cols, jb.src_row_stride, jb.src_col_off};
+                [enc setBuffer:jb.src_buf offset:static_cast<NSUInteger>(jb.src_byte_off) atIndex:0];
+                [enc setBuffer:b_offs offset:static_cast<NSUInteger>(jb.offs_off) atIndex:1];
+                [enc setBuffer:b_esc offset:0 atIndex:2];
+                [enc setBytes:&pp length:sizeof(pp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((jb.rows + 3U) / 4U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            [enc setComputePipelineState:eng->pso_f16c12_verify_mb256];
+            for (const auto& jb : jobs) {
+                SikF16C12PackParamsHost pp{jb.rows, jb.cols, jb.src_row_stride, jb.src_col_off};
+                [enc setBuffer:jb.src_buf offset:static_cast<NSUInteger>(jb.src_byte_off) atIndex:0];
+                [enc setBuffer:b_packed offset:static_cast<NSUInteger>(jb.packed_off) atIndex:1];
+                [enc setBuffer:b_offs offset:static_cast<NSUInteger>(jb.offs_off) atIndex:2];
+                [enc setBuffer:b_esc offset:0 atIndex:3];
+                [enc setBuffer:b_errs offset:0 atIndex:4];
+                [enc setBytes:&pp length:sizeof(pp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((jb.rows + 7U) / 8U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            [enc endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) return false;
+    }
+
+    const uint32_t gpu_errs = *reinterpret_cast<const uint32_t*>([b_errs contents]);
+    if (gpu_errs != 0U) {
+        std::fprintf(stderr, "[strata_inkling2_gpu] F16C12 GPU round-trip bit-exact gate FAILED (%u bit errors) — disabling codec\n", gpu_errs);
+        return false;
+    }
+
+    for (const auto& jb : jobs) {
+        jb.dst_slice->packed_off = jb.packed_off;
+        jb.dst_slice->offs_off   = jb.offs_off;
+        jb.dst_slice->rows       = jb.rows;
+        jb.dst_slice->cols       = jb.cols;
+        jb.dst_slice->ready      = 1U;
+    }
+
+    for (uint32_t ip = 0U; ip < cfg.num_phys_layers; ++ip) {
+        const StrataInkling2LayerDesc& ld = eng->hdr.layers[ip];
+        auto& fl = eng->f16c12_layers[ip];
+        const uint32_t n_proj = (ld.is_local_swa != 0U) ? 6U : 8U;
+        bool a_ok = true;
+        for (uint32_t j = 0U; j < n_proj; ++j) a_ok &= (fl.attn[j].ready != 0U);
+        fl.attn_ready = a_ok;
+    }
+    if (!eng->dflash2_enabled && eng->hdr.mtp.enabled != 0U) {
+        for (uint32_t l = 0U; l < eng->hdr.mtp.num_layers && l < STRATA_INKLING2_MAX_MTP_LAYERS; ++l) {
+            auto& fml = eng->f16c12_mtp_layers[l];
+            fml.qkv_ready    = (fml.q_proj.ready && fml.k_proj.ready && fml.v_proj.ready);
+            fml.kv_ctx_ready = (fml.k_proj_ctx.ready && fml.v_proj_ctx.ready);
+            fml.ffn_ready    = (fml.gate_proj.ready && fml.up_proj.ready);
+        }
+    }
+
+    eng->b_f16c12_packed       = b_packed;
+    eng->b_f16c12_offs         = b_offs;
+    eng->b_f16c12_esc          = b_esc;
+    eng->f16c12_bytes          = [b_packed length] + [b_offs length] + [b_esc length];
+    eng->f16c12_esc_total      = total_esc;
+    eng->f16c12_ready          = true;
+
+    if (eng->residency_set) {
+        [eng->residency_set addAllocation:eng->b_f16c12_packed];
+        [eng->residency_set addAllocation:eng->b_f16c12_offs];
+        [eng->residency_set addAllocation:eng->b_f16c12_esc];
+        [eng->residency_set commit];
+    }
+
+    const char* verb = std::getenv("STRATA_F16C12_VERBOSE");
+    if (verb && verb[0] != '\0' && verb[0] != '0') {
+        std::fprintf(stderr,
+                     "[strata_inkling2_gpu] F16C12 lossless codec READY: %zu tensors, %.1f MiB private arena, %llu escapes, 0 bit errors verified on GPU\n",
+                     jobs.size(), static_cast<double>(eng->f16c12_bytes) / (1024.0 * 1024.0),
+                     static_cast<unsigned long long>(total_esc));
+    }
+    return true;
+}
+/* END P2-BF16-CODEC */
+
 // Shared Steps 1-4 of 3-Layer DSpark Block-8 MTP Draft (produces `norm_f32[0..7]`, `f_rnn`, `base_logits[0..eff_k-1]`)
 void sik_encode_mtp_dspark_backbone(
     id<MTLComputeCommandEncoder> enc,
@@ -8570,7 +10483,23 @@ void sik_encode_mtp_dspark_backbone(
                 (ml.q_proj.dtype == STRATA_INKLING2_DTYPE_F16) &&
                 (ml.k_proj.dtype == STRATA_INKLING2_DTYPE_F16) &&
                 (ml.v_proj.dtype == STRATA_INKLING2_DTYPE_F16);
-            if (pure_f16_mtp_qkv) {
+            if (pure_f16_mtp_qkv && eng->f16c12_ready && eng->f16c12_mtp_layers[l].qkv_ready) { /* P2-BF16-CODEC */
+                const auto& fml = eng->f16c12_mtp_layers[l];
+                qp.w_off[0] = fml.q_proj.packed_off; qp.s_off[0] = fml.q_proj.offs_off;
+                qp.w_off[1] = fml.k_proj.packed_off; qp.s_off[1] = fml.k_proj.offs_off;
+                qp.w_off[2] = fml.v_proj.packed_off; qp.s_off[2] = fml.v_proj.offs_off;
+                [enc setComputePipelineState:eng->pso_mtp_qkv_f16c12_m[row_m - 1U]];
+                [enc setBuffer:eng->b_f16c12_packed offset:0 atIndex:0];
+                [enc setBuffer:eng->b_f16c12_offs offset:0 atIndex:1];
+                [enc setBuffer:eng->b_f16c12_esc offset:0 atIndex:2];
+                [enc setBuffer:eng->b_mtp_norm_f16 offset:0 atIndex:3];
+                [enc setBuffer:eng->b_q_raw offset:0 atIndex:4];
+                [enc setBuffer:eng->b_k_raw offset:0 atIndex:5];
+                [enc setBuffer:eng->b_mtp_draft_v offset:0 atIndex:6];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((tot_rows + 7U) / 8U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (pure_f16_mtp_qkv) {
                 /* P1-HEAD-MTP: Pure-F16 Zero-Spill 16-lane/row uint4 QKV (L0-L1 M=8, L2 trim Q=1..eff_k!) */
                 [enc setComputePipelineState:eng->pso_mtp_qkv_f16_m[row_m - 1U]];
                 [enc setBuffer:eng->b_uma offset:0 atIndex:0];
@@ -8677,6 +10606,19 @@ void sik_encode_mtp_dspark_backbone(
             [enc setBytes:&gp length:sizeof(gp) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake((ml.o_proj.shape0 + 7U) / 8U, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (eng->f16c12_ready && eng->f16c12_mtp_layers[l].o_proj.ready && row_m <= kMaxSpecBatch) { /* P2-BF16-CODEC */
+            const auto& co = eng->f16c12_mtp_layers[l].o_proj;
+            SikGemvBatchParamsHost gp{row_m, ml.o_proj.shape0, ml.o_proj.shape1, kOutF32, 0.0f, 0U, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_f16c12_gemv_m[row_m - 1U]];
+            [enc setBuffer:eng->b_f16c12_packed offset:static_cast<NSUInteger>(co.packed_off) atIndex:0];
+            [enc setBuffer:eng->b_f16c12_offs offset:static_cast<NSUInteger>(co.offs_off) atIndex:1];
+            [enc setBuffer:eng->b_f16c12_esc offset:0 atIndex:2];
+            [enc setBuffer:eng->b_attn_gated_f16 offset:q_f16_off atIndex:3];
+            [enc setBuffer:eng->b_attn_gated_f16 offset:0 atIndex:4];
+            [enc setBuffer:eng->b_wo_out_f32 offset:d_f32_off atIndex:5];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((ml.o_proj.shape0 + 3U) / 4U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         } else {
             sik_encode_dense_linear(enc, eng, ml.o_proj, eng->b_attn_gated_f16, q_f16_off,
                                     nil, 0, eng->b_wo_out_f32, d_f32_off, row_m, row_m, kOutF32, true);
@@ -8711,7 +10653,22 @@ void sik_encode_mtp_dspark_backbone(
                 (ml.gate_proj.dtype == STRATA_INKLING2_DTYPE_F16) &&
                 (ml.up_proj.dtype   == STRATA_INKLING2_DTYPE_F16) &&
                 (row_m >= 1U && row_m <= kMaxSpecBatch);
-            if (pure_f16_ffn) {
+            if (pure_f16_ffn && eng->f16c12_ready && eng->f16c12_mtp_layers[l].ffn_ready) { /* P2-BF16-CODEC */
+                const auto& fml = eng->f16c12_mtp_layers[l];
+                sp.wg_off   = fml.gate_proj.packed_off;
+                sp.wg_s_off = fml.gate_proj.offs_off;
+                sp.wu_off   = fml.up_proj.packed_off;
+                sp.wu_s_off = fml.up_proj.offs_off;
+                [enc setComputePipelineState:eng->pso_mtp_gate_up_silu_f16c12_m[row_m - 1U]];
+                [enc setBuffer:eng->b_f16c12_packed offset:0 atIndex:0];
+                [enc setBuffer:eng->b_f16c12_offs offset:0 atIndex:1];
+                [enc setBuffer:eng->b_f16c12_esc offset:0 atIndex:2];
+                [enc setBuffer:eng->b_mtp_norm_f16 offset:d_f16_off atIndex:3];
+                [enc setBuffer:eng->b_mtp_ffn_mid_f16 offset:mi_f16_off atIndex:4];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((mtp.intermediate_size + 7U) / 8U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (pure_f16_ffn) {
                 /* P1-HEAD-MTP: Pure-F16 Zero-Spill Sequential-Gate-Then-Up Fused SwiGLU (8 rows/TG, uint4!) */
                 [enc setComputePipelineState:eng->pso_mtp_gate_up_silu_f16_m[row_m - 1U]];
                 [enc setBuffer:eng->b_uma offset:0 atIndex:0];
@@ -8757,6 +10714,19 @@ void sik_encode_mtp_dspark_backbone(
             [enc setBytes:&gp length:sizeof(gp) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake((ml.down_proj.shape0 + 7U) / 8U, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (eng->f16c12_ready && eng->f16c12_mtp_layers[l].down_proj.ready && row_m <= kMaxSpecBatch) { /* P2-BF16-CODEC */
+            const auto& cd = eng->f16c12_mtp_layers[l].down_proj;
+            SikGemvBatchParamsHost gp{row_m, ml.down_proj.shape0, ml.down_proj.shape1, kOutF32, 0.0f, 0U, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_f16c12_gemv_m[row_m - 1U]];
+            [enc setBuffer:eng->b_f16c12_packed offset:static_cast<NSUInteger>(cd.packed_off) atIndex:0];
+            [enc setBuffer:eng->b_f16c12_offs offset:static_cast<NSUInteger>(cd.offs_off) atIndex:1];
+            [enc setBuffer:eng->b_f16c12_esc offset:0 atIndex:2];
+            [enc setBuffer:eng->b_mtp_ffn_mid_f16 offset:mi_f16_off atIndex:3];
+            [enc setBuffer:eng->b_mtp_ffn_mid_f16 offset:0 atIndex:4];
+            [enc setBuffer:eng->b_wo_out_f32 offset:d_f32_off atIndex:5];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((ml.down_proj.shape0 + 3U) / 4U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         } else {
             sik_encode_dense_linear(enc, eng, ml.down_proj, eng->b_mtp_ffn_mid_f16, mi_f16_off,
                                     nil, 0, eng->b_wo_out_f32, d_f32_off, row_m, row_m, kOutF32, true);
@@ -8804,15 +10774,30 @@ void sik_encode_mtp_dspark_backbone(
         /* P1-HEAD-MTP */
         sik_mtp_short_encode_pending_tail(enc, eng);
         const uint32_t V_short = eng->mtp_short_count;
-        SikGemvBatchParamsHost gp{eff_k, V_short, D, kOutF32, 0.0f, 0U, 0U, 0U};
-        [enc setComputePipelineState:eng->pso_f16_gemv_m[eff_k - 1U]];
-        [enc setBuffer:eng->b_mtp_short_unembed_f16 offset:0 atIndex:0];
-        [enc setBuffer:eng->b_mtp_norm_f16 offset:static_cast<NSUInteger>(D * sizeof(uint16_t)) atIndex:1];
-        [enc setBuffer:eng->b_mtp_norm_f16 offset:0 atIndex:2];
-        [enc setBuffer:eng->b_mtp_base_logits offset:0 atIndex:3];
-        [enc setBytes:&gp length:sizeof(gp) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((V_short + 7U) / 8U, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (eng->f16c12_ready && eng->f16c12_mtp_short_unembed.ready) { /* P2-BF16-CODEC */
+            const auto& cs = eng->f16c12_mtp_short_unembed;
+            SikGemvBatchParamsHost gp{eff_k, V_short, D, kOutF32, 0.0f, eng->mtp_short_base_count, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_f16c12_mtp_short_unembed_m[eff_k - 1U]];
+            [enc setBuffer:eng->b_f16c12_packed offset:static_cast<NSUInteger>(cs.packed_off) atIndex:0];
+            [enc setBuffer:eng->b_f16c12_offs offset:static_cast<NSUInteger>(cs.offs_off) atIndex:1];
+            [enc setBuffer:eng->b_f16c12_esc offset:0 atIndex:2];
+            [enc setBuffer:eng->b_mtp_short_unembed_f16 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_mtp_norm_f16 offset:static_cast<NSUInteger>(D * sizeof(uint16_t)) atIndex:4];
+            [enc setBuffer:eng->b_mtp_base_logits offset:0 atIndex:5];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((V_short + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            SikGemvBatchParamsHost gp{eff_k, V_short, D, kOutF32, 0.0f, 0U, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_f16_gemv_m[eff_k - 1U]];
+            [enc setBuffer:eng->b_mtp_short_unembed_f16 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_mtp_norm_f16 offset:static_cast<NSUInteger>(D * sizeof(uint16_t)) atIndex:1];
+            [enc setBuffer:eng->b_mtp_norm_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_mtp_base_logits offset:0 atIndex:3];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((V_short + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
     } else {
         const StrataInkling2TensorSlice& unemb_sl = use_frspec ? mtp.frspec.unembed_q4a : eng->hdr.unembed;
         if (unemb_sl.dtype == STRATA_INKLING2_DTYPE_Q4_A && eff_k > 0U && eff_k <= kMaxSpecBatch) {
@@ -9004,7 +10989,10 @@ void sik_encode_mtp_draft_tree(
     uint32_t                            cur_pos,
     uint32_t                            eff_k,
     bool                                use_frspec,
-    const StrataInkling2SamplingParams* sampling
+    const StrataInkling2SamplingParams* sampling,
+    float                               eco_sib_min = 0.0f,         /* P2-MTL4-SAM */
+    uint32_t                            sam_hint_tok = 0xFFFFFFFFU, /* P2-MTL4-SAM */
+    float                               sam_hint_prior = 0.0f       /* P2-MTL4-SAM */
 ) {
     const StrataInkling2MtpDesc& mtp = eng->hdr.mtp;
     const uint32_t D      = eng->cfg.hidden_size;
@@ -9106,7 +11094,16 @@ void sik_encode_mtp_draft_tree(
             sp.top_p         = 1.0f;
             sp.use_token_map = 1U;
             sp.compute_pmax  = 1U;
-            [enc setComputePipelineState:eng->pso_tree_expand_top4];
+            /* P2-MTL4-SAM: Pack calibrated EcoTree floor + Tier-2 SAM root candidate into pad0/pad1 */
+            const uint32_t eco_q16 = (eco_sib_min > 0.0f)
+                ? static_cast<uint32_t>(std::clamp<float>(eco_sib_min * 65535.0f + 0.5f, 1.0f, 65535.0f)) : 0U;
+            const uint32_t sam_q16 = (step == 0U && sam_hint_tok != 0xFFFFFFFFU && sam_hint_prior > 0.0f)
+                ? static_cast<uint32_t>(std::clamp<float>(sam_hint_prior * 65535.0f + 0.5f, 1.0f, 65535.0f)) : 0U;
+            sp.pad0 = (sam_q16 > 0U) ? (sam_hint_tok + 1U) : 0U;
+            sp.pad1 = (eco_q16 << 16U) | sam_q16;
+            id<MTLComputePipelineState> expand_pso = (eng->pso_tree_expand_top4_ecotree != nil)
+                ? eng->pso_tree_expand_top4_ecotree : eng->pso_tree_expand_top4;
+            [enc setComputePipelineState:expand_pso];
             [enc setBuffer:eng->b_sample_stage_v offset:0 atIndex:0];
             [enc setBuffer:eng->b_sample_stage_i offset:0 atIndex:1];
             [enc setBuffer:eng->b_sample_stage_lse offset:0 atIndex:2];
@@ -9169,7 +11166,16 @@ void sik_encode_mtp_draft_tree(
                 [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:eng->pso_tree_expand_top4];
+                /* P2-MTL4-SAM: Pack calibrated EcoTree floor + Tier-2 SAM root candidate into pad0/pad1 */
+                const uint32_t eco_q16 = (eco_sib_min > 0.0f)
+                    ? static_cast<uint32_t>(std::clamp<float>(eco_sib_min * 65535.0f + 0.5f, 1.0f, 65535.0f)) : 0U;
+                const uint32_t sam_q16 = (step == 0U && sam_hint_tok != 0xFFFFFFFFU && sam_hint_prior > 0.0f)
+                    ? static_cast<uint32_t>(std::clamp<float>(sam_hint_prior * 65535.0f + 0.5f, 1.0f, 65535.0f)) : 0U;
+                sp.pad0 = (sam_q16 > 0U) ? (sam_hint_tok + 1U) : 0U;
+                sp.pad1 = (eco_q16 << 16U) | sam_q16;
+                id<MTLComputePipelineState> expand_pso = (eng->pso_tree_expand_top4_ecotree != nil)
+                    ? eng->pso_tree_expand_top4_ecotree : eng->pso_tree_expand_top4;
+                [enc setComputePipelineState:expand_pso];
                 [enc setBuffer:eng->b_sample_stage_v offset:0 atIndex:0];
                 [enc setBuffer:eng->b_sample_stage_i offset:0 atIndex:1];
                 [enc setBuffer:eng->b_sample_stage_lse offset:0 atIndex:2];
@@ -9228,10 +11234,23 @@ inline void sik_reset_spec_ctl(StrataInkling2GpuEngine* eng) {
     eng->ema_geom_den        = 4.00;
     eng->ema_geom_p          = 0.50;
     const double base_k0     = (eng->ema_ver_ms[0] > 0.5) ? eng->ema_ver_ms[0] : 14.1;
-    const double init_lam    = 1.15 / base_k0;
+    const double init_lam    = (eng->f16c12_ready ? 1.05 : 1.15) / base_k0; /* P2-INTEGRATOR: calibrated Phase 2+3 prior lambda */
     eng->ema_lam_ms          = 120.0; /* P1-FP16-CTL: prior mass prevents step-1 lambda spike */
     eng->ema_lam_toks        = 120.0 * init_lam; /* P1-FP16-CTL */
     eng->ema_lambda_tps      = init_lam; /* P1-FP16-CTL */
+    /* P2-MTL4-SAM: Reset online MoE-VCAP overlap controller priors cleanly per generation */
+    eng->vcap_beta_lin       = 0.54;
+    eng->vcap_beta_tree      = 0.40;
+    const double w1          = (static_cast<double>(eng->vcap_nv4_visits) +
+                                eng->vcap_mx8_weight * static_cast<double>(eng->vcap_mx8_visits)) *
+                               static_cast<double>(std::max<uint32_t>(1U, eng->cfg.num_experts_per_tok));
+    const double moe_m1_est  = std::max(0.8, (eng->f16c12_ready ? 0.35 : 0.32) * base_k0); /* P2-INTEGRATOR */
+    eng->vcap_c_exp_ms       = std::clamp<double>(moe_m1_est / std::max(w1, 1.0), 0.003, 0.020);
+    eng->vcap_t_fixed_ms     = std::max(1.0, base_k0 - eng->vcap_c_exp_ms * w1);
+    eng->vcap_uobs_steps     = 0ULL;
+    eng->vcap_uobs_avg_sum   = 0.0;
+    eng->vcap_rowskip_hits   = 0ULL;
+    eng->vcap_rowskip_saved  = 0ULL;
 }
 
 void sik_seed_adaptive_k_model(StrataInkling2GpuEngine* eng) {
@@ -9243,23 +11262,59 @@ void sik_seed_adaptive_k_model(StrataInkling2GpuEngine* eng) {
     // Note: M=1 with Bitplane Exact Q8_0 LM Head runs at ~8.20 ms (vs ~8.60 ms full Q8_0), so M=1 -> M=2 has a +3.5 ms step!
     const double k0_fast_ms = (eng->bitplane_head_enabled && eng->bp_ready) ? 8.20 : 8.60;
     const double fast_curve[8] = {k0_fast_ms, 11.70, 13.40, 15.15, 16.95, 18.70, 20.65, 22.85};
-    /* P1-HEAD-MTP + P1-FP16-CTL: Calibrated stock FP16 verify/draft seed curves (exact 16-bit head + unlocked FP16 loop/Wo/Attn)! */
+    /* P2-INTEGRATOR: Live M5 Max Phase 2+3 compressed verify curves (F16C12 + NVFP4-sc5/UE8M0-3b + 8-SG PreA/M + NAX BP16 + MTL4) */
+    const double fp16_p2_bp_curve[8]   = {10.35, 13.10, 14.80, 16.50, 18.10, 19.60, 21.15, 22.50};
+    const double fp16_p2_base_curve[8] = {11.40, 14.20, 15.95, 17.65, 19.25, 20.80, 22.35, 23.70};
+    /* P1-HEAD-MTP + P1-FP16-CTL: Uncompressed FP16 fallback curves (when STRATA_NO_DENSE_CODEC=1) */
     const double fp16_bp_curve[8]   = {12.7, 15.1, 17.2, 19.3, 21.4, 23.5, 25.6, 27.8};
     const double fp16_base_curve[8] = {13.9, 16.4, 18.6, 20.8, 22.9, 25.0, 27.1, 29.2};
+    const bool   use_p2_curve       = eng->f16c12_ready;
     const double* curve = is_fast
         ? fast_curve
-        : ((eng->bitplane_head_enabled && eng->bp_f16_ready) ? fp16_bp_curve : fp16_base_curve);
+        : ((eng->bitplane_head_enabled && eng->bp_f16_ready)
+            ? (use_p2_curve ? fp16_p2_bp_curve : fp16_bp_curve)
+            : (use_p2_curve ? fp16_p2_base_curve : fp16_base_curve));
     for (uint32_t m = 0U; m < kMaxSpecBatch; ++m) {
         eng->ema_ver_ms[m] = curve[m];
     }
     const bool is_q4_mtp = (eng->hdr.mtp.enabled != 0U &&
                             eng->hdr.mtp.layers[0].q_proj.dtype == STRATA_INKLING2_DTYPE_Q4_A);
     eng->ema_draft_ms = (eng->hdr.mtp.frspec.enabled != 0U)
-        ? (is_q4_mtp ? 0.90 : 1.45)
-        : (eng->mtp_short_ready ? 1.65 : 4.15);
+        ? (is_q4_mtp ? 0.90 : (eng->f16c12_ready ? 1.15 : 1.45))
+        : (eng->mtp_short_ready ? (eng->f16c12_ready ? 1.30 : 1.65) : 4.15); /* P2-INTEGRATOR */
     eng->ema_cal_num  = 4.80;
     eng->ema_cal_den  = 5.00;
     eng->ema_acc_cal  = 0.96;
+    /* P2-MTL4-SAM + P2-MOE-CODECS: Derive exact NVFP4 vs MXFP8 visit counts & compressed expert DRAM weight */
+    uint32_t nv4_v = 0U, mx8_v = 0U;
+    double nv4_b = 0.0, mx8_b = 0.0;
+    const uint32_t n_vis = eng->cfg.num_logical_layers;
+    const uint64_t E_cnt = std::max<uint32_t>(1U, eng->cfg.num_experts);
+    const uint64_t inter = eng->cfg.intermediate_size;
+    const uint64_t D_hid = eng->cfg.hidden_size;
+    for (uint32_t il = 0U; il < n_vis; ++il) {
+        const uint32_t ip = eng->cfg.logical_to_phys[il];
+        const StrataInkling2LayerDesc& ld = eng->hdr.layers[ip];
+        const bool is_nv4_l = (ld.expert_dtype == STRATA_INKLING2_DTYPE_NVFP4);
+        const double w_bytes = static_cast<double>(
+            ld.experts_w13.weight_bytes + ld.experts_w2.weight_bytes) / static_cast<double>(E_cnt);
+        const double s_bytes = eng->p2_moe_dec_ready
+            ? (is_nv4_l
+                ? static_cast<double>(inter * 48ULL * sizeof(uint32_t) + (D_hid / 2ULL) * 32ULL * sizeof(uint32_t))
+                : static_cast<double>((2ULL * inter) * 8ULL * sizeof(uint32_t) + D_hid * 4ULL * sizeof(uint32_t)))
+            : (static_cast<double>(ld.experts_w13.scales_bytes + ld.experts_w2.scales_bytes) / static_cast<double>(E_cnt));
+        const double eb = w_bytes + s_bytes;
+        if (is_nv4_l) {
+            ++nv4_v;
+            if (nv4_b == 0.0) nv4_b = eb;
+        } else {
+            ++mx8_v;
+            if (mx8_b == 0.0) mx8_b = eb;
+        }
+    }
+    eng->vcap_nv4_visits = nv4_v;
+    eng->vcap_mx8_visits = mx8_v;
+    eng->vcap_mx8_weight = (nv4_b > 0.0 && mx8_b > 0.0) ? std::clamp<double>(mx8_b / nv4_b, 0.5, 4.0) : 1.8559;
     sik_reset_spec_ctl(eng);
 }
 
@@ -10284,6 +12339,35 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
         if (no_ngram && no_ngram[0] != '\0' && no_ngram[0] != '0') {
             eng->ngram_draft_enabled = false;
         }
+        /* P2-MTL4-SAM: SAM, MoE-VCAP, RowSkip, MTL4 & diagnostic env knobs */
+        eng->sam_enabled       = true;
+        eng->vcap_moe_enabled  = true;
+        eng->vcap_rowskip_mode = 0U; // Default 0 (ablate dead-tail T_skip=0.08 via STRATA_ROWSKIP=1!)
+        eng->mtl4_enabled      = true;
+        eng->mtl4_split_2cb    = true;
+        if (const char* e = std::getenv("STRATA_NO_SAM"); e && e[0] != '\0' && e[0] != '0') {
+            eng->sam_enabled = false;
+        }
+        if (const char* e = std::getenv("STRATA_SAM_MIN_LEN"); e && e[0] != '\0') {
+            const int v = std::atoi(e);
+            if (v >= 3 && v <= 16) eng->sam_min_bypass_len = static_cast<uint32_t>(v);
+        }
+        if (const char* e = std::getenv("STRATA_NO_VCAP"); e && e[0] != '\0' && e[0] != '0') {
+            eng->vcap_moe_enabled = false;
+        }
+        if (const char* e = std::getenv("STRATA_ROWSKIP"); e && e[0] != '\0') {
+            const int v = std::atoi(e);
+            if (v >= 0 && v <= 2) eng->vcap_rowskip_mode = static_cast<uint32_t>(v);
+        }
+        if (const char* e = std::getenv("STRATA_NO_MTL4"); e && e[0] != '\0' && e[0] != '0') {
+            eng->mtl4_enabled = false;
+        }
+        if (const char* e = std::getenv("STRATA_MTL4_SPLIT"); e && e[0] != '\0') {
+            eng->mtl4_split_2cb = (e[0] != '0');
+        }
+        if (const char* e = std::getenv("STRATA_VCAP_DEBUG"); e && e[0] != '\0' && e[0] != '0') {
+            eng->vcap_debug = true;
+        }
         const char* prof_env = std::getenv("STRATA_PROFILE_INKLING2");
         if (prof_env && prof_env[0] != '\0' && prof_env[0] != '0') {
             eng->prof_enabled = true;
@@ -10316,6 +12400,11 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
         const char* no_perm_env = std::getenv("STRATA_NO_REGNAX_PERM");
         if (no_perm_env && no_perm_env[0] != '\0' && no_perm_env[0] != '0') {
             eng->regnax_perm_disabled = true;
+        }
+        /* P2-MOE-CODECS */
+        const char* no_moe_codec_env = std::getenv("STRATA_NO_MOE_CODEC");
+        if (no_moe_codec_env && no_moe_codec_env[0] != '\0' && no_moe_codec_env[0] != '0') {
+            eng->p2_moe_codec_disabled = true;
         }
         /* P1-HEAD-MTP */
         eng->bitplane_head_enabled = (eng->hdr.unembed.dtype == STRATA_INKLING2_DTYPE_Q8_0 ||
@@ -10354,6 +12443,11 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
         const char* no_mtp_env = std::getenv("STRATA_INKLING2_NO_MTP");
         if (no_mtp_env && no_mtp_env[0] != '\0' && no_mtp_env[0] != '0') {
             eng->mtp_prefill_enabled = false;
+        }
+        /* P2-BF16-CODEC */
+        const char* no_dense_codec_env = std::getenv("STRATA_NO_DENSE_CODEC");
+        if (no_dense_codec_env && no_dense_codec_env[0] != '\0' && no_dense_codec_env[0] != '0') {
+            eng->f16c12_disabled = true;
         }
 
         const uint32_t req_seq = (max_seq_len > 0U)
@@ -10568,7 +12662,23 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
             req_pso_m(eng->pso_moe_nvfp4_w2_b[bi],  @"sik_moe_grouped_w2_nvfp4",  moe_b_vals[bi]);
             req_pso_m(eng->pso_moe_mxfp8_w13_b[bi], @"sik_moe_grouped_w13_mxfp8", moe_b_vals[bi]);
             req_pso_m(eng->pso_moe_mxfp8_w2_b[bi],  @"sik_moe_grouped_w2_mxfp8",  moe_b_vals[bi]);
+            /* P2-MOE-CODECS */ req_pso_m(eng->pso_p2_moe_nvfp4_sc5_w13_b[bi], @"sik_p2_moe_grouped_w13_nvfp4_sc5", moe_b_vals[bi]);
+            /* P2-MOE-CODECS */ req_pso_m(eng->pso_p2_moe_nvfp4_sc5_w2_b[bi],  @"sik_p2_moe_grouped_w2_nvfp4_sc5",  moe_b_vals[bi]);
+            /* P2-MOE-CODECS */ req_pso_m(eng->pso_p2_moe_mxfp8_ue3_w13_b[bi], @"sik_p2_moe_grouped_w13_mxfp8_ue3", moe_b_vals[bi]);
+            /* P2-MOE-CODECS */ req_pso_m(eng->pso_p2_moe_mxfp8_ue3_w2_b[bi],  @"sik_p2_moe_grouped_w2_mxfp8_ue3",  moe_b_vals[bi]);
         }
+        /* P2-MOE-CODECS */ req_pso(eng->pso_p2_encode_dec_nvfp4_sc5_w13,          @"sik_p2_encode_dec_nvfp4_sc5_w13");
+        /* P2-MOE-CODECS */ req_pso(eng->pso_p2_verify_dec_nvfp4_sc5_w13,          @"sik_p2_verify_dec_nvfp4_sc5_w13");
+        /* P2-MOE-CODECS */ req_pso(eng->pso_p2_encode_dec_nvfp4_sc5_w2,           @"sik_p2_encode_dec_nvfp4_sc5_w2");
+        /* P2-MOE-CODECS */ req_pso(eng->pso_p2_verify_dec_nvfp4_sc5_w2,           @"sik_p2_verify_dec_nvfp4_sc5_w2");
+        /* P2-MOE-CODECS */ req_pso(eng->pso_p2_encode_dec_mxfp8_ue3_w13,          @"sik_p2_encode_dec_mxfp8_ue3_w13");
+        /* P2-MOE-CODECS */ req_pso(eng->pso_p2_verify_dec_mxfp8_ue3_w13,          @"sik_p2_verify_dec_mxfp8_ue3_w13");
+        /* P2-MOE-CODECS */ req_pso(eng->pso_p2_encode_dec_mxfp8_ue3_w2,           @"sik_p2_encode_dec_mxfp8_ue3_w2");
+        /* P2-MOE-CODECS */ req_pso(eng->pso_p2_verify_dec_mxfp8_ue3_w2,           @"sik_p2_verify_dec_mxfp8_ue3_w2");
+        /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_w13_nvfp4_sc5_m1_topk,         @"sik_p2_moe_w13_nvfp4_sc5_m1_topk");
+        /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_w2_nvfp4_sc5_m1_fused_sconv,   @"sik_p2_moe_w2_nvfp4_sc5_m1_fused_sconv");
+        /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_w13_mxfp8_ue3_m1_topk,         @"sik_p2_moe_w13_mxfp8_ue3_m1_topk");
+        /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_w2_mxfp8_ue3_m1_fused_sconv,   @"sik_p2_moe_w2_mxfp8_ue3_m1_fused_sconv");
         if (eng->has_nax) {
             req_pso(eng->pso_moe_router_f32_prefill_nax,      @"sik_moe_router_f32_prefill_nax");
             /* P1-REGNAX */ req_pso(eng->pso_moe_router_topk_f32_prefill_nax,   @"sik_moe_router_topk_f32_prefill_nax");
@@ -10607,6 +12717,31 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
             /* P1-REGNAX */ req_pso(eng->pso_moe_prefill_mxfp8_reg_nax_w2_m32,  @"sik_moe_prefill_mxfp8_reg_nax_w2_m32");
             /* P1-REGNAX */ req_pso(eng->pso_moe_prefill_mxfp8_reg_nax_w2_m64,  @"sik_moe_prefill_mxfp8_reg_nax_w2_m64");
             /* P1-REGNAX */ req_pso(eng->pso_moe_prefill_mxfp8_reg_nax_w2_m128, @"sik_moe_prefill_mxfp8_reg_nax_w2_m128");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_perm_nvfp4_sc5,                     @"sik_p2_perm_nvfp4_sc5");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_verify_perm_nvfp4_sc5,              @"sik_p2_verify_perm_nvfp4_sc5");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_perm_mxfp8_ue3,                     @"sik_p2_perm_mxfp8_ue3");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_verify_perm_mxfp8_ue3,              @"sik_p2_verify_perm_mxfp8_ue3");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_bin_tokens_cap64,               @"sik_p2_moe_bin_tokens_cap64");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_nvfp4_sc5_w13_m16,      @"sik_p2_moe_prefill_nvfp4_sc5_w13_m16");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_nvfp4_sc5_w13_m32,      @"sik_p2_moe_prefill_nvfp4_sc5_w13_m32");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_nvfp4_sc5_w13_m48,      @"sik_p2_moe_prefill_nvfp4_sc5_w13_m48");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_nvfp4_sc5_w13_m64,      @"sik_p2_moe_prefill_nvfp4_sc5_w13_m64");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_nvfp4_sc5_w13_m128,     @"sik_p2_moe_prefill_nvfp4_sc5_w13_m128");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_nvfp4_sc5_w2_m16,       @"sik_p2_moe_prefill_nvfp4_sc5_w2_m16");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_nvfp4_sc5_w2_m32,       @"sik_p2_moe_prefill_nvfp4_sc5_w2_m32");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_nvfp4_sc5_w2_m48,       @"sik_p2_moe_prefill_nvfp4_sc5_w2_m48");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_nvfp4_sc5_w2_m64,       @"sik_p2_moe_prefill_nvfp4_sc5_w2_m64");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_nvfp4_sc5_w2_m128,      @"sik_p2_moe_prefill_nvfp4_sc5_w2_m128");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_mxfp8_ue3_w13_m16,      @"sik_p2_moe_prefill_mxfp8_ue3_w13_m16");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_mxfp8_ue3_w13_m32,      @"sik_p2_moe_prefill_mxfp8_ue3_w13_m32");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_mxfp8_ue3_w13_m48,      @"sik_p2_moe_prefill_mxfp8_ue3_w13_m48");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_mxfp8_ue3_w13_m64,      @"sik_p2_moe_prefill_mxfp8_ue3_w13_m64");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_mxfp8_ue3_w13_m128,     @"sik_p2_moe_prefill_mxfp8_ue3_w13_m128");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_mxfp8_ue3_w2_m16,       @"sik_p2_moe_prefill_mxfp8_ue3_w2_m16");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_mxfp8_ue3_w2_m32,       @"sik_p2_moe_prefill_mxfp8_ue3_w2_m32");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_mxfp8_ue3_w2_m48,       @"sik_p2_moe_prefill_mxfp8_ue3_w2_m48");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_mxfp8_ue3_w2_m64,       @"sik_p2_moe_prefill_mxfp8_ue3_w2_m64");
+            /* P2-MOE-CODECS */ req_pso(eng->pso_p2_moe_prefill_mxfp8_ue3_w2_m128,      @"sik_p2_moe_prefill_mxfp8_ue3_w2_m128");
             req_pso(eng->pso_moe_prefill_nvfp4_w13_m8_swapab, @"sik_moe_prefill_w13_nvfp4_nax_m8_swapab");
             req_pso(eng->pso_moe_prefill_nvfp4_w2_m8_swapab,  @"sik_moe_prefill_w2_nvfp4_nax_m8_swapab");
             req_pso(eng->pso_moe_prefill_mxfp8_w13_m8_swapab, @"sik_moe_prefill_w13_mxfp8_nax_m8_swapab");
@@ -10715,6 +12850,36 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
         req_pso(eng->pso_bp16_stage3_exact_f16,        @"sik_bp16_stage3_exact_f16");
         req_pso(eng->pso_bp16_cand_sample_greedy,      @"sik_bp16_cand_sample_greedy");
         req_pso(eng->pso_bp16_cand_sample_stoch_s1,    @"sik_bp16_cand_sample_stoch_s1");
+        /* P2-PREFILL-HEAD */
+        req_pso(eng->pso_bp16_stage15_seed_1024,            @"sik_bp16_stage15_seed_1024");
+        req_pso(eng->pso_bp16_filter_compact_v2,            @"sik_bp16_filter_compact_v2");
+        req_pso(eng->pso_bp16_stage2_lo4_v2,                @"sik_bp16_stage2_lo4_v2");
+        req_pso(eng->pso_rmsnorm3_1pass_256,                @"sik_rmsnorm3_1pass_256");
+        req_pso(eng->pso_rmsnorm1_1pass_256,                @"sik_rmsnorm1_1pass_256");
+        req_pso(eng->pso_cross_pass_hoist_scores_256,       @"sik_cross_pass_hoist_scores_256");
+        req_pso(eng->pso_cross_pass_hoist_softmax_exact,    @"sik_cross_pass_hoist_softmax_exact");
+        req_pso(eng->pso_prefill_pre_attn_mix_prep_256,     @"sik_prefill_pre_attn_mix_prep_256");
+        req_pso(eng->pso_prefill_pre_moe_prep1_256,         @"sik_prefill_pre_moe_prep1_256");
+        req_pso(eng->pso_attn_res_f32blk_f16_256,           @"sik_attn_res_f32blk_f16_256");
+        req_pso(eng->pso_cross_pass_batch12_256,            @"sik_cross_pass_batch12_256");
+        req_pso(eng->pso_attn_sconv_qkvr_prep_prefill_tiled16, @"sik_attn_sconv_qkvr_prep_prefill_tiled16");
+        req_pso(eng->pso_f16_small_n_prefill_m4r8,          @"sik_f16_small_n_prefill_m4r8");
+        req_pso(eng->pso_sconv_static_prefill_f4,           @"sik_sconv_static_prefill_f4");
+        for (uint32_t m = 1U; m <= 6U; ++m) {
+            req_pso_m(eng->pso_loop_prep_down_f16_exact_m[m - 1U],      @"sik_loop_prep_down_f16_exact_256",    m);
+        }
+        for (uint32_t m = 1U; m <= kMaxSpecBatch; ++m) {
+            req_pso_m(eng->pso_loop_ctrl_down_splitbuf_tg128_m[m - 1U], @"sik_loop_ctrl_down_splitbuf_tg128", m);
+            req_pso_m(eng->pso_loop_ctrl_apply3_f16_v2_m[m - 1U],       @"sik_loop_ctrl_apply3_f16_v2",       m);
+            req_pso_m(eng->pso_loop_ctrl_apply_f16_v2_m[m - 1U],        @"sik_loop_ctrl_apply_f16_v2",        m);
+        }
+        if (eng->has_nax) {
+            req_pso(eng->pso_bp16_build_index_nax,            @"sik_bp16_build_index_nax");
+            req_pso(eng->pso_bp16_stage1_hi4_nax,             @"sik_bp16_stage1_hi4_nax");
+            req_pso(eng->pso_loop_ctrl_down_nax_f16_m32_n64,  @"sik_loop_ctrl_down_nax_f16_m32_n64");
+            req_pso(eng->pso_loop_ctrl_down_nax_f16_m16_n64,  @"sik_loop_ctrl_down_nax_f16_m16_n64");
+            req_pso(eng->pso_loop_ctrl_apply_nax_f16_m64_f4,  @"sik_loop_ctrl_apply_nax_f16_m64_f4");
+        }
         req_pso(eng->pso_mtp_w1_row_normsq_f16,        @"sik_mtp_w1_row_normsq_f16");
         req_pso(eng->pso_mtp_short_gather_unembed_f16, @"sik_mtp_short_gather_unembed_f16");
         req_pso(eng->pso_mtp_short_append_tail_f16,    @"sik_mtp_short_append_tail_f16");
@@ -10834,6 +12999,27 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
         req_pso(eng->pso_greedy_commit_kv,                   @"sik_greedy_commit_kv");                   /* P1-FP16-CTL */
         req_pso(eng->pso_greedy_commit_taps,                 @"sik_greedy_commit_taps");                 /* P1-FP16-CTL */
         req_pso(eng->pso_greedy_commit_sconv,                @"sik_greedy_commit_sconv");                /* P1-FP16-CTL */
+        /* P2-MTL4-SAM: Live U_obs MoE-VCAP binner, EcoTree + SAM injection, GPU RowSkip & Resolver */
+        req_pso(eng->pso_moe_topk_bin_small_vcap,            @"sik_moe_topk_bin_small_vcap");            /* P2-MTL4-SAM */
+        req_pso(eng->pso_tree_expand_top4_ecotree,           @"sik_tree_expand_top4_ecotree");           /* P2-MTL4-SAM */
+        req_pso(eng->pso_spec_dinkelbach_rowskip,            @"sik_spec_dinkelbach_rowskip");            /* P2-MTL4-SAM */
+        req_pso(eng->pso_greedy_commit_resolve_vcap,         @"sik_greedy_commit_resolve_vcap");         /* P2-MTL4-SAM */
+
+        /* P2-BF16-CODEC */
+        req_pso(eng->pso_f16c12_pack_count_mb256,            @"sik_f16c12_pack_count_mb256");
+        req_pso(eng->pso_f16c12_write_esc,                   @"sik_f16c12_write_esc");
+        req_pso(eng->pso_f16c12_verify_mb256,                @"sik_f16c12_verify_mb256");
+        for (uint32_t m = 1U; m <= kMaxSpecBatch; ++m) {
+            req_pso_m(eng->pso_f16c12_gemv_m[m - 1U],                             @"sik_f16c12_gemv_batch",                    m);
+            req_pso_m(eng->pso_f16c12_mtp_short_unembed_m[m - 1U],                @"sik_f16c12_mtp_short_unembed",             m);
+            req_pso_m(eng->pso_attn_qgrs_f16c12_m[m - 1U],                        @"sik_gemv_attn_qgrs_f16c12",                m);
+            req_pso_m(eng->pso_f16c12_wo_sconv_m[m - 1U],                         @"sik_f16c12_gemv_wo_sconv",                 m);
+            req_pso_m(eng->pso_f16c12_wo_sconv_tree_m[m - 1U],                    @"sik_f16c12_gemv_wo_sconv_tree",            m);
+            req_pso_m(eng->pso_mtp_qkv_f16c12_m[m - 1U],                          @"sik_mtp_qkv_f16c12",                       m);
+            req_pso_m(eng->pso_mtp_kv_ctx_f16c12_m[m - 1U],                       @"sik_mtp_kv_ctx_f16c12",                    m);
+            req_pso_m(eng->pso_mtp_gate_up_silu_f16c12_m[m - 1U],                 @"sik_mtp_gate_up_silu_f16c12",              m);
+        }
+        /* END P2-BF16-CODEC */
 
         StrataMetalPsoCache* pso_cache = strata_metal_cache_open_with_opts(
             dev, lib, "inkling2", msl_src.data(), msl_src.size(), opts);
@@ -11017,7 +13203,8 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
             const uint32_t kj = (j == 0U) ? max_in_k : D;
             const uint32_t ngrp_j = (kj + 63U) / 64U;
             const uint32_t ngrp_j_pad = (ngrp_j + 63U) & ~63U;
-            alloc_ok &= alloc_priv(eng->b_in_f16[j],      chunk_d_f16);
+            /* P2-PREFILL-HEAD: +8*D rows padding on b_in_f16[0] for zero-branch NAX BM=8 LM Head */
+            alloc_ok &= alloc_priv(eng->b_in_f16[j],      chunk_d_f16 + ((j == 0U) ? (8ULL * D * sizeof(uint16_t)) : 0ULL));
             alloc_ok &= alloc_priv(eng->b_in_i8[j],       static_cast<size_t>(kMaxPrefillChunk) * kj * sizeof(int8_t));
             alloc_ok &= alloc_priv(eng->b_in_xsc[j],      static_cast<size_t>(kMaxPrefillChunk) * ngrp_j * sizeof(float));
             alloc_ok &= alloc_priv(eng->b_in_xsum_f16[j], static_cast<size_t>(kMaxPrefillChunk) * ngrp_j_pad * sizeof(uint16_t));
@@ -11036,7 +13223,7 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
         alloc_ok &= alloc_priv(eng->b_msg_bank12,     12ULL * 4ULL * kMaxSpecBatch * D * sizeof(float));
         alloc_ok &= alloc_priv(eng->b_msg_norm12_f16, 12ULL * 4ULL * kMaxSpecBatch * D * sizeof(uint16_t));
         alloc_ok &= alloc_priv(eng->b_ctrl_h_msg12,   12ULL * 4ULL * kMaxSpecBatch * cfg.loop_gate_rank * sizeof(float));
-        alloc_ok &= alloc_priv(eng->b_tree_commit,    64ULL); /* P1-FP16-CTL */
+        alloc_ok &= alloc_sh(eng->b_tree_commit,    64ULL); /* P1-FP16-CTL + P2-MTL4-SAM: 64B shared host acceptance + U_obs packet */
         alloc_ok &= alloc_priv(eng->b_x_f32,        chunk_d_f32);
 
         alloc_ok &= alloc_priv(eng->b_q_raw,          static_cast<size_t>(kMaxPrefillChunk) * q_dim * sizeof(float));
@@ -11200,6 +13387,8 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
         eng->spin_fence_seq   = 0ULL;
         const char* no_spin_env = std::getenv("STRATA_DISABLE_SPIN_FENCE");
         eng->spin_fence_disabled = (no_spin_env && no_spin_env[0] != '\0' && no_spin_env[0] != '0');
+        /* P2-MTL4-SAM: Allocate 512 KiB shared constant bump buffer for native Metal 4 ArgumentTable */
+        alloc_ok &= alloc_sh(eng->b_mtl4_bump, 512ULL * 1024ULL);
 
         // 2-Stage Bitplane Exact Q8_0 & Adaptive 2/3-Stage Exact F16 LM Head Buffers
         const bool can_init_bp_q8  = (eng->hdr.unembed.dtype == STRATA_INKLING2_DTYPE_Q8_0 &&
@@ -11218,15 +13407,25 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
             alloc_ok &= alloc_priv(eng->b_bp_cand_logits, 32768ULL * sizeof(float));
             alloc_ok &= alloc_sh(eng->b_bp_meta,          sizeof(SikBpMetaHost));
         } else if (can_init_bp_f16) {
-            alloc_ok &= alloc_priv(eng->b_bp_hi4,         static_cast<size_t>(V) * (D >> 1U));
+            /* P2-PREFILL-HEAD */
+            const bool   bp16_use_nax = (eng->has_nax && eng->pso_bp16_build_index_nax != nil &&
+                                         eng->pso_bp16_stage1_hi4_nax != nil && V <= 262144U);
+            const size_t v_pad32      = (static_cast<size_t>(V) + 31ULL) & ~31ULL;
+            const size_t hi4_bytes    = bp16_use_nax
+                ? ((v_pad32 >> 5U) * static_cast<size_t>(D >> 6U) * 68ULL * 16ULL)
+                : (static_cast<size_t>(V) * (D >> 1U));
+            const size_t rn4_rows     = bp16_use_nax ? v_pad32 : static_cast<size_t>(V);
+            const size_t ub_rows      = bp16_use_nax ? v_pad32 : static_cast<size_t>(V);
+            const size_t s1_blks_cap  = bp16_use_nax ? 1024ULL : 512ULL;
+            alloc_ok &= alloc_priv(eng->b_bp_hi4,         hi4_bytes);
             alloc_ok &= alloc_priv(eng->b_bp16_lo4,       static_cast<size_t>(V) * (D >> 1U));
             alloc_ok &= alloc_priv(eng->b_bp16_scales,    static_cast<size_t>(V) * (D >> 6U) * sizeof(uint16_t));
-            alloc_ok &= alloc_priv(eng->b_bp_rnorm4,      static_cast<size_t>(V) * 4U * sizeof(uint16_t));
+            alloc_ok &= alloc_priv(eng->b_bp_rnorm4,      rn4_rows * 4U * sizeof(uint16_t));
             alloc_ok &= alloc_priv(eng->b_bp16_rnorm8,    static_cast<size_t>(V) * 4U * sizeof(uint16_t));
-            alloc_ok &= alloc_priv(eng->b_bp16_ub_est,    static_cast<size_t>(kMaxSpecBatch) * V * 2U * sizeof(uint16_t));
+            alloc_ok &= alloc_priv(eng->b_bp16_ub_est,    static_cast<size_t>(kMaxSpecBatch) * ub_rows * 2U * sizeof(uint16_t));
             alloc_ok &= alloc_priv(eng->b_bp_xprep,       static_cast<size_t>(kMaxSpecBatch) * 256ULL * sizeof(float));
-            alloc_ok &= alloc_priv(eng->b_bp_stage_v,     static_cast<size_t>(kMaxSpecBatch) * 512ULL * sizeof(float));
-            alloc_ok &= alloc_priv(eng->b_bp_stage_i,     static_cast<size_t>(kMaxSpecBatch) * 512ULL * sizeof(uint32_t));
+            alloc_ok &= alloc_priv(eng->b_bp_stage_v,     static_cast<size_t>(kMaxSpecBatch) * s1_blks_cap * sizeof(float));
+            alloc_ok &= alloc_priv(eng->b_bp_stage_i,     static_cast<size_t>(kMaxSpecBatch) * s1_blks_cap * sizeof(uint32_t));
             alloc_ok &= alloc_priv(eng->b_bp_cand_ids,    static_cast<size_t>(kMaxSpecBatch) * kBp16MaxCand1 * sizeof(uint32_t));
             alloc_ok &= alloc_priv(eng->b_bp16_cand2_ids, static_cast<size_t>(kMaxSpecBatch) * kBp16MaxCand2 * sizeof(uint32_t));
             alloc_ok &= alloc_priv(eng->b_bp_cand_logits, static_cast<size_t>(kMaxSpecBatch) * kBp16MaxCand2 * sizeof(float));
@@ -11285,16 +13484,73 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
                 if (ds_bufs[i]) [res_bufs addObject:ds_bufs[i]];
             }
         }
-        /* P1-REGNAX */
-        // T1.1-PERM: Allocate Zero-Bloat NAX Lane-Permuted MoE Prefill Buffers (gated by >=48 GiB working set!)
+        /* P1-REGNAX / P2-MOE-CODECS */
+        // Allocate Interleaved `NVFP4-sc5` + `MXFP8+UE8M0-3b` Prefill Buffers IN PLACE of Phase 1 Perm (-470 MiB saved!)
+        // plus Compact Decode Scale Codec Buffers (`+864 MiB` total -> net +0.39 GiB on v1, -0.15 GiB on -fast!)
+        const uint64_t dev_wss = static_cast<uint64_t>([dev recommendedMaxWorkingSetSize]);
+        const bool can_init_p2_prefill =
+            (eng->has_nax && !eng->regnax_moe_disabled && !eng->regnax_perm_disabled && !eng->p2_moe_codec_disabled &&
+             eng->pso_p2_perm_nvfp4_sc5 != nil && eng->pso_p2_perm_mxfp8_ue3 != nil &&
+             eng->pso_p2_moe_bin_tokens_cap64 != nil &&
+             (D % 384U) == 0U && (inter % 384U) == 0U && (D % 288U) == 0U && (inter % 288U) == 0U &&
+             E <= 128U && top_k == 8U &&
+             cfg.num_phys_layers <= STRATA_INKLING2_MAX_PHYS_LAYERS &&
+             dev_wss >= (48ULL << 30));
+        const bool can_init_p2_dec =
+            (!eng->p2_moe_codec_disabled &&
+             eng->pso_p2_encode_dec_nvfp4_sc5_w13 != nil && eng->pso_p2_encode_dec_nvfp4_sc5_w2 != nil &&
+             eng->pso_p2_encode_dec_mxfp8_ue3_w13 != nil && eng->pso_p2_encode_dec_mxfp8_ue3_w2 != nil &&
+             D == 2304U && inter == 1152U && E <= 128U && top_k == 8U &&
+             cfg.num_phys_layers <= STRATA_INKLING2_MAX_PHYS_LAYERS &&
+             dev_wss >= (24ULL << 30));
         const bool can_init_regnax_perm =
-            (eng->has_nax && !eng->regnax_moe_disabled && !eng->regnax_perm_disabled &&
+            (!can_init_p2_prefill &&
+             eng->has_nax && !eng->regnax_moe_disabled && !eng->regnax_perm_disabled &&
              eng->pso_regnax_perm_nvfp4 != nil && eng->pso_regnax_perm_mxfp8 != nil &&
              (D % 128U) == 0U && (inter % 64U) == 0U && E <= 128U && top_k == 8U &&
              cfg.num_phys_layers <= STRATA_INKLING2_MAX_PHYS_LAYERS &&
-             static_cast<uint64_t>([dev recommendedMaxWorkingSetSize]) >= (48ULL << 30));
+             dev_wss >= (48ULL << 30));
+        bool p2_prefill_alloc_ok = false;
+        bool p2_dec_alloc_ok     = false;
         bool regnax_perm_alloc_ok = false;
-        if (can_init_regnax_perm) {
+        if (can_init_p2_prefill) {
+            /* P2-MOE-CODECS */
+            p2_prefill_alloc_ok = true;
+            uint64_t perm_bytes = 0ULL;
+            NSMutableArray<id<MTLBuffer>>* perm_bufs = [NSMutableArray arrayWithCapacity:cfg.num_phys_layers * 2U];
+            for (uint32_t il = 0U; il < cfg.num_phys_layers; ++il) {
+                const bool l_nv4 = (eng->hdr.layers[il].expert_dtype == STRATA_INKLING2_DTYPE_NVFP4);
+                uint64_t sz_w13 = 0ULL, sz_w2 = 0ULL;
+                if (l_nv4) {
+                    sz_w13 = static_cast<uint64_t>(E) * ((2ULL * inter) / 32ULL) * (D / 384ULL) * 416ULL * 16ULL;
+                    sz_w2  = static_cast<uint64_t>(E) * (D / 32ULL) * (inter / 384ULL) * 416ULL * 16ULL;
+                } else {
+                    sz_w13 = static_cast<uint64_t>(E) * ((2ULL * inter) / 32ULL) * (D / 288ULL) * 584ULL * 16ULL;
+                    sz_w2  = static_cast<uint64_t>(E) * (D / 32ULL) * (inter / 288ULL) * 584ULL * 16ULL;
+                }
+                id<MTLBuffer> b13 = [dev newBufferWithLength:static_cast<NSUInteger>(sz_w13) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> b2  = [dev newBufferWithLength:static_cast<NSUInteger>(sz_w2)  options:MTLResourceStorageModePrivate];
+                if (b13 == nil || b2 == nil) {
+                    p2_prefill_alloc_ok = false;
+                    break;
+                }
+                eng->b_regnax_perm_w13[il] = b13;
+                eng->b_regnax_perm_w2[il]  = b2;
+                [perm_bufs addObject:b13];
+                [perm_bufs addObject:b2];
+                perm_bytes += sz_w13 + sz_w2;
+            }
+            if (p2_prefill_alloc_ok) {
+                eng->regnax_perm_layers = cfg.num_phys_layers;
+                eng->regnax_perm_bytes  = perm_bytes;
+                for (id<MTLBuffer> pb in perm_bufs) [res_bufs addObject:pb];
+            } else {
+                for (uint32_t il = 0U; il < cfg.num_phys_layers; ++il) {
+                    eng->b_regnax_perm_w13[il] = nil;
+                    eng->b_regnax_perm_w2[il]  = nil;
+                }
+            }
+        } else if (can_init_regnax_perm) {
             regnax_perm_alloc_ok = true;
             uint64_t perm_bytes = 0ULL;
             NSMutableArray<id<MTLBuffer>>* perm_bufs = [NSMutableArray arrayWithCapacity:cfg.num_phys_layers * 2U];
@@ -11333,11 +13589,263 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
                 }
             }
         }
+        if (can_init_p2_dec) {
+            /* P2-MOE-CODECS */
+            p2_dec_alloc_ok = true;
+            uint64_t dec_bytes = 0ULL;
+            NSMutableArray<id<MTLBuffer>>* dec_bufs = [NSMutableArray arrayWithCapacity:cfg.num_phys_layers * 2U];
+            for (uint32_t il = 0U; il < cfg.num_phys_layers; ++il) {
+                const bool l_nv4 = (eng->hdr.layers[il].expert_dtype == STRATA_INKLING2_DTYPE_NVFP4);
+                const uint64_t sz_w13 = l_nv4
+                    ? (static_cast<uint64_t>(E) * inter * 48ULL * sizeof(uint32_t))
+                    : (static_cast<uint64_t>(E) * (2ULL * inter) * 8ULL * sizeof(uint32_t));
+                const uint64_t sz_w2  = l_nv4
+                    ? (static_cast<uint64_t>(E) * (D / 2ULL) * 32ULL * sizeof(uint32_t))
+                    : (static_cast<uint64_t>(E) * D * 4ULL * sizeof(uint32_t));
+                id<MTLBuffer> b13 = [dev newBufferWithLength:static_cast<NSUInteger>(sz_w13) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> b2  = [dev newBufferWithLength:static_cast<NSUInteger>(sz_w2)  options:MTLResourceStorageModePrivate];
+                if (b13 == nil || b2 == nil) {
+                    p2_dec_alloc_ok = false;
+                    break;
+                }
+                eng->b_p2_dec_sc_w13[il] = b13;
+                eng->b_p2_dec_sc_w2[il]  = b2;
+                [dec_bufs addObject:b13];
+                [dec_bufs addObject:b2];
+                dec_bytes += sz_w13 + sz_w2;
+            }
+            if (p2_dec_alloc_ok) {
+                eng->p2_moe_dec_layers = cfg.num_phys_layers;
+                eng->p2_moe_dec_bytes  = dec_bytes;
+                for (id<MTLBuffer> db in dec_bufs) [res_bufs addObject:db];
+            } else {
+                for (uint32_t il = 0U; il < cfg.num_phys_layers; ++il) {
+                    eng->b_p2_dec_sc_w13[il] = nil;
+                    eng->b_p2_dec_sc_w2[il]  = nil;
+                }
+            }
+        }
 
         eng->residency_set   = sik_create_residency_set(dev, queue, res_bufs);
 
+        /* P2-MTL4-SAM: Initialize Native Metal 4 (`MTL4CommandQueue` + `MTL4ArgumentTable` + `MTL4CommandAllocator`) */
+        if (eng->mtl4_enabled && eng->residency_set != nil && eng->b_mtl4_bump != nil) {
+            if (@available(macOS 26.0, *)) {
+                id<MTL4CommandQueue>     q4 = [dev newMTL4CommandQueue];
+                id<MTL4CommandAllocator> a0 = [dev newCommandAllocator];
+                id<MTL4CommandAllocator> a1 = [dev newCommandAllocator];
+                id<MTL4CommandBuffer>    c0 = [dev newCommandBuffer];
+                id<MTL4CommandBuffer>    c1 = [dev newCommandBuffer];
+                MTL4ArgumentTableDescriptor* adesc = [[MTL4ArgumentTableDescriptor alloc] init];
+                adesc.maxBufferBindCount = 24U;
+                adesc.initializeBindings = NO;
+                NSError* aerr = nil;
+                id<MTL4ArgumentTable> arg = [dev newArgumentTableWithDescriptor:adesc error:&aerr];
+                if (q4 && a0 && a1 && c0 && c1 && arg) {
+                    [q4 addResidencySet:eng->residency_set];
+                    SikMtl4ComputeAdapter* ad = [[SikMtl4ComputeAdapter alloc] init];
+                    [ad attachArgTable:arg
+                               bumpCpu:reinterpret_cast<uint8_t*>([eng->b_mtl4_bump contents])
+                               bumpGpu:static_cast<uint64_t>([eng->b_mtl4_bump gpuAddress])];
+                    eng->mtl4_queue    = q4;
+                    eng->mtl4_alloc[0] = a0;
+                    eng->mtl4_alloc[1] = a1;
+                    eng->mtl4_cb[0]    = c0;
+                    eng->mtl4_cb[1]    = c1;
+                    eng->mtl4_arg      = arg;
+                    eng->mtl4_adapter  = ad;
+                    eng->mtl4_ready    = true;
+                }
+            }
+        }
+
+        /* P2-MOE-CODECS */
+        // One-time GPU packing + MANDATORY round-trip bit-exactness verification (`bad_cnt == 0`) across ALL layers!
+        if (p2_prefill_alloc_ok || p2_dec_alloc_ok) {
+            id<MTLBuffer> b_bad = [dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            uint32_t* bad_ptr   = reinterpret_cast<uint32_t*>([b_bad contents]);
+            if (bad_ptr) *bad_ptr = 0U;
+            id<MTLCommandBuffer>         cb_p2  = [eng->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc_p2 = [cb_p2 computeCommandEncoder];
+            for (uint32_t il = 0U; il < cfg.num_phys_layers; ++il) {
+                const StrataInkling2LayerDesc& pld = eng->hdr.layers[il];
+                const bool l_nv4 = (pld.expert_dtype == STRATA_INKLING2_DTYPE_NVFP4);
+                if (p2_prefill_alloc_ok) {
+                    if (l_nv4) {
+                        SikRegnaxPermParamsHost pp13{E, 2U * inter, D, 1U};
+                        [enc_p2 setComputePipelineState:eng->pso_p2_perm_nvfp4_sc5];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w13.weight_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w13.scales_off) atIndex:1];
+                        [enc_p2 setBuffer:eng->b_regnax_perm_w13[il] offset:0 atIndex:2];
+                        [enc_p2 setBytes:&pp13 length:sizeof(pp13) atIndex:3];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((D / 384U) + 3U) / 4U, (2U * inter) / 32U, E)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc_p2 setComputePipelineState:eng->pso_p2_verify_perm_nvfp4_sc5];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w13.weight_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w13.scales_off) atIndex:1];
+                        [enc_p2 setBuffer:eng->b_regnax_perm_w13[il] offset:0 atIndex:2];
+                        [enc_p2 setBuffer:b_bad offset:0 atIndex:3];
+                        [enc_p2 setBytes:&pp13 length:sizeof(pp13) atIndex:4];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((D / 384U) + 3U) / 4U, (2U * inter) / 32U, E)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        SikRegnaxPermParamsHost pp2{E, D, inter, 0U};
+                        [enc_p2 setComputePipelineState:eng->pso_p2_perm_nvfp4_sc5];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w2.weight_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w2.scales_off) atIndex:1];
+                        [enc_p2 setBuffer:eng->b_regnax_perm_w2[il] offset:0 atIndex:2];
+                        [enc_p2 setBytes:&pp2 length:sizeof(pp2) atIndex:3];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((inter / 384U) + 3U) / 4U, D / 32U, E)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc_p2 setComputePipelineState:eng->pso_p2_verify_perm_nvfp4_sc5];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w2.weight_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w2.scales_off) atIndex:1];
+                        [enc_p2 setBuffer:eng->b_regnax_perm_w2[il] offset:0 atIndex:2];
+                        [enc_p2 setBuffer:b_bad offset:0 atIndex:3];
+                        [enc_p2 setBytes:&pp2 length:sizeof(pp2) atIndex:4];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((inter / 384U) + 3U) / 4U, D / 32U, E)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        SikRegnaxPermParamsHost pp13{E, 2U * inter, D, 1U};
+                        [enc_p2 setComputePipelineState:eng->pso_p2_perm_mxfp8_ue3];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w13.weight_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w13.scales_off) atIndex:1];
+                        [enc_p2 setBuffer:eng->b_regnax_perm_w13[il] offset:0 atIndex:2];
+                        [enc_p2 setBytes:&pp13 length:sizeof(pp13) atIndex:3];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((D / 288U) + 3U) / 4U, (2U * inter) / 32U, E)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc_p2 setComputePipelineState:eng->pso_p2_verify_perm_mxfp8_ue3];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w13.weight_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w13.scales_off) atIndex:1];
+                        [enc_p2 setBuffer:eng->b_regnax_perm_w13[il] offset:0 atIndex:2];
+                        [enc_p2 setBuffer:b_bad offset:0 atIndex:3];
+                        [enc_p2 setBytes:&pp13 length:sizeof(pp13) atIndex:4];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((D / 288U) + 3U) / 4U, (2U * inter) / 32U, E)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        SikRegnaxPermParamsHost pp2{E, D, inter, 0U};
+                        [enc_p2 setComputePipelineState:eng->pso_p2_perm_mxfp8_ue3];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w2.weight_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w2.scales_off) atIndex:1];
+                        [enc_p2 setBuffer:eng->b_regnax_perm_w2[il] offset:0 atIndex:2];
+                        [enc_p2 setBytes:&pp2 length:sizeof(pp2) atIndex:3];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((inter / 288U) + 3U) / 4U, D / 32U, E)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc_p2 setComputePipelineState:eng->pso_p2_verify_perm_mxfp8_ue3];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w2.weight_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w2.scales_off) atIndex:1];
+                        [enc_p2 setBuffer:eng->b_regnax_perm_w2[il] offset:0 atIndex:2];
+                        [enc_p2 setBuffer:b_bad offset:0 atIndex:3];
+                        [enc_p2 setBytes:&pp2 length:sizeof(pp2) atIndex:4];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((inter / 288U) + 3U) / 4U, D / 32U, E)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                }
+                if (p2_dec_alloc_ok) {
+                    if (l_nv4) {
+                        SikP2CodecDimParamsHost dp13{E, inter, D, 0U};
+                        [enc_p2 setComputePipelineState:eng->pso_p2_encode_dec_nvfp4_sc5_w13];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w13.scales_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_p2_dec_sc_w13[il] offset:0 atIndex:1];
+                        [enc_p2 setBytes:&dp13 length:sizeof(dp13) atIndex:2];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((inter / 2U) + 3U) / 4U, E, 1)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc_p2 setComputePipelineState:eng->pso_p2_verify_dec_nvfp4_sc5_w13];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w13.scales_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_p2_dec_sc_w13[il] offset:0 atIndex:1];
+                        [enc_p2 setBuffer:b_bad offset:0 atIndex:2];
+                        [enc_p2 setBytes:&dp13 length:sizeof(dp13) atIndex:3];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((inter / 2U) + 3U) / 4U, E, 1)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        SikP2CodecDimParamsHost dp2{E, D, inter, 0U};
+                        [enc_p2 setComputePipelineState:eng->pso_p2_encode_dec_nvfp4_sc5_w2];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w2.scales_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_p2_dec_sc_w2[il] offset:0 atIndex:1];
+                        [enc_p2 setBytes:&dp2 length:sizeof(dp2) atIndex:2];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((D / 2U) + 3U) / 4U, E, 1)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc_p2 setComputePipelineState:eng->pso_p2_verify_dec_nvfp4_sc5_w2];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w2.scales_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_p2_dec_sc_w2[il] offset:0 atIndex:1];
+                        [enc_p2 setBuffer:b_bad offset:0 atIndex:2];
+                        [enc_p2 setBytes:&dp2 length:sizeof(dp2) atIndex:3];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((D / 2U) + 3U) / 4U, E, 1)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        SikP2CodecDimParamsHost dp13{E, 2U * inter, D, 0U};
+                        [enc_p2 setComputePipelineState:eng->pso_p2_encode_dec_mxfp8_ue3_w13];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w13.scales_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_p2_dec_sc_w13[il] offset:0 atIndex:1];
+                        [enc_p2 setBytes:&dp13 length:sizeof(dp13) atIndex:2];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((2U * inter) + 15U) / 16U, E, 1)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc_p2 setComputePipelineState:eng->pso_p2_verify_dec_mxfp8_ue3_w13];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w13.scales_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_p2_dec_sc_w13[il] offset:0 atIndex:1];
+                        [enc_p2 setBuffer:b_bad offset:0 atIndex:2];
+                        [enc_p2 setBytes:&dp13 length:sizeof(dp13) atIndex:3];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake(((2U * inter) + 15U) / 16U, E, 1)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        SikP2CodecDimParamsHost dp2{E, D, inter, 0U};
+                        [enc_p2 setComputePipelineState:eng->pso_p2_encode_dec_mxfp8_ue3_w2];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w2.scales_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_p2_dec_sc_w2[il] offset:0 atIndex:1];
+                        [enc_p2 setBytes:&dp2 length:sizeof(dp2) atIndex:2];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake((D + 31U) / 32U, E, 1)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc_p2 setComputePipelineState:eng->pso_p2_verify_dec_mxfp8_ue3_w2];
+                        [enc_p2 setBuffer:eng->b_uma offset:static_cast<NSUInteger>(pld.experts_w2.scales_off) atIndex:0];
+                        [enc_p2 setBuffer:eng->b_p2_dec_sc_w2[il] offset:0 atIndex:1];
+                        [enc_p2 setBuffer:b_bad offset:0 atIndex:2];
+                        [enc_p2 setBytes:&dp2 length:sizeof(dp2) atIndex:3];
+                        [enc_p2 dispatchThreadgroups:MTLSizeMake((D + 31U) / 32U, E, 1)
+                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                }
+            }
+            [enc_p2 endEncoding];
+            [cb_p2 commit];
+            [cb_p2 waitUntilCompleted];
+            const uint32_t bad_cnt = bad_ptr ? *bad_ptr : 1U;
+            const bool p2_ok = ([cb_p2 status] == MTLCommandBufferStatusCompleted) && (bad_cnt == 0U);
+            if (p2_ok) {
+                eng->p2_moe_prefill_ready = p2_prefill_alloc_ok;
+                eng->p2_moe_dec_ready     = p2_dec_alloc_ok;
+                const char* p2_log = std::getenv("STRATA_P2_MOE_LOG");
+                if (p2_log && p2_log[0] != '\0' && p2_log[0] != '0') {
+                    std::fprintf(stderr,
+                        "[P2-MOE-CODECS] GPU round-trip PASS (bad_cnt=0) across %u layers | prefill_sc5_ue3=%d (%.2f GiB) dec_sc5_ue3=%d (%.2f MiB) | %.1f ms\n",
+                        cfg.num_phys_layers,
+                        eng->p2_moe_prefill_ready ? 1 : 0, double(eng->regnax_perm_bytes) / double(1ULL << 30),
+                        eng->p2_moe_dec_ready ? 1 : 0, double(eng->p2_moe_dec_bytes) / double(1ULL << 20),
+                        ([cb_p2 GPUEndTime] - [cb_p2 GPUStartTime]) * 1000.0);
+                }
+            } else {
+                std::fprintf(stderr, "[P2-MOE-CODECS] ERROR: GPU round-trip FAILED (bad_cnt=%u, status=%ld) — falling back!\n",
+                             bad_cnt, static_cast<long>([cb_p2 status]));
+                for (uint32_t il = 0U; il < cfg.num_phys_layers; ++il) {
+                    eng->b_regnax_perm_w13[il] = nil;
+                    eng->b_regnax_perm_w2[il]  = nil;
+                    eng->b_p2_dec_sc_w13[il]   = nil;
+                    eng->b_p2_dec_sc_w2[il]    = nil;
+                }
+                eng->p2_moe_prefill_ready = false;
+                eng->p2_moe_dec_ready     = false;
+            }
+        }
+
         /* P1-REGNAX */
-        // One-time GPU Zero-Bloat NAX lane-permute for all physical MoE layers (~68 ms total, 0 TTFT penalty!)
+        // One-time GPU Zero-Bloat NAX lane-permute for all physical MoE layers (fallback when STRATA_NO_MOE_CODEC=1)
         if (regnax_perm_alloc_ok) {
             id<MTLCommandBuffer>         cb_rp  = [eng->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc_rp = [cb_rp computeCommandEncoder];
@@ -11417,31 +13925,48 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
                 eng->bitplane_head_enabled = false;
             }
         } else if (can_init_bp_f16) {
-            /* P1-HEAD-MTP */
+            /* P1-HEAD-MTP / P2-PREFILL-HEAD */
+            const bool bp16_use_nax = (eng->has_nax && eng->pso_bp16_build_index_nax != nil &&
+                                       eng->pso_bp16_stage1_hi4_nax != nil && V <= 262144U);
             SikBp16ParamsHost rp{};
             rp.V = V;
             rp.D = D;
             id<MTLCommandBuffer>         cb_bp  = [eng->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc_bp = [cb_bp computeCommandEncoder];
-            [enc_bp setComputePipelineState:eng->pso_bp16_build_index];
-            [enc_bp setBuffer:eng->b_uma offset:static_cast<NSUInteger>(eng->hdr.unembed.offset) atIndex:0];
-            [enc_bp setBuffer:eng->b_bp_hi4 offset:0 atIndex:1];
-            [enc_bp setBuffer:eng->b_bp16_lo4 offset:0 atIndex:2];
-            [enc_bp setBuffer:eng->b_bp16_scales offset:0 atIndex:3];
-            [enc_bp setBuffer:eng->b_bp_rnorm4 offset:0 atIndex:4];
-            [enc_bp setBuffer:eng->b_bp16_rnorm8 offset:0 atIndex:5];
-            [enc_bp setBytes:&rp length:sizeof(rp) atIndex:6];
-            [enc_bp dispatchThreadgroups:MTLSizeMake((V + 3U) / 4U, 1, 1)
-                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (bp16_use_nax) {
+                [enc_bp setComputePipelineState:eng->pso_bp16_build_index_nax];
+                [enc_bp setBuffer:eng->b_uma offset:static_cast<NSUInteger>(eng->hdr.unembed.offset) atIndex:0];
+                [enc_bp setBuffer:eng->b_bp_hi4 offset:0 atIndex:1];
+                [enc_bp setBuffer:eng->b_bp16_lo4 offset:0 atIndex:2];
+                [enc_bp setBuffer:eng->b_bp16_scales offset:0 atIndex:3];
+                [enc_bp setBuffer:eng->b_bp_rnorm4 offset:0 atIndex:4];
+                [enc_bp setBuffer:eng->b_bp16_rnorm8 offset:0 atIndex:5];
+                [enc_bp setBytes:&rp length:sizeof(rp) atIndex:6];
+                [enc_bp dispatchThreadgroups:MTLSizeMake((V + 127U) / 128U, 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc_bp setComputePipelineState:eng->pso_bp16_build_index];
+                [enc_bp setBuffer:eng->b_uma offset:static_cast<NSUInteger>(eng->hdr.unembed.offset) atIndex:0];
+                [enc_bp setBuffer:eng->b_bp_hi4 offset:0 atIndex:1];
+                [enc_bp setBuffer:eng->b_bp16_lo4 offset:0 atIndex:2];
+                [enc_bp setBuffer:eng->b_bp16_scales offset:0 atIndex:3];
+                [enc_bp setBuffer:eng->b_bp_rnorm4 offset:0 atIndex:4];
+                [enc_bp setBuffer:eng->b_bp16_rnorm8 offset:0 atIndex:5];
+                [enc_bp setBytes:&rp length:sizeof(rp) atIndex:6];
+                [enc_bp dispatchThreadgroups:MTLSizeMake((V + 3U) / 4U, 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             [enc_bp endEncoding];
             [cb_bp commit];
             [cb_bp waitUntilCompleted];
             if ([cb_bp status] == MTLCommandBufferStatusCompleted) {
-                eng->bp_ready     = true;
-                eng->bp_f16_ready = true;
+                eng->bp_ready         = true;
+                eng->bp_f16_ready     = true;
+                eng->bp_f16_nax_ready = bp16_use_nax;
             } else {
-                eng->bp_ready     = false;
-                eng->bp_f16_ready = false;
+                eng->bp_ready         = false;
+                eng->bp_f16_ready     = false;
+                eng->bp_f16_nax_ready = false;
                 eng->bitplane_head_enabled = false;
             }
         }
@@ -11450,6 +13975,9 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
         if (can_init_mtp_short) {
             (void)sik_init_mtp_dyn_shortlist(eng);
         }
+
+        /* P2-BF16-CODEC: Pack Lossless `F16C12` Dense & Track-A MTP Weights + Mandatory GPU Bit-Exact Gate (~25 ms!) */
+        (void)sik_init_f16c12_codec(eng);
 
         // Seed Bayes Adaptive-K Verify/Draft Timing Model
         sik_seed_adaptive_k_model(eng);
@@ -11475,8 +14003,44 @@ StrataInkling2GpuEngine* strata_inkling2_gpu_create_v2(
 
 void strata_inkling2_gpu_destroy(StrataInkling2GpuEngine* eng) {
     if (!eng) return;
+    /* P2-MTL4-SAM: Optional diagnostic summary (only printed when STRATA_VCAP_DEBUG=1) */
+    if (eng->vcap_debug && eng->counters.spec_verify_steps > 0ULL) {
+        const double uavg = (eng->vcap_uobs_steps > 0ULL)
+            ? (eng->vcap_uobs_avg_sum / static_cast<double>(eng->vcap_uobs_steps)) : 0.0;
+        const auto* sl = eng->bound_slot ? eng->bound_slot : eng->default_slot;
+        std::fprintf(stderr,
+            "[P2-MTL4-SAM] steps=%llu sam_bypass=%llu (acc=%llu/%llu) sam_inj=%llu | "
+            "uobs_avg=%.2f (%llu st) beta_lin=%.3f beta_tree=%.3f rho_sib=%.3f c_exp=%.4fms | "
+            "rowskip=%llu (saved=%llu rows)\n",
+            static_cast<unsigned long long>(eng->counters.spec_verify_steps),
+            static_cast<unsigned long long>(sl ? sl->sam_bypass_hits : 0ULL),
+            static_cast<unsigned long long>(sl ? sl->sam_bypass_acc : 0ULL),
+            static_cast<unsigned long long>(sl ? sl->sam_bypass_draft : 0ULL),
+            static_cast<unsigned long long>(sl ? sl->sam_tree_injects : 0ULL),
+            uavg, static_cast<unsigned long long>(eng->vcap_uobs_steps),
+            eng->vcap_beta_lin, eng->vcap_beta_tree, sik_vcap_rho_sib(eng), eng->vcap_c_exp_ms,
+            static_cast<unsigned long long>(eng->vcap_rowskip_hits),
+            static_cast<unsigned long long>(eng->vcap_rowskip_saved));
+    }
     @autoreleasepool {
         sik_drain_pending_fix(eng);
+        /* P2-MTL4-SAM: Detach residency set from native MTL4 queue before releasing */
+        if (@available(macOS 26.0, *)) {
+            if (eng->mtl4_queue != nil && eng->residency_set != nil) {
+                id<MTL4CommandQueue> q4 = eng->mtl4_queue;
+                [q4 removeResidencySet:eng->residency_set];
+            }
+        }
+        eng->mtl4_ready    = false;
+        eng->mtl4_in_flight = false;
+        eng->mtl4_adapter  = nil;
+        eng->mtl4_arg      = nil;
+        eng->mtl4_cb[0]    = nil;
+        eng->mtl4_cb[1]    = nil;
+        eng->mtl4_alloc[0] = nil;
+        eng->mtl4_alloc[1] = nil;
+        eng->mtl4_queue    = nil;
+        eng->b_mtl4_bump   = nil;
         sik_detach_residency_set(eng->queue, eng->residency_set);
         eng->residency_set     = nil;
         eng->b_alt_wo          = nil;
@@ -11493,14 +14057,27 @@ void strata_inkling2_gpu_destroy(StrataInkling2GpuEngine* eng) {
         eng->f16_kv_q8_cap_keys = 0U;
         eng->b_swa_prefill_k   = nil;
         eng->b_swa_prefill_v   = nil;
-        /* P1-REGNAX */
+        /* P1-REGNAX / P2-MOE-CODECS */
         for (uint32_t il = 0U; il < STRATA_INKLING2_MAX_PHYS_LAYERS; ++il) {
             eng->b_regnax_perm_w13[il] = nil;
             eng->b_regnax_perm_w2[il]  = nil;
+            eng->b_p2_dec_sc_w13[il]   = nil;
+            eng->b_p2_dec_sc_w2[il]    = nil;
         }
-        eng->regnax_perm_ready  = false;
-        eng->regnax_perm_layers = 0U;
-        eng->regnax_perm_bytes  = 0ULL;
+        eng->regnax_perm_ready    = false;
+        eng->regnax_perm_layers   = 0U;
+        eng->regnax_perm_bytes    = 0ULL;
+        eng->p2_moe_prefill_ready = false;
+        eng->p2_moe_dec_ready     = false;
+        eng->p2_moe_dec_layers    = 0U;
+        eng->p2_moe_dec_bytes     = 0ULL;
+        /* P2-BF16-CODEC */
+        eng->b_f16c12_packed       = nil;
+        eng->b_f16c12_offs         = nil;
+        eng->b_f16c12_esc          = nil;
+        eng->f16c12_ready          = false;
+        eng->f16c12_bytes          = 0ULL;
+        eng->f16c12_esc_total      = 0ULL;
         eng->b_bp_hi4          = nil;
         eng->b_bp_rnorm4       = nil;
         eng->b_bp_ub           = nil;
@@ -12417,9 +14994,16 @@ int strata_inkling2_gpu_decode_step(
             std::memset(eng->prof_cnt, 0, sizeof(eng->prof_cnt));
         }
 
-        id<MTLCommandBuffer>         cb       = [eng->queue commandBufferWithUnretainedReferences];
+        const bool use_mtl4_dec = sik_mtl4_can_use(eng); /* P2-MTL4-SAM */
+        eng->mtl4_measure_unprof = (use_mtl4_dec && measure_unprof);
+        eng->mtl4_cb0_sem        = nil;
+        eng->mtl4_cb0_gpu_start  = 0.0;
+        id<MTLCommandBuffer>         cb       = use_mtl4_dec ? nil : [eng->queue commandBufferWithUnretainedReferences];
         id<MTLCommandBuffer>         cb_first = cb;
-        id<MTLComputeCommandEncoder> enc      = eng->prof_use_csb ? sik_prof_new_enc(eng, cb) : [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc      = use_mtl4_dec
+            ? sik_mtl4_begin(eng)
+            : (eng->prof_use_csb ? sik_prof_new_enc(eng, cb) : [cb computeCommandEncoder]);
+        if (!enc) return -1;
 
         // Update MTP / DFlash2 context on the 1st decode step after prefill/reset (supports prefill->1x decode->spec),
         // then skip on continuous K=0 streaming (0.0% overhead on steady-state 64K Q8 KV decode!).
@@ -12519,43 +15103,75 @@ int strata_inkling2_gpu_decode_step(
             }
         }
 
-        const bool use_spin = !eng->prof_active && !eng->spin_fence_disabled;
-        uint64_t fseq = 0ULL;
-        if (use_spin) {
-            fseq = sik_encode_spin_fence(cb, enc, eng, false);
-        } else {
-            [enc endEncoding];
-        }
-        const auto t_enc_done = std::chrono::steady_clock::now();
-        [cb commit];
         bool wait_ok = true;
-        if (use_spin && fseq != 0ULL) {
+        double mtl4_enc_ms  = 0.0;
+        double mtl4_gpu_ms  = 0.0;
+        double mtl4_wall_ms = 0.0;
+        if (use_mtl4_dec) {
+            /* P2-MTL4-SAM: Native Metal 4 commit + MTLSharedEvent spin-fence! */
             const double pre_sleep = (eng->ema_k0_gpu_ms > 5.0) ? (eng->ema_k0_gpu_ms - 4.0) : 0.0;
-            wait_ok = sik_wait_spin_fence(eng, cb, fseq, 5.5, pre_sleep, cb_first, true);
+            auto t_s0_copy = t_step0;
+            wait_ok = sik_mtl4_commit_and_wait(
+                eng, 5.5, pre_sleep, &mtl4_enc_ms, &t_s0_copy,
+                measure_unprof ? &mtl4_gpu_ms : nullptr, &mtl4_wall_ms);
+            const double wall_ms = (mtl4_wall_ms > 0.0)
+                ? mtl4_wall_ms
+                : std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
+            const double gms = (wall_ms - mtl4_enc_ms);
+            if (gms > 1.0 && gms < 200.0) {
+                eng->ema_k0_gpu_ms = (eng->ema_k0_gpu_ms > 0.0)
+                    ? (0.75 * eng->ema_k0_gpu_ms + 0.25 * gms) : gms;
+            }
+            if (measure_unprof) {
+                const double g_show = (mtl4_gpu_ms > 0.0) ? mtl4_gpu_ms : gms;
+                std::fprintf(stderr, "[STRATA_PROFILE_INKLING2] UNPROFILED_1CB_MTL4 (M=1, pos=%u): wall=%.2f ms | gpu=%.2f ms (%.1f tok/s) | enc=%.2f ms | submit+wait=%.2f ms\n",
+                             eng->seq_pos, wall_ms, g_show, (g_show > 0.0) ? (1000.0 / g_show) : 0.0, mtl4_enc_ms, wall_ms - g_show);
+                std::fflush(stderr);
+            }
+            eng->mtl4_measure_unprof = false;
         } else {
-            [cb waitUntilCompleted];
-            wait_ok = ([cb status] != MTLCommandBufferStatusError);
+            eng->mtl4_measure_unprof = false;
+            const bool use_spin = !eng->prof_active && !eng->spin_fence_disabled;
+            uint64_t fseq = 0ULL;
+            if (use_spin) {
+                fseq = sik_encode_spin_fence(cb, enc, eng, false);
+            } else {
+                [enc endEncoding];
+            }
+            const auto t_enc_done = std::chrono::steady_clock::now();
+            [cb commit];
+            if (use_spin && fseq != 0ULL) {
+                const double pre_sleep = (eng->ema_k0_gpu_ms > 5.0) ? (eng->ema_k0_gpu_ms - 4.0) : 0.0;
+                wait_ok = sik_wait_spin_fence(eng, cb, fseq, 5.5, pre_sleep, cb_first, true);
+            } else {
+                [cb waitUntilCompleted];
+                wait_ok = ([cb status] != MTLCommandBufferStatusError);
+            }
+            const auto t_wait_done = std::chrono::steady_clock::now();
+            if (measure_unprof) {
+                // Ensure OS completion timestamps are populated for profiling log (wall_ms already captured spin-fence latency!)
+                [cb waitUntilCompleted];
+                const double enc_ms  = std::chrono::duration<double, std::milli>(t_enc_done - t_step0).count();
+                const double wall_ms = std::chrono::duration<double, std::milli>(t_wait_done - t_step0).count();
+                const double gpu_ms  = ([cb GPUEndTime] - [cb_first GPUStartTime]) * 1000.0;
+                std::fprintf(stderr, "[STRATA_PROFILE_INKLING2] UNPROFILED_1CB (M=1, pos=%u): wall=%.2f ms | gpu=%.2f ms (%.1f tok/s) | enc=%.2f ms | submit+wait=%.2f ms\n",
+                             eng->seq_pos, wall_ms, gpu_ms, (gpu_ms > 0.0) ? (1000.0 / gpu_ms) : 0.0, enc_ms, wall_ms - gpu_ms);
+                std::fflush(stderr);
+            }
+            if (eng->prof_active && eng->prof_use_csb) {
+                sik_prof_resolve_csb(eng, cb, "DECODE_K0", 1U, eng->seq_pos);
+                eng->prof_active  = false;
+                eng->prof_use_csb = false;
+            }
+            if (!wait_ok || [cb_first status] == MTLCommandBufferStatusError || [cb status] == MTLCommandBufferStatusError) {
+                NSError* err = ([cb status] == MTLCommandBufferStatusError) ? [cb error] : [cb_first error];
+                std::fprintf(stderr, "[strata_inkling2_gpu] Decode GPU error: %s\n",
+                             err ? [[err localizedDescription] UTF8String] : "unknown");
+                return -1;
+            }
         }
-        const auto t_wait_done = std::chrono::steady_clock::now();
-        if (measure_unprof) {
-            // Ensure OS completion timestamps are populated for profiling log (wall_ms already captured spin-fence latency!)
-            [cb waitUntilCompleted];
-            const double enc_ms  = std::chrono::duration<double, std::milli>(t_enc_done - t_step0).count();
-            const double wall_ms = std::chrono::duration<double, std::milli>(t_wait_done - t_step0).count();
-            const double gpu_ms  = ([cb GPUEndTime] - [cb_first GPUStartTime]) * 1000.0;
-            std::fprintf(stderr, "[STRATA_PROFILE_INKLING2] UNPROFILED_1CB (M=1, pos=%u): wall=%.2f ms | gpu=%.2f ms (%.1f tok/s) | enc=%.2f ms | submit+wait=%.2f ms\n",
-                         eng->seq_pos, wall_ms, gpu_ms, (gpu_ms > 0.0) ? (1000.0 / gpu_ms) : 0.0, enc_ms, wall_ms - gpu_ms);
-            std::fflush(stderr);
-        }
-        if (eng->prof_active && eng->prof_use_csb) {
-            sik_prof_resolve_csb(eng, cb, "DECODE_K0", 1U, eng->seq_pos);
-            eng->prof_active  = false;
-            eng->prof_use_csb = false;
-        }
-        if (!wait_ok || [cb_first status] == MTLCommandBufferStatusError || [cb status] == MTLCommandBufferStatusError) {
-            NSError* err = ([cb status] == MTLCommandBufferStatusError) ? [cb error] : [cb_first error];
-            std::fprintf(stderr, "[strata_inkling2_gpu] Decode GPU error: %s\n",
-                         err ? [[err localizedDescription] UTF8String] : "unknown");
+        if (!wait_ok) {
+            std::fprintf(stderr, "[strata_inkling2_gpu] Decode MTL4 GPU error\n");
             return -1;
         }
         if (!sik_check_clear_completed_fix(eng)) return -1;
@@ -12655,15 +15271,32 @@ int strata_inkling2_gpu_spec_decode_step(
         const uint32_t D         = eng->cfg.hidden_size;
         const uint32_t V         = eng->cfg.vocab_size_unpadded;
 
-        // 1. Check 0.00 ms Longest-Match-First 5-Gram -> 4-Gram Suffix Drafter (greedy only)
+        // Accurate M=1 K=0 reference time & Dinkelbach shadow price `lambda_hat` (computed BEFORE SAM!) /* P2-MTL4-SAM */
+        uint32_t      k0_bp_probe       = 0U;
+        const bool    k0_uses_bp        = sik_can_use_bitplane(eng, sampling, &k0_bp_probe, nullptr);
+        const double  eff_k0_ms         = std::max(0.5, eng->ema_ver_ms[0] +
+            ((eng->bitplane_head_enabled && eng->bp_ready && !k0_uses_bp) ? (eng->bp_f16_ready ? 1.05 : 0.35) : 0.0));
+        const double  k0_tps_ref        = 1.0 / eff_k0_ms;
+        const double  lambda_hat        = std::max(k0_tps_ref * 0.90,
+            (eng->ema_lambda_tps > 0.0) ? eng->ema_lambda_tps : k0_tps_ref); /* P1-FP16-CTL: Dinkelbach shadow price (tok/ms) */
+        const double  rho_sib           = sik_vcap_rho_sib(eng);                   /* P2-MTL4-SAM */
+        const float   eco_sib_min_f     = static_cast<float>(sik_vcap_eco_sib_min(eng, lambda_hat)); /* P2-MTL4-SAM */
+
+        // 1. Check 0.00 ms Pre-DSpark Super-L2 Suffix Automaton (`SAM`: Tier 1 n>=5 bypass + Tier 2 n=3..4 tree hint!) /* P2-MTL4-SAM */
         const bool in_cooldown = (eng->adaptive_k_enabled &&
                                   eng->spec_state == StrataInkling2GpuEngine::kSpecCooldownK0 &&
                                   eng->spec_cooldown_rem > 0U);
         uint32_t ngram_drafts[STRATA_INKLING2_MAX_SPEC_DRAFT_K] = {};
-        bool     used_ngram = false;
-        uint32_t eff_k      = eff_max_k;
+        bool     used_ngram     = false;
+        uint32_t eff_k          = eff_max_k;
+        uint32_t sam_match_len  = 0U;
+        uint32_t sam_hint_tok   = 0xFFFFFFFFU;
+        float    sam_hint_prior = 0.0f;
         if (is_greedy && eng->ngram_draft_enabled && eng->bound_slot) {
-            const uint32_t nk = sik_ngram_propose(eng->bound_slot, pending_token_id, eff_max_k, ngram_drafts, in_cooldown);
+            const uint32_t nk = eng->sam_enabled
+                ? sik_sam_propose(eng, eng->bound_slot, pending_token_id, eff_max_k, lambda_hat, in_cooldown,
+                                  ngram_drafts, &sam_match_len, &sam_hint_tok, &sam_hint_prior)
+                : sik_ngram_propose(eng->bound_slot, pending_token_id, eff_max_k, ngram_drafts, in_cooldown);
             if (nk > 0U) {
                 used_ngram = true;
                 eff_k      = nk;
@@ -12698,6 +15331,7 @@ int strata_inkling2_gpu_spec_decode_step(
         bool          used_fused_cb     = false;
         bool          used_adaptive_cb  = false;
         bool          used_high_fused   = false;
+        bool          used_rowskip_c    = false; /* P2-MTL4-SAM */
         bool          drafted_tree      = false;
         bool          verify_tree       = false;
         double        measured_draft_ms = 0.0;
@@ -12707,21 +15341,12 @@ int strata_inkling2_gpu_spec_decode_step(
         double        draft_pmax_saved[STRATA_INKLING2_MAX_SPEC_DRAFT_K]{};
         const bool    want_tree         = eng->beam_tree_enabled && !used_ngram && !used_cooldown_k0 &&
                                           (eng->b_tree_meta != nil) && (is_greedy || !eng->adaptive_k_enabled);
-        // Accurate M=1 K=0 reference time for this sampling mode: Bitplane Head speeds up greedy/narrow top-K
-        // by ~0.35 ms, while wide stochastic sampling (`top_k > 4`) runs full Q8_0 unembed (~+0.35 ms).
-        uint32_t      k0_bp_probe       = 0U;
-        const bool    k0_uses_bp        = sik_can_use_bitplane(eng, sampling, &k0_bp_probe, nullptr);
-        const double  eff_k0_ms         = std::max(0.5, eng->ema_ver_ms[0] +
-            ((eng->bitplane_head_enabled && eng->bp_ready && !k0_uses_bp) ? (eng->bp_f16_ready ? 1.05 : 0.35) : 0.0));
         /* P1-HEAD-MTP: Enable Multi-Row Draft-Seeded Exact 16-Bit LM Head for M=2..8 greedy verify! */
         eng->bp_multirow_handled_M = 0U;
         eng->bp_multirow_mask_tool = (sampling != nullptr && sampling->mask_tool_invoke_tokens);
         eng->bp_multirow_eligible  = (eng->bitplane_head_enabled && eng->bp_f16_ready &&
                                       eng->hdr.unembed.dtype == STRATA_INKLING2_DTYPE_F16 &&
                                       is_greedy && !sik_penalties_active(sampling));
-        const double  k0_tps_ref        = 1.0 / eff_k0_ms;
-        const double  lambda_hat        = std::max(k0_tps_ref * 0.90,
-            (eng->ema_lambda_tps > 0.0) ? eng->ema_lambda_tps : k0_tps_ref); /* P1-FP16-CTL: Dinkelbach shadow price (tok/ms) */
 
         eng->sample_step = (static_cast<uint64_t>(eng->seq_pos + 1U) << 8U) | 0x80ULL;
         if (used_ngram) {
@@ -12782,30 +15407,56 @@ int strata_inkling2_gpu_spec_decode_step(
                 drafted_tree = true;
                 verify_tree  = true;
             }
+        } else if (eng->adaptive_k_enabled && eng->vcap_rowskip_mode == 2U && is_greedy &&
+                   eng->vcap_moe_enabled && eng->pso_spec_dinkelbach_rowskip != nil) {
+            /* P2-MTL4-SAM: Mode-2 Zero-Sync State C Fused CB w/ On-GPU Dinkelbach RowSkip! */
+            eff_k          = eff_max_k;
+            M              = 1U + eff_k;
+            step_draft_est = eng->ema_draft_ms * (0.45 + 0.55 * static_cast<double>(eff_k) / 7.0);
+            reinterpret_cast<uint32_t*>([eng->b_mtp_token_ids contents])[0] = pending_token_id;
+            verify_tok_buf = eng->b_mtp_token_ids;
+            used_fused_cb  = true;
+            used_rowskip_c = true;
+            if (want_tree && eff_k >= 2U) {
+                drafted_tree = true;
+                verify_tree  = true;
+            }
         } else if (eng->adaptive_k_enabled) {
-            // State C (Active Probe/Adapt w/ Dinkelbach Global-Surplus Law + MoE-Aware Beam Tree!) /* P1-FP16-CTL */
+            // State C (Active Probe/Adapt w/ Dinkelbach Global-Surplus Law + MoE-VCAP EcoTree!) /* P1-FP16-CTL + P2-MTL4-SAM */
             reinterpret_cast<uint32_t*>([eng->b_mtp_token_ids contents])[0] = pending_token_id;
             // On high-acceptance stochastic code (`ema_geom_p >= 0.52`), linear draft+verify avoids stochastic
             // stage1/stage2 tree overhead and sibling depth loss; keep tree on greedy & lower-conf stochastic!
             const bool stoch_prefer_linear = (!is_greedy && eng->ema_geom_p >= 0.52);
             drafted_tree = (want_tree && eff_max_k >= 2U && !stoch_prefer_linear);
 
-            id<MTLCommandBuffer>         cb_draft  = [eng->queue commandBufferWithUnretainedReferences];
-            id<MTLComputeCommandEncoder> enc_draft = [cb_draft computeCommandEncoder];
+            const bool use_mtl4_draft = sik_mtl4_can_use(eng); /* P2-MTL4-SAM */
+            id<MTLCommandBuffer>         cb_draft  = use_mtl4_draft ? nil : [eng->queue commandBufferWithUnretainedReferences];
+            id<MTLComputeCommandEncoder> enc_draft = use_mtl4_draft ? sik_mtl4_begin(eng) : [cb_draft computeCommandEncoder];
+            if (!enc_draft) return -1;
             if (drafted_tree) {
-                sik_encode_mtp_draft_tree(enc_draft, eng, eng->seq_pos, eff_max_k, use_frspec, sampling);
+                if (sam_hint_tok != 0xFFFFFFFFU && sam_hint_prior > 0.0f && eng->bound_slot) {
+                    ++eng->bound_slot->sam_tree_injects;
+                }
+                sik_encode_mtp_draft_tree(enc_draft, eng, eng->seq_pos, eff_max_k, use_frspec, sampling,
+                                          eco_sib_min_f, sam_hint_tok, sam_hint_prior); /* P2-MTL4-SAM */
             } else {
                 sik_encode_mtp_draft_block(enc_draft, eng, eng->seq_pos, eff_max_k, use_frspec, /*want_pmax=*/true, sampling);
             }
-            const auto     t_draft_0 = std::chrono::steady_clock::now();
-            const uint64_t draft_seq = sik_encode_spin_fence(cb_draft, enc_draft, eng); /* P1-FP16-CTL */
-            [cb_draft commit];
-            const bool draft_ok = sik_wait_spin_fence(
-                eng, cb_draft, draft_seq, 6.0, std::max(0.0, eng->ema_draft_ms - 0.8), cb_draft, false);
+            const auto t_draft_0 = std::chrono::steady_clock::now();
+            bool draft_ok = true;
+            if (use_mtl4_draft) {
+                draft_ok = sik_mtl4_commit_and_wait(
+                    eng, 6.0, std::max(0.0, eng->ema_draft_ms - 0.8));
+            } else {
+                const uint64_t draft_seq = sik_encode_spin_fence(cb_draft, enc_draft, eng); /* P1-FP16-CTL */
+                [cb_draft commit];
+                draft_ok = sik_wait_spin_fence(
+                    eng, cb_draft, draft_seq, 6.0, std::max(0.0, eng->ema_draft_ms - 0.8), cb_draft, false);
+            }
             const double wall_draft_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_draft_0).count();
-            if (!draft_ok || [cb_draft status] == MTLCommandBufferStatusError) {
-                NSError* err = [cb_draft error];
+            if (!draft_ok || (!use_mtl4_draft && [cb_draft status] == MTLCommandBufferStatusError)) {
+                NSError* err = (!use_mtl4_draft && cb_draft) ? [cb_draft error] : nil;
                 std::fprintf(stderr, "[strata_inkling2_gpu] MTP draft GPU error: %s\n",
                              err ? [[err localizedDescription] UTF8String] : "unknown");
                 return -1;
@@ -12814,7 +15465,7 @@ int strata_inkling2_gpu_spec_decode_step(
                 eng->pending_fix_cb = nil; // Guaranteed completed before cb_draft on same serial queue
             }
 
-            const double g_dt_raw = ([cb_draft GPUEndTime] > [cb_draft GPUStartTime])
+            const double g_dt_raw = (!use_mtl4_draft && [cb_draft GPUEndTime] > [cb_draft GPUStartTime])
                 ? (([cb_draft GPUEndTime] - [cb_draft GPUStartTime]) * 1e3) : wall_draft_ms;
             if (is_greedy && g_dt_raw > 0.05 && g_dt_raw < 100.0) {
                 measured_draft_ms = g_dt_raw;
@@ -12827,7 +15478,7 @@ int strata_inkling2_gpu_spec_decode_step(
             const double    cal   = eng->ema_acc_cal;
 
             uint32_t best_k       = 0U;
-            double   best_surplus = 1.0 - lambda_hat * std::max(measured_draft_ms + eff_k0_ms, 0.1);
+            double   best_surplus = -1e9; /* P2-INTEGRATOR: pick optimal k>=1 via Dinkelbach, then gate abort-to-M1 on step rate */
             double   best_etok    = 1.0;
             double   best_ver_ms  = eff_k0_ms;
 
@@ -12849,11 +15500,11 @@ int strata_inkling2_gpu_spec_decode_step(
                     const double pa = std::min<double>(0.985, cal * pm);
                     cal_cp[i] = (par < i) ? (cal_cp[par] * pa) : 0.0;
                     exp_toks += cal_cp[i];
-                    // Empirical MoE sibling sharing: same-depth siblings share ~60% of routed experts -> ~0.65x marginal verify ms!
+                    // Live MoE-VCAP sibling overlap discount `rho_sib = beta_tree / beta_lin`! /* P2-MTL4-SAM */
                     const bool   is_sib = (tr->depth[i] <= max_depth_seen);
                     if (tr->depth[i] > max_depth_seen) max_depth_seen = tr->depth[i];
                     const double marg_ms = std::max(0.25, eng->ema_ver_ms[i] - eng->ema_ver_ms[i - 1U]);
-                    eff_ver_ms += (is_sib ? 0.65 : 1.0) * marg_ms;
+                    eff_ver_ms += (is_sib ? rho_sib : 1.0) * marg_ms;
                     const double tree_ovh = prefix_linear ? 0.0 : 0.05;
                     const double surplus  = exp_toks - lambda_hat * std::max(measured_draft_ms + eff_ver_ms + tree_ovh, 0.1);
                     if (surplus > best_surplus) {
@@ -12892,6 +15543,17 @@ int strata_inkling2_gpu_spec_decode_step(
                     }
                 }
             }
+            /* P2-INTEGRATOR: Since cb_draft is already sunk, only abort to M=1 (k=0) if best_k actually loses to M=1 on step rate! */
+            if (best_k > 0U) {
+                const double best_step_tps = best_etok / std::max(measured_draft_ms + best_ver_ms + (verify_tree ? 0.05 : 0.0), 0.1);
+                const double m1_abort_tps  = 1.0 / std::max(measured_draft_ms + eff_k0_ms, 0.1);
+                if (best_step_tps < m1_abort_tps) {
+                    best_k      = 0U;
+                    verify_tree = false;
+                    best_etok   = 1.0;
+                    best_ver_ms = eff_k0_ms;
+                }
+            }
             // Compare steady-state fused spec throughput vs real K=0 throughput!
             const double probe_tree_ovh = verify_tree ? 0.05 : 0.0;
             const double probe_sync_ovh = is_greedy ? 0.10 : 0.0;
@@ -12922,6 +15584,19 @@ int strata_inkling2_gpu_spec_decode_step(
         }
 
         // 3. Encode & Execute Verification Command Buffer `cb_ver` (`M = 1 + eff_k`)
+        /* P2-MTL4-SAM: Clear 64B host acceptance + U_obs telemetry slots `[12..15]` before encoding `cb_ver` */
+        if (eng->b_tree_commit != nil) {
+            uint32_t* pkt_u32 = reinterpret_cast<uint32_t*>([eng->b_tree_commit contents]);
+            pkt_u32[12] = 0U; // uobs_nvfp4
+            pkt_u32[13] = 0U; // uobs_mxfp8
+            pkt_u32[14] = 0U; // live_m (0 => full M)
+            pkt_u32[15] = 0U; // uobs_layers
+        }
+        const bool do_rowskip = used_fused_cb && is_greedy && !used_ngram && !used_cooldown_k0 &&
+                                eng->vcap_moe_enabled && eng->b_tree_commit != nil &&
+                                eng->pso_spec_dinkelbach_rowskip != nil && (M >= 3U) &&
+                                ((used_high_fused && eng->vcap_rowskip_mode >= 1U) ||
+                                 (used_rowskip_c && eng->vcap_rowskip_mode >= 2U)); /* P2-MTL4-SAM */
         const uint32_t snap_mask = (eff_k > 0U) ? ((1U << eff_k) - 1U) : 0U;
         uint32_t       bp_dummy  = 0U;
         const bool     use_bp_m1 = (M == 1U && !verify_tree && sik_can_use_bitplane(eng, sampling, &bp_dummy, nullptr));
@@ -12932,19 +15607,51 @@ int strata_inkling2_gpu_spec_decode_step(
             std::memset(eng->prof_ms, 0, sizeof(eng->prof_ms));
             std::memset(eng->prof_cnt, 0, sizeof(eng->prof_cnt));
         }
-        id<MTLCommandBuffer>         cb_ver       = [eng->queue commandBufferWithUnretainedReferences];
+        const bool use_mtl4_ver = sik_mtl4_can_use(eng); /* P2-MTL4-SAM */
+        id<MTLCommandBuffer>         cb_ver       = use_mtl4_ver ? nil : [eng->queue commandBufferWithUnretainedReferences];
         id<MTLCommandBuffer>         cb_ver_first = cb_ver;
-        id<MTLComputeCommandEncoder> enc_ver      = eng->prof_use_csb ? sik_prof_new_enc(eng, cb_ver) : [cb_ver computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc_ver      = use_mtl4_ver
+            ? sik_mtl4_begin(eng)
+            : (eng->prof_use_csb ? sik_prof_new_enc(eng, cb_ver) : [cb_ver computeCommandEncoder]);
+        if (!enc_ver) return -1;
 
         if (used_fused_cb) {
             if (drafted_tree) {
-                sik_encode_mtp_draft_tree(enc_ver, eng, eng->seq_pos, eff_k, use_frspec, sampling);
+                if (sam_hint_tok != 0xFFFFFFFFU && sam_hint_prior > 0.0f && eng->bound_slot) {
+                    ++eng->bound_slot->sam_tree_injects;
+                }
+                sik_encode_mtp_draft_tree(enc_ver, eng, eng->seq_pos, eff_k, use_frspec, sampling,
+                                          eco_sib_min_f, sam_hint_tok, sam_hint_prior); /* P2-MTL4-SAM */
             } else {
-                sik_encode_mtp_draft_block(enc_ver, eng, eng->seq_pos, eff_k, use_frspec, /*want_pmax=*/false, sampling);
+                sik_encode_mtp_draft_block(enc_ver, eng, eng->seq_pos, eff_k, use_frspec, /*want_pmax=*/do_rowskip, sampling); /* P2-MTL4-SAM */
+            }
+            if (do_rowskip) {
+                /* P2-MTL4-SAM: 1-TG On-GPU Dinkelbach Confidence-Gated RowSkip (`< 1 us`) */
+                SikRowSkipParamsHost rsp{};
+                rsp.M_max      = M;
+                rsp.is_tree    = verify_tree ? 1U : 0U;
+                rsp.min_live_m = used_high_fused ? 2U : 1U;
+                rsp.lambda_hat = static_cast<float>(lambda_hat);
+                rsp.cal        = static_cast<float>(eng->ema_acc_cal);
+                rsp.draft_ms   = static_cast<float>(step_draft_est);
+                rsp.sib_disc   = static_cast<float>(rho_sib);
+                rsp.moe_frac   = 0.82f;
+                rsp.pad1       = (eng->vcap_rowskip_mode == 1U) ? 0.08f : 0.0f; // Mode 1: strict dead-tail T_skip=0.08! /* P2-MTL4-SAM */
+                for (uint32_t j = 0U; j < kMaxSpecBatch; ++j) {
+                    rsp.ver_ms[j] = static_cast<float>(eng->ema_ver_ms[j]);
+                }
+                [enc_ver setComputePipelineState:eng->pso_spec_dinkelbach_rowskip];
+                [enc_ver setBuffer:(eng->b_tree_meta ? eng->b_tree_meta : eng->b_token_ids) offset:0 atIndex:0];
+                [enc_ver setBuffer:eng->b_draft_pmax offset:0 atIndex:1];
+                [enc_ver setBuffer:eng->b_tree_commit offset:0 atIndex:2];
+                [enc_ver setBytes:&rsp length:sizeof(rsp) atIndex:3];
+                [enc_ver dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
             sik_prof_mark(eng, cb_ver, enc_ver, 11U);
         }
 
+        eng->vcap_rowskip_active = do_rowskip; /* P2-MTL4-SAM */
         sik_encode_backbone_forward(
             cb_ver, enc_ver, eng, verify_tok_buf, eng->seq_pos, M, M,
             snap_mask, /*force_gemv=*/true,
@@ -12954,6 +15661,7 @@ int strata_inkling2_gpu_spec_decode_step(
             /*run_final_norm=*/true,
             /*use_tree=*/verify_tree
         );
+        eng->vcap_rowskip_active = false; /* P2-MTL4-SAM */
 
         eng->sample_step = static_cast<uint64_t>(eng->seq_pos + 1U) << 8U;
         if (use_bp_m1) {
@@ -13011,7 +15719,9 @@ int strata_inkling2_gpu_spec_decode_step(
             gcp.glob_layer_stride_b = eng->glob_kv_layer_stride;
             gcp.glob_q8_data_b      = eng->glob_kv_q8_data_bytes;
 
-            [enc_ver setComputePipelineState:eng->pso_greedy_commit_resolve];
+            id<MTLComputePipelineState> resolve_pso = (eng->pso_greedy_commit_resolve_vcap != nil)
+                ? eng->pso_greedy_commit_resolve_vcap : eng->pso_greedy_commit_resolve; /* P2-MTL4-SAM */
+            [enc_ver setComputePipelineState:resolve_pso];
             [enc_ver setBuffer:verify_tok_buf offset:0 atIndex:0];
             [enc_ver setBuffer:eng->b_next_tokens offset:0 atIndex:1];
             [enc_ver setBuffer:(eng->b_tree_meta ? eng->b_tree_meta : eng->b_token_ids) offset:0 atIndex:2];
@@ -13020,6 +15730,8 @@ int strata_inkling2_gpu_spec_decode_step(
             [enc_ver dispatchThreadgroups:MTLSizeMake(1, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
+            /* P2-MTL4-SAM: KV compact, Taps compact, and SConv rollback write disjoint buffers -> run concurrently on MTL4! */
+            sik_mtl4_conc_begin(eng);
             if (verify_tree && eff_k > 0U) {
                 [enc_ver setComputePipelineState:eng->pso_greedy_commit_kv];
                 [enc_ver setBuffer:eng->b_swa_k_cache offset:0 atIndex:0];
@@ -13050,6 +15762,7 @@ int strata_inkling2_gpu_spec_decode_step(
                 [enc_ver dispatchThreadgroups:MTLSizeMake((gcp.sconv_f4 + 255U) / 256U, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
+            sik_mtl4_conc_end(eng);
 
             sik_encode_mtp_ctx_update(enc_ver, eng, eng->b_mtp_taps_chunk, eng->seq_pos, M, true);
         }
@@ -13064,17 +15777,23 @@ int strata_inkling2_gpu_spec_decode_step(
             }
         }
 
-        const auto     t_ver_0 = std::chrono::steady_clock::now();
-        const uint64_t ver_seq = eng->prof_active ? 0ULL : sik_encode_spin_fence(cb_ver, enc_ver, eng); /* P1-FP16-CTL */
-        if (eng->prof_active) [enc_ver endEncoding];
-        [cb_ver commit];
+        const auto t_ver_0 = std::chrono::steady_clock::now();
         bool ver_ok = true;
-        if (ver_seq != 0ULL) {
+        if (use_mtl4_ver) {
+            /* P2-MTL4-SAM: Native Metal 4 commit + MTLSharedEvent spin-fence! */
             const double est_ver = step_draft_est + eng->ema_ver_ms[std::min<uint32_t>(M - 1U, kMaxSpecBatch - 1U)];
-            ver_ok = sik_wait_spin_fence(eng, cb_ver, ver_seq, 6.0, std::max(0.0, est_ver - 2.5), cb_ver_first, false);
+            ver_ok = sik_mtl4_commit_and_wait(eng, 6.0, std::max(0.0, est_ver - 2.5));
         } else {
-            [cb_ver waitUntilCompleted];
-            ver_ok = ([cb_ver_first status] != MTLCommandBufferStatusError && [cb_ver status] != MTLCommandBufferStatusError);
+            const uint64_t ver_seq = eng->prof_active ? 0ULL : sik_encode_spin_fence(cb_ver, enc_ver, eng); /* P1-FP16-CTL */
+            if (eng->prof_active) [enc_ver endEncoding];
+            [cb_ver commit];
+            if (ver_seq != 0ULL) {
+                const double est_ver = step_draft_est + eng->ema_ver_ms[std::min<uint32_t>(M - 1U, kMaxSpecBatch - 1U)];
+                ver_ok = sik_wait_spin_fence(eng, cb_ver, ver_seq, 6.0, std::max(0.0, est_ver - 2.5), cb_ver_first, false);
+            } else {
+                [cb_ver waitUntilCompleted];
+                ver_ok = ([cb_ver_first status] != MTLCommandBufferStatusError && [cb_ver status] != MTLCommandBufferStatusError);
+            }
         }
         const double wall_ver_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_ver_0).count();
@@ -13083,8 +15802,8 @@ int strata_inkling2_gpu_spec_decode_step(
             eng->prof_active  = false;
             eng->prof_use_csb = false;
         }
-        if (!ver_ok || [cb_ver_first status] == MTLCommandBufferStatusError || [cb_ver status] == MTLCommandBufferStatusError) {
-            NSError* err = ([cb_ver status] == MTLCommandBufferStatusError) ? [cb_ver error] : [cb_ver_first error];
+        if (!ver_ok || (!use_mtl4_ver && ([cb_ver_first status] == MTLCommandBufferStatusError || [cb_ver status] == MTLCommandBufferStatusError))) {
+            NSError* err = (!use_mtl4_ver) ? (([cb_ver status] == MTLCommandBufferStatusError) ? [cb_ver error] : [cb_ver_first error]) : nil;
             std::fprintf(stderr, "[strata_inkling2_gpu] Spec verify GPU error: %s\n",
                          err ? [[err localizedDescription] UTF8String] : "unknown");
             return -1;
@@ -13093,12 +15812,35 @@ int strata_inkling2_gpu_spec_decode_step(
             eng->pending_fix_cb = nil; // Guaranteed completed before cb_ver on same serial queue
         }
 
-        // Update Adaptive-K verify timing EMA (stays calibrated at every ctx len across fused & K=0 steps;
-        // on stochastic runs keep analytical `ema_ver_ms` so `eff_k` is 100% seed-deterministic across runs!)
+        /* P2-MTL4-SAM: Read live `U_obs` & GPU `RowSkip` `live_m` from 64B shared host acceptance packet! */
+        uint32_t uobs_nv4    = 0U;
+        uint32_t uobs_mx8    = 0U;
+        uint32_t rowskip_lm  = 0U;
+        uint32_t uobs_layers = 0U;
+        if (eng->b_tree_commit != nil) {
+            const uint32_t* pkt_u32 = reinterpret_cast<const uint32_t*>([eng->b_tree_commit contents]);
+            uobs_nv4    = pkt_u32[12];
+            uobs_mx8    = pkt_u32[13];
+            rowskip_lm  = pkt_u32[14];
+            uobs_layers = pkt_u32[15];
+        }
+        const uint32_t M_orig = M;
+        if (do_rowskip && rowskip_lm >= 1U && rowskip_lm < M) {
+            ++eng->vcap_rowskip_hits;
+            eng->vcap_rowskip_saved += static_cast<uint64_t>(M - rowskip_lm);
+            M     = rowskip_lm;
+            eff_k = rowskip_lm - 1U;
+        }
+
+        const SikTreeMetaHost* tr_meta = (drafted_tree && eng->b_tree_meta != nil)
+            ? reinterpret_cast<const SikTreeMetaHost*>([eng->b_tree_meta contents]) : nullptr;
+        const bool had_siblings = (verify_tree && tr_meta != nullptr && tr_meta->is_linear == 0U); /* P2-MTL4-SAM */
+
+        // Update Adaptive-K verify timing EMA + Live `MoE-VCAP` Online Expert-Overlap Controller (`U_obs`)! /* P2-MTL4-SAM */
         double step_raw_dt_ms = step_draft_est + eng->ema_ver_ms[std::min<uint32_t>(M - 1U, kMaxSpecBatch - 1U)];
         double step_ver_dt_ms = eng->ema_ver_ms[std::min<uint32_t>(M - 1U, kMaxSpecBatch - 1U)];
         if (is_greedy) {
-            const double gpu_dt = ([cb_ver GPUEndTime] > [cb_ver_first GPUStartTime])
+            const double gpu_dt = (!use_mtl4_ver && [cb_ver GPUEndTime] > [cb_ver_first GPUStartTime])
                 ? (([cb_ver GPUEndTime] - [cb_ver_first GPUStartTime]) * 1e3) : wall_ver_ms;
             const double raw_dt = gpu_dt;
             const double v_dt   = used_fused_cb ? (raw_dt - step_draft_est) : raw_dt;
@@ -13116,7 +15858,48 @@ int strata_inkling2_gpu_spec_decode_step(
                 const double obs_v = (M == 1U && eng->bitplane_head_enabled && eng->bp_ready && !use_bp_m1)
                     ? std::max(0.5, v_dt - (eng->bp_f16_ready ? 1.05 : 0.35))
                     : v_dt;
-                eng->ema_ver_ms[M - 1U] = (1.0 - alpha) * eng->ema_ver_ms[M - 1U] + alpha * obs_v;
+                // Only update linear `ema_ver_ms[M-1]` directly on non-RowSkip-trimmed non-sibling steps!
+                if (!had_siblings && M == M_orig) {
+                    eng->ema_ver_ms[M - 1U] = (1.0 - alpha) * eng->ema_ver_ms[M - 1U] + alpha * obs_v;
+                }
+
+                /* P2-MTL4-SAM: Online MoE-VCAP overlap estimator from live hardware `U_obs`! */
+                if (eng->vcap_moe_enabled && uobs_layers == eng->cfg.num_logical_layers && M >= 2U) {
+                    const uint32_t E_cnt = std::max<uint32_t>(1U, eng->cfg.num_experts);
+                    const uint32_t tk    = std::max<uint32_t>(1U, eng->cfg.num_experts_per_tok);
+                    const double w_vis   = static_cast<double>(eng->vcap_nv4_visits) +
+                                           eng->vcap_mx8_weight * static_cast<double>(eng->vcap_mx8_visits);
+                    const double w_1     = w_vis * static_cast<double>(tk);
+                    const double w_obs   = static_cast<double>(uobs_nv4) +
+                                           eng->vcap_mx8_weight * static_cast<double>(uobs_mx8);
+                    const double u_iid_m = sik_vcap_u_iid(M, E_cnt, tk);
+                    const double w_iid_d = w_vis * std::max(0.5, u_iid_m - static_cast<double>(tk));
+                    const double beta_o  = std::clamp<double>((w_obs - w_1) / w_iid_d, 0.18, 1.05);
+                    if (had_siblings) {
+                        eng->vcap_beta_tree = 0.78 * eng->vcap_beta_tree + 0.22 * beta_o;
+                    } else {
+                        eng->vcap_beta_lin  = 0.78 * eng->vcap_beta_lin  + 0.22 * beta_o;
+                    }
+                    ++eng->vcap_uobs_steps;
+                    eng->vcap_uobs_avg_sum += static_cast<double>(uobs_nv4 + uobs_mx8) /
+                                              static_cast<double>(std::max<uint32_t>(1U, uobs_layers));
+
+                    eng->vcap_t_fixed_ms = std::max(1.0, eng->ema_ver_ms[0] - eng->vcap_c_exp_ms * w_1);
+                    const double m2_jump_ms = 1.15; /* P2-INTEGRATOR: M=1 fused -> M>=2 unfused structural delta */
+                    const double non_moe_m = m2_jump_ms + 0.26 * static_cast<double>(M_orig - 1U);
+                    const double obs_c = std::clamp<double>(
+                        (v_dt - eng->vcap_t_fixed_ms - non_moe_m) / std::max(w_obs, 1.0), 0.0025, 0.025);
+                    eng->vcap_c_exp_ms = 0.85 * eng->vcap_c_exp_ms + 0.15 * obs_c;
+
+                    // Gently synchronize ALL `ema_ver_ms[1..7]` to the stream's live `beta_lin` overlap physics!
+                    for (uint32_t j = 1U; j < kMaxSpecBatch; ++j) {
+                        const double u_j   = sik_vcap_u_iid(j + 1U, E_cnt, tk);
+                        const double w_j   = w_1 + eng->vcap_beta_lin * w_vis * std::max(0.0, u_j - static_cast<double>(tk));
+                        const double pred  = eng->vcap_t_fixed_ms + m2_jump_ms + eng->vcap_c_exp_ms * w_j + 0.26 * static_cast<double>(j);
+                        eng->ema_ver_ms[j] = 0.80 * eng->ema_ver_ms[j] + 0.20 * pred;
+                    }
+                }
+
                 for (uint32_t j = 1U; j < kMaxSpecBatch; ++j) {
                     if (eng->ema_ver_ms[j] < eng->ema_ver_ms[j - 1U] + 0.3) {
                         eng->ema_ver_ms[j] = eng->ema_ver_ms[j - 1U] + 0.3;
@@ -13137,9 +15920,6 @@ int strata_inkling2_gpu_spec_decode_step(
         uint32_t path[kMaxSpecBatch] = {};
         path[0] = 0U;
         uint32_t accepted = 0U;
-
-        const SikTreeMetaHost* tr_meta = (drafted_tree && eng->b_tree_meta != nil)
-            ? reinterpret_cast<const SikTreeMetaHost*>([eng->b_tree_meta contents]) : nullptr;
 
         if (verify_tree && tr_meta != nullptr && eff_k > 0U) {
             const uint32_t M_tree = std::min<uint32_t>(M, tr_meta->M);
@@ -13434,25 +16214,25 @@ int strata_inkling2_gpu_spec_decode_step(
                     eng->spec_high_streak = 0U;
                     eng->spec_locked_k    = 0U;
                 }
-                if (eng->ema_geom_p < 0.54 || (accepted <= 1U && step_real_tps < ref_k0_tps * 0.94)) { /* P1-FP16-CTL */
+                if (eng->ema_geom_p < 0.54 || (accepted == 0U && step_real_tps < ref_k0_tps * 0.94)) { /* P1-FP16-CTL + P2-INTEGRATOR */
                     eng->spec_state       = StrataInkling2GpuEngine::kSpecActiveProbe;
                     eng->spec_high_streak = 0U;
                     eng->spec_locked_k    = 0U;
                 }
-            } else if (used_adaptive_cb) {
-                // Zero-loss SpecCtl guard gated by smoothed acceptance `ema_geom_p < 0.48`:
-                // since initial prior is `0.50`, `low_acc_regime` ONLY activates after genuine low-acc steps
-                // (Prose ~0.32..0.43), guaranteeing zero false cooldowns on Code (`ema_geom_p >= 0.55`)!
-                const bool low_acc_regime   = (eng->ema_geom_p < (is_greedy ? 0.50 : 0.47));
+            } else if (used_adaptive_cb || used_rowskip_c) {
+                // Zero-loss SpecCtl guard gated by smoothed acceptance `ema_geom_p`:
+                // With fast Phase 2+3 verify, M=2..5 trees still beat K=0 down to `ema_geom_p ~ 0.40`,
+                // so require sustained low acceptance before entering 10-step K=0 cooldown! /* P2-INTEGRATOR */
+                const bool low_acc_regime   = (eng->ema_geom_p < (is_greedy ? 0.40 : 0.42));
                 const bool spec_loses_to_k0 =
                     (eff_k == 0U) ||
-                    (probe_best_tps < probe_k0_tps && (accepted == 0U || (low_acc_regime && step_real_tps < ref_k0_tps * 0.99))) ||
-                    (eng->ema_geom_p < (is_greedy ? 0.47 : 0.44) && step_real_tps < ref_k0_tps * 0.96);
+                    (used_adaptive_cb && probe_best_tps < probe_k0_tps && (accepted == 0U || (low_acc_regime && step_real_tps < ref_k0_tps * 0.95))) ||
+                    (eng->ema_geom_p < (is_greedy ? 0.38 : 0.40) && step_real_tps < ref_k0_tps * 0.92);
                 if (spec_loses_to_k0) {
                     ++eng->spec_low_streak;
                     eng->spec_high_streak = 0U;
                     const uint32_t low_thresh = (eng->spec_cooldown_level > 0U && low_acc_regime) ? 1U : 3U;
-                    if (eng->spec_low_streak >= low_thresh && (low_acc_regime || eff_k == 0U)) {
+                    if (eng->spec_low_streak >= low_thresh && low_acc_regime) { /* P2-INTEGRATOR: never false-cooldown high-acc streams */
                         eng->spec_state = StrataInkling2GpuEngine::kSpecCooldownK0;
                         const uint32_t cd_steps = (eng->spec_cooldown_level == 0U) ? 10U
                                                 : (eng->spec_cooldown_level == 1U) ? 16U : 22U;
@@ -13501,11 +16281,23 @@ int strata_inkling2_gpu_spec_decode_step(
             }
         }
 
-        // 8. N-Gram Cooldown & History Update
+        // 8. Super-L2 SAM Online Feedback, Cooldown & History Update /* P2-MTL4-SAM */
         if (eng->bound_slot) {
             if (used_ngram) {
-                if (accepted <= 1U) eng->bound_slot->ngram_cooldown = 16U;
-                else if (accepted * 2U < eff_k) eng->bound_slot->ngram_cooldown = 8U;
+                if (eng->sam_enabled && sam_match_len >= 3U) {
+                    const uint32_t bkt      = sik_sam_bucket(sam_match_len);
+                    const uint32_t n_tested = std::min<uint32_t>(accepted + 1U, std::max<uint32_t>(1U, eff_k));
+                    eng->bound_slot->sam_acc_num[bkt] = 0.85 * eng->bound_slot->sam_acc_num[bkt] + static_cast<double>(accepted);
+                    eng->bound_slot->sam_acc_den[bkt] = 0.85 * eng->bound_slot->sam_acc_den[bkt] + static_cast<double>(n_tested);
+                    ++eng->bound_slot->sam_bypass_hits;
+                    eng->bound_slot->sam_bypass_acc   += accepted;
+                    eng->bound_slot->sam_bypass_draft += eff_k;
+                    if (accepted == 0U) eng->bound_slot->ngram_cooldown = 6U;
+                    else if (accepted == 1U && eff_k >= 4U) eng->bound_slot->ngram_cooldown = 3U;
+                } else {
+                    if (accepted <= 1U) eng->bound_slot->ngram_cooldown = 16U;
+                    else if (accepted * 2U < eff_k) eng->bound_slot->ngram_cooldown = 8U;
+                }
             } else if (eng->bound_slot->ngram_cooldown > 0U) {
                 --eng->bound_slot->ngram_cooldown;
             }
@@ -14748,7 +17540,9 @@ int sik_decode_batch_homogeneous(
                 const uint64_t nw1 = is_local ? ld.attn_norm.offset : ld.k_input_norm.offset;
                 const uint64_t nw2 = is_local ? ld.attn_norm.offset : ld.v_input_norm.offset;
                 SikRmsNormParamsHost np{B, M_padded, D, cfg.rms_norm_eps, 1U, 0U, 0U, 0U};
-                [enc setComputePipelineState:eng->pso_rmsnorm3];
+                /* P2-PREFILL-HEAD: 1-pass exact 8-SG (256-th) register-resident RMSNorm3 for D==2304! */
+                [enc setComputePipelineState:((D == 2304U && eng->pso_rmsnorm3_1pass_256 != nil)
+                    ? eng->pso_rmsnorm3_1pass_256 : eng->pso_rmsnorm3)];
                 [enc setBuffer:inp_src[0] offset:0 atIndex:0];
                 [enc setBuffer:inp_src[1] offset:0 atIndex:1];
                 [enc setBuffer:inp_src[2] offset:0 atIndex:2];
@@ -15287,60 +18081,126 @@ int sik_decode_batch_homogeneous(
                 b_slot = (B == 1U) ? 0U : ((B == 2U) ? 1U : 2U);
             }
 
+            /* P2-MOE-CODECS */
+            const bool use_p2_dec_cb =
+                (eng->p2_moe_dec_ready && ip < eng->p2_moe_dec_layers &&
+                 eng->b_p2_dec_sc_w13[ip] != nil && eng->b_p2_dec_sc_w2[ip] != nil);
             if (is_nvfp4) {
-                [enc setComputePipelineState:eng->pso_moe_nvfp4_w13_b[b_slot]];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:2];
-                [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
-                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
-                [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
-                [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
-                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
-                [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
-                                       indirectBufferOffset:0U
-                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (use_p2_dec_cb) {
+                    [enc setComputePipelineState:eng->pso_p2_moe_nvfp4_sc5_w13_b[b_slot]];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                    [enc setBuffer:eng->b_p2_dec_sc_w13[ip] offset:0 atIndex:2];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:3];
+                    [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:4];
+                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:6];
+                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:7];
+                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:8];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                           indirectBufferOffset:0U
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:eng->pso_moe_nvfp4_w2_b[b_slot]];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:2];
-                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
-                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
-                [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
-                [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
-                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:7];
-                [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
-                                       indirectBufferOffset:16U
-                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc setComputePipelineState:eng->pso_p2_moe_nvfp4_sc5_w2_b[b_slot]];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                    [enc setBuffer:eng->b_p2_dec_sc_w2[ip] offset:0 atIndex:2];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:3];
+                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:4];
+                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:6];
+                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:7];
+                    [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:8];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                           indirectBufferOffset:16U
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:eng->pso_moe_nvfp4_w13_b[b_slot]];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:2];
+                    [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
+                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                           indirectBufferOffset:0U
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:eng->pso_moe_nvfp4_w2_b[b_slot]];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:2];
+                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                    [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:7];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                           indirectBufferOffset:16U
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
             } else {
-                [enc setComputePipelineState:eng->pso_moe_mxfp8_w13_b[b_slot]];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
-                [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:2];
-                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
-                [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
-                [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
-                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:6];
-                [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
-                                       indirectBufferOffset:0U
-                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (use_p2_dec_cb) {
+                    [enc setComputePipelineState:eng->pso_p2_moe_mxfp8_ue3_w13_b[b_slot]];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                    [enc setBuffer:eng->b_p2_dec_sc_w13[ip] offset:0 atIndex:2];
+                    [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
+                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                           indirectBufferOffset:0U
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:eng->pso_moe_mxfp8_w2_b[b_slot]];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
-                [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
-                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:2];
-                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
-                [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
-                [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
-                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:6];
-                [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
-                                       indirectBufferOffset:16U
-                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc setComputePipelineState:eng->pso_p2_moe_mxfp8_ue3_w2_b[b_slot]];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                    [enc setBuffer:eng->b_p2_dec_sc_w2[ip] offset:0 atIndex:2];
+                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                    [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:7];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                           indirectBufferOffset:16U
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:eng->pso_moe_mxfp8_w13_b[b_slot]];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                    [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:2];
+                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
+                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
+                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:6];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                           indirectBufferOffset:0U
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:eng->pso_moe_mxfp8_w2_b[b_slot]];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:2];
+                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
+                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
+                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:6];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                           indirectBufferOffset:16U
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
             }
 
             SikBatchSconvParamsHost csp{
@@ -16903,7 +19763,9 @@ int sik_spec_decode_ragged_homogeneous(
                 const uint64_t nw1 = is_local ? ld.attn_norm.offset : ld.k_input_norm.offset;
                 const uint64_t nw2 = is_local ? ld.attn_norm.offset : ld.v_input_norm.offset;
                 SikRmsNormParamsHost np{M, M_padded, D, cfg.rms_norm_eps, 1U, 0U, 0U, 0U};
-                [enc setComputePipelineState:eng->pso_rmsnorm3];
+                /* P2-PREFILL-HEAD: 1-pass exact 8-SG (256-th) register-resident RMSNorm3 for D==2304! */
+                [enc setComputePipelineState:((D == 2304U && eng->pso_rmsnorm3_1pass_256 != nil)
+                    ? eng->pso_rmsnorm3_1pass_256 : eng->pso_rmsnorm3)];
                 [enc setBuffer:inp_src[0] offset:0 atIndex:0];
                 [enc setBuffer:inp_src[1] offset:0 atIndex:1];
                 [enc setBuffer:inp_src[2] offset:0 atIndex:2];
@@ -17615,60 +20477,126 @@ int sik_spec_decode_ragged_homogeneous(
                     b_slot = (M == 1U) ? 0U : ((M == 2U) ? 1U : 2U);
                 }
 
+                /* P2-MOE-CODECS */
+                const bool use_p2_dec_rag =
+                    (eng->p2_moe_dec_ready && ip < eng->p2_moe_dec_layers &&
+                     eng->b_p2_dec_sc_w13[ip] != nil && eng->b_p2_dec_sc_w2[ip] != nil);
                 if (is_nvfp4) {
-                    [enc setComputePipelineState:eng->pso_moe_nvfp4_w13_b[b_slot]];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:2];
-                    [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
-                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
-                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
-                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
-                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
-                                           indirectBufferOffset:0U
-                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (use_p2_dec_rag) {
+                        [enc setComputePipelineState:eng->pso_p2_moe_nvfp4_sc5_w13_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_p2_dec_sc_w13[ip] offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:3];
+                        [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:7];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:8];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:0U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                    [enc setComputePipelineState:eng->pso_moe_nvfp4_w2_b[b_slot]];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:2];
-                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
-                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
-                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
-                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
-                    [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:7];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
-                                           indirectBufferOffset:16U
-                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc setComputePipelineState:eng->pso_p2_moe_nvfp4_sc5_w2_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_p2_dec_sc_w2[ip] offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:3];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:7];
+                        [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:8];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:9];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:16U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:eng->pso_moe_nvfp4_w13_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.expert_scale_off) atIndex:2];
+                        [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:0U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc setComputePipelineState:eng->pso_moe_nvfp4_w2_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.expert_scale_off) atIndex:2];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:7];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:16U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                 } else {
-                    [enc setComputePipelineState:eng->pso_moe_mxfp8_w13_b[b_slot]];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
-                    [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:2];
-                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
-                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
-                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
-                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:6];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
-                                           indirectBufferOffset:0U
-                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (use_p2_dec_rag) {
+                        [enc setComputePipelineState:eng->pso_p2_moe_mxfp8_ue3_w13_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_p2_dec_sc_w13[ip] offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:0U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                    [enc setComputePipelineState:eng->pso_moe_mxfp8_w2_b[b_slot]];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
-                    [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
-                    [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:2];
-                    [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
-                    [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
-                    [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
-                    [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:6];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
-                                           indirectBufferOffset:16U
-                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc setComputePipelineState:eng->pso_p2_moe_mxfp8_ue3_w2_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_p2_dec_sc_w2[ip] offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:7];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:16U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:eng->pso_moe_mxfp8_w13_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w13.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_in_f16[0] offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:6];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:0U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc setComputePipelineState:eng->pso_moe_mxfp8_w2_b[b_slot]];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.weight_off) atIndex:0];
+                        [enc setBuffer:eng->b_uma offset:static_cast<NSUInteger>(ld.experts_w2.scales_off) atIndex:1];
+                        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:2];
+                        [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:6];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                               indirectBufferOffset:16U
+                                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                 }
 
                 SikRaggedSconvParamsHost csp{

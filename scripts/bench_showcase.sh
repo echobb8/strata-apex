@@ -1,8 +1,13 @@
 #!/usr/bin/env zsh
 # STRATA // APEX — Clean, Screenshot-Ready Apple Silicon AI Benchmark
-# Supports Qwen3.8-Flash-Next (180B), Inkling-2-Mini (26B Looped + 5L DFlash2), and GLM-5.3-Flash (320B).
+# Supports Qwen4-35B-A3B (35B-A3B MoE + PLE + MTP+VCAP+BV), Qwen3.8-Flash-Next (180B), Inkling-2-Mini (26B), and GLM-5.3-Flash (320B).
 #
 # Usage:
+#   ./scripts/apex.sh qwen4                    # Qwen4-35B-A3B (Q4), 512..32K + Causal DFlash2 + VCAP+BV + Q8 KV + Swarm
+#   ./scripts/apex.sh qwen4-q8 --mflashkv      # Qwen4-35B-A3B (Q8_0) + Causal DFlash2 + Apple Silicon MFlashKV + Swarm
+#   ./scripts/apex.sh qwen4-q8 --mflashkv --long  # Q8_0 + MFlashKV long-context 512..128K (or --contexts ...,262144,1048576)
+#   ./scripts/apex.sh qwen4-q8 --mflashkv --swarm-only --swarm-batches 1,2,4,8 --swarm-ctx 262144
+#   ./scripts/apex.sh qwen4 --swarm-only       # Fast Qwen4 Swarm / Concurrent Sessions card only
 #   ./scripts/apex.sh                          # Qwen3.8-Flash-Next (180B), full 512..32K
 #   ./scripts/apex.sh inkling                  # Inkling-2-Mini (26B), 512..32K + DFlash2 + Swarm (1..16x)
 #   ./scripts/apex.sh inkling-norefusal        # Inkling-2-Mini No-Refusal bundle (auto-resolves)
@@ -57,6 +62,7 @@ resolve_bundle_dir() {
 MODEL="qwen"
 MODEL_SET=0
 INKLING_VARIANT=""  # "", "norefusal", "v3"
+QWEN4_VARIANT=""    # "", "q8"
 CONTEXTS="512,2048,4096,16384,32768"
 CONTEXTS_SET=0
 CTX_GEN=128
@@ -78,9 +84,14 @@ DFLASH2_MODE="auto"   # auto, on, off
 DFLASH2_PATH=""
 VCAP_MODE="auto"      # auto, on, off
 DFLASH2_BV_MODE="auto" # auto, on, off
+PLE_MODE=""           # "", "uma", "nvme"
+MFLASHKV_MODE="auto"  # auto (off unless --mflashkv), on, off
+MFLASHKV_POOL_MB=""   # optional integer MiB (default 4096 in engine)
+MFLASHKV_DIR=""       # optional vault directory (defaults to isolated $TMP_DIR/mflashkv)
+MFLASHKV_DISK_GB=""   # optional vault disk cap GiB
 MIA_PRESET=0
 LONG_PRESET=0
-SWARM_MODE="auto"   # auto (ON for inkling2, OFF for others), on, off
+SWARM_MODE="auto"   # auto (ON for inkling2 & qwen4, OFF for others), on, off
 SWARM_ONLY=0
 SWARM_BATCHES="1,4,8,16"
 SWARM_BATCHES_SET=0
@@ -98,6 +109,8 @@ need_arg() {
 
 is_model_alias() {
   case "$1" in
+    qwen4|qwen4-35b|qwen4-35b-a3b|35b|\
+    qwen4-q8|qwen4_q8|qwen4-35b-q8|qwen4-35b-a3b-q8|\
     qwen|flash|qwen3.8|qwen3.8-flash-next|\
     inkling|inkling2|inkling-2-mini|\
     inkling-norefusal|inkling2-norefusal|norefusal|\
@@ -111,6 +124,12 @@ is_model_alias() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    qwen4|qwen4-35b|qwen4-35b-a3b|35b)
+      MODEL="qwen4"; MODEL_SET=1; shift
+      ;;
+    qwen4-q8|qwen4_q8|qwen4-35b-q8|qwen4-35b-a3b-q8)
+      MODEL="qwen4"; MODEL_SET=1; QWEN4_VARIANT="q8"; shift
+      ;;
     qwen|flash|qwen3.8|qwen3.8-flash-next)
       MODEL="qwen"; MODEL_SET=1; shift
       ;;
@@ -129,6 +148,10 @@ while [[ $# -gt 0 ]]; do
     --model|-m)
       need_arg $# "$1"
       case "$2" in
+        qwen4|qwen4-35b|qwen4-35b-a3b|35b)
+          MODEL="qwen4" ;;
+        qwen4-q8|qwen4_q8|qwen4-35b-q8|qwen4-35b-a3b-q8)
+          MODEL="qwen4"; QWEN4_VARIANT="q8" ;;
         qwen|flash|qwen3.8|qwen3.8-flash-next) MODEL="qwen" ;;
         inkling|inkling2|inkling-2-mini)       MODEL="inkling2" ;;
         inkling-norefusal|inkling2-norefusal|norefusal)
@@ -137,12 +160,17 @@ while [[ $# -gt 0 ]]; do
           MODEL="inkling2"; INKLING_VARIANT="v3" ;;
         glm|glm53|glm-5.3|glm-5.3-flash|320b)  MODEL="glm53" ;;
         *)
-          echo "[STRATA // APEX] Unknown model '$2' (use 'qwen', 'inkling', 'inkling-norefusal', 'inkling-v3', or 'glm53')." >&2
+          echo "[STRATA // APEX] Unknown model '$2' (use 'qwen4', 'qwen4-q8', 'qwen', 'inkling', 'inkling-norefusal', 'inkling-v3', or 'glm53')." >&2
           exit 1
           ;;
       esac
       MODEL_SET=1
       shift 2
+      ;;
+    --q8|--q8_0|--q8-0)
+      [[ "$MODEL_SET" -eq 0 ]] && MODEL="qwen4"
+      QWEN4_VARIANT="q8"
+      shift
       ;;
     --no-refusal|--norefusal)
       [[ "$MODEL_SET" -eq 0 ]] && MODEL="inkling2"
@@ -237,11 +265,43 @@ while [[ $# -gt 0 ]]; do
     --no-vcap)
       VCAP_MODE="off"; shift
       ;;
-    --dflash2-bv)
+    --dflash2-bv|--bv)
       DFLASH2_BV_MODE="on"; shift
       ;;
-    --no-dflash2-bv)
+    --no-dflash2-bv|--no-bv)
       DFLASH2_BV_MODE="off"; shift
+      ;;
+    --ple-nvme)
+      PLE_MODE="nvme"; shift
+      ;;
+    --ple-uma)
+      PLE_MODE="uma"; shift
+      ;;
+    --mflashkv)
+      MFLASHKV_MODE="on"; shift
+      ;;
+    --no-mflashkv)
+      MFLASHKV_MODE="off"; MFLASHKV_POOL_MB=""; MFLASHKV_DIR=""; MFLASHKV_DISK_GB=""; shift
+      ;;
+    --mflashkv-pool-mb)
+      need_arg $# "$1"
+      if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[STRATA // APEX] Invalid --mflashkv-pool-mb '$2' (expected positive integer MiB)." >&2
+        exit 1
+      fi
+      MFLASHKV_MODE="on"; MFLASHKV_POOL_MB="$2"; shift 2
+      ;;
+    --mflashkv-dir)
+      need_arg $# "$1"
+      MFLASHKV_MODE="on"; MFLASHKV_DIR="$2"; shift 2
+      ;;
+    --mflashkv-disk-gb)
+      need_arg $# "$1"
+      if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[STRATA // APEX] Invalid --mflashkv-disk-gb '$2' (expected positive integer GiB)." >&2
+        exit 1
+      fi
+      MFLASHKV_MODE="on"; MFLASHKV_DISK_GB="$2"; shift 2
       ;;
     --allow-battery)
       ALLOW_BATTERY=1; shift
@@ -340,16 +400,27 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Validate Inkling-2-only options, --draft-k bounds & apply --long / --mia presets
+# Validate model-specific options, --draft-k bounds & apply --long / --mia presets
 if [[ "$MODEL" != "inkling2" ]]; then
-  if [[ "$DFLASH2_MODE" != "auto" || "$VCAP_MODE" != "auto" || "$DFLASH2_BV_MODE" != "auto" || -n "$INKLING_VARIANT" || "$MIA_PRESET" -eq 1 || "$KV_CACHE_SET" -eq 1 ]]; then
-    echo "[STRATA // APEX] ERROR: --dflash2/--vcap/--dflash2-bv/--kv-cache/--no-refusal/--unified-v3/--mia require Inkling-2-Mini (--model inkling)." >&2
+  if [[ -n "$INKLING_VARIANT" || "$MIA_PRESET" -eq 1 ]]; then
+    echo "[STRATA // APEX] ERROR: --no-refusal/--unified-v3/--mia require Inkling-2-Mini (--model inkling)." >&2
     exit 1
   fi
+fi
+if [[ "$MODEL" != "inkling2" && "$MODEL" != "qwen4" ]]; then
+  if [[ "$DFLASH2_MODE" != "auto" || "$VCAP_MODE" != "auto" || "$DFLASH2_BV_MODE" != "auto" || "$KV_CACHE_SET" -eq 1 ]]; then
+    echo "[STRATA // APEX] ERROR: --dflash2/--vcap/--bv/--kv-cache require Qwen4-35B-A3B (--model qwen4) or Inkling-2-Mini (--model inkling)." >&2
+    exit 1
+  fi
+fi
+if [[ "$MODEL" != "qwen4" && "$MFLASHKV_MODE" != "auto" ]]; then
+  echo "[STRATA // APEX] ERROR: --mflashkv* options require Qwen4-35B-A3B (--model qwen4 or qwen4-q8)." >&2
+  exit 1
 fi
 if [[ -n "$DRAFT_K" ]]; then
   MAX_DRAFT_K_ALLOWED=4
   [[ "$MODEL" == "inkling2" ]] && MAX_DRAFT_K_ALLOWED=7
+  [[ "$MODEL" == "qwen4" ]]    && MAX_DRAFT_K_ALLOWED=6
   if (( DRAFT_K < 1 || DRAFT_K > MAX_DRAFT_K_ALLOWED )); then
     echo "[STRATA // APEX] Invalid --draft-k '$DRAFT_K' for model '$MODEL' (expected 1..$MAX_DRAFT_K_ALLOWED)." >&2
     exit 1
@@ -453,6 +524,82 @@ if [[ "$MODEL" == "inkling2" ]]; then
   elif [[ "$INKLING_VARIANT" == "v3" ]]; then
     MODEL_LABEL="Inkling-2-Mini (Unified-v3)"
   fi
+elif [[ "$MODEL" == "qwen4" ]]; then
+  INSPECT_CMD="inspect-qwen4"
+  BENCH_CMD="bench-qwen4"
+  RUN_CMD="run-qwen4"
+  [[ "$KV_CACHE_SET" -eq 0 ]] && KV_CACHE="q8"
+  if [[ -z "$BUNDLE_DIR" ]]; then
+    if [[ "$QWEN4_VARIANT" == "q8" ]]; then
+      BUNDLE_DIR="$(resolve_bundle_dir qwen4-35b-a3b-q8 uma_part0.strata qwen4-35b-a3b-q8)"
+    else
+      BUNDLE_DIR="$(resolve_bundle_dir qwen4-35b-a3b-fast uma_part0.strata qwen4-35b-a3b)"
+    fi
+  fi
+  QWEN4_HAS_DF2=0
+  if [[ "$DFLASH2_MODE" != "off" ]]; then
+    if [[ -n "$DFLASH2_PATH" && -f "$DFLASH2_PATH" ]] || \
+       [[ -f "$BUNDLE_DIR/qwen4_dflash2.strata" || -f "$STRATA_CACHE/qwen4_dflash2.strata" || \
+          -f "$HOME/.cache/strata/qwen4_dflash2.strata" || -f "$HOME/.cache/strata-apex/qwen4_dflash2.strata" ]]; then
+      QWEN4_HAS_DF2=1
+    fi
+  fi
+  if [[ -z "$DRAFT_K" ]]; then
+    if (( QWEN4_HAS_DF2 )); then
+      DRAFT_K=6
+    else
+      DRAFT_K=3
+    fi
+  fi
+  EXTRA_BENCH_ARGS+=(--kv-cache "$KV_CACHE")
+  EXTRA_RUN_ARGS+=(--kv-cache "$KV_CACHE")
+  if [[ "$DFLASH2_MODE" == "on" ]]; then
+    if [[ -n "$DFLASH2_PATH" ]]; then
+      EXTRA_BENCH_ARGS+=(--dflash2 "$DFLASH2_PATH")
+      EXTRA_RUN_ARGS+=(--dflash2 "$DFLASH2_PATH")
+    else
+      EXTRA_BENCH_ARGS+=(--dflash2)
+      EXTRA_RUN_ARGS+=(--dflash2)
+    fi
+  elif [[ "$DFLASH2_MODE" == "off" ]]; then
+    EXTRA_BENCH_ARGS+=(--no-dflash2)
+    EXTRA_RUN_ARGS+=(--no-dflash2)
+  fi
+  if [[ "$PLE_MODE" == "nvme" ]]; then
+    EXTRA_BENCH_ARGS+=(--ple-nvme)
+    EXTRA_RUN_ARGS+=(--ple-nvme)
+  elif [[ "$PLE_MODE" == "uma" ]]; then
+    EXTRA_BENCH_ARGS+=(--ple-uma)
+    EXTRA_RUN_ARGS+=(--ple-uma)
+  fi
+  if [[ "$VCAP_MODE" == "on" ]]; then
+    EXTRA_BENCH_ARGS+=(--vcap)
+    EXTRA_RUN_ARGS+=(--vcap)
+  elif [[ "$VCAP_MODE" == "off" ]]; then
+    EXTRA_BENCH_ARGS+=(--no-vcap)
+    EXTRA_RUN_ARGS+=(--no-vcap)
+  fi
+  if [[ "$DFLASH2_BV_MODE" == "on" ]]; then
+    EXTRA_BENCH_ARGS+=(--bv)
+    EXTRA_RUN_ARGS+=(--bv)
+  elif [[ "$DFLASH2_BV_MODE" == "off" ]]; then
+    EXTRA_BENCH_ARGS+=(--no-bv)
+    EXTRA_RUN_ARGS+=(--no-bv)
+  fi
+  if [[ "$MFLASHKV_MODE" == "on" ]]; then
+    EXTRA_BENCH_ARGS+=(--mflashkv)
+    EXTRA_RUN_ARGS+=(--mflashkv)
+    if [[ -n "$MFLASHKV_POOL_MB" ]]; then
+      EXTRA_BENCH_ARGS+=(--mflashkv-pool-mb "$MFLASHKV_POOL_MB")
+      EXTRA_RUN_ARGS+=(--mflashkv-pool-mb "$MFLASHKV_POOL_MB")
+    fi
+    if [[ -n "$MFLASHKV_DISK_GB" ]]; then
+      EXTRA_BENCH_ARGS+=(--mflashkv-disk-gb "$MFLASHKV_DISK_GB")
+      EXTRA_RUN_ARGS+=(--mflashkv-disk-gb "$MFLASHKV_DISK_GB")
+    fi
+  fi
+  MODEL_LABEL="Qwen4-35B-A3B"
+  [[ "$QWEN4_VARIANT" == "q8" ]] && MODEL_LABEL="Qwen4-35B-A3B (Q8_0)"
 elif [[ "$MODEL" == "glm53" ]]; then
   INSPECT_CMD="inspect-glm53"
   BENCH_CMD="bench-glm53"
@@ -488,10 +635,10 @@ fi
 
 SWARM_ENABLED=0
 if [[ "$SWARM_MODE" == "auto" ]]; then
-  [[ "$MODEL" == "inkling2" ]] && SWARM_ENABLED=1
+  [[ "$MODEL" == "inkling2" || "$MODEL" == "qwen4" ]] && SWARM_ENABLED=1
 elif [[ "$SWARM_MODE" == "on" ]]; then
-  if [[ "$MODEL" != "inkling2" ]]; then
-    echo "[STRATA // APEX] Continuous-batching swarm stats are currently supported for Inkling-2-Mini (--model inkling)." >&2
+  if [[ "$MODEL" != "inkling2" && "$MODEL" != "qwen4" ]]; then
+    echo "[STRATA // APEX] Continuous-batching swarm stats are supported for Qwen4-35B-A3B (--model qwen4) and Inkling-2-Mini (--model inkling)." >&2
     exit 1
   fi
   SWARM_ENABLED=1
@@ -559,6 +706,12 @@ BIN_MTIME="$(stat -f '%Sm' -t '%Y-%m-%d %H:%M' "$STRATA_BIN" 2>/dev/null || echo
 echo "[STRATA // APEX] Binary: $STRATA_BIN (built $BIN_MTIME)" >&2
 
 TMP_DIR="$(mktemp -d -t strata_apex.XXXXXX)"
+if [[ "$MODEL" == "qwen4" && "$MFLASHKV_MODE" == "on" ]]; then
+  MF_BENCH_DIR="${MFLASHKV_DIR:-$TMP_DIR/mflashkv_bench}"
+  mkdir -p "$MF_BENCH_DIR"
+  EXTRA_BENCH_ARGS+=(--mflashkv-dir "$MF_BENCH_DIR")
+  EXTRA_RUN_ARGS+=(--mflashkv-dir "$MF_BENCH_DIR")
+fi
 SCRIPT_FAILED=0
 HAD_GATE_FAIL=0
 HAD_MAJFLT_WARN=0
@@ -748,11 +901,14 @@ PROSE_PROMPT="Explain in clear, engaging prose how modern unified-memory GPUs di
 
 CODE_PROMPT="Write a clean, well-typed TypeScript module implementing a generic O(1) LRUCache<K, V> backed by an intrusive doubly-linked list and Map, supporting per-entry TTL expiration, hit/miss statistics, peek(), delete(), clear(), and an eviction callback. Output code only."
 
+RUN_EFFORT="medium"
+[[ "$MODEL" == "qwen4" ]] && RUN_EFFORT="high"
+
 RUN_COMMON=(
   --bundle "$BUNDLE_DIR"
   "${EXTRA_RUN_ARGS[@]}"
   "$THINK_FLAG"
-  --effort medium
+  --effort "$RUN_EFFORT"
   --draft-k "$DRAFT_K"
   --max-tokens "$MAT_GEN"
   --max-seq-len 8192
@@ -763,22 +919,42 @@ RUN_COMMON_K0=(
   --bundle "$BUNDLE_DIR"
   "${EXTRA_RUN_ARGS[@]}"
   "$THINK_FLAG"
-  --effort medium
+  --effort "$RUN_EFFORT"
   --draft-k 0
   --max-tokens "$MAT_GEN"
   --max-seq-len 8192
   --no-eos-stop
 )
 
-SAMPLE_ARGS=(
-  --temp 0.6
-  --top-k 20
-  --top-p 0.95
-  --penalty-window 256
-  --presence-penalty 0.6
-  --frequency-penalty 0.08
-  --seed 42
-)
+if [[ "$MODEL" == "qwen4" ]]; then
+  if [[ "$THINK_FLAG" == "--think" ]]; then
+    SAMPLE_ARGS=(
+      --temp 1.0
+      --top-k 20
+      --top-p 0.95
+      --presence-penalty 0.0
+      --seed 42
+    )
+  else
+    SAMPLE_ARGS=(
+      --temp 0.7
+      --top-k 20
+      --top-p 0.80
+      --presence-penalty 1.5
+      --seed 42
+    )
+  fi
+else
+  SAMPLE_ARGS=(
+    --temp 0.6
+    --top-k 20
+    --top-p 0.95
+    --penalty-window 256
+    --presence-penalty 0.6
+    --frequency-penalty 0.08
+    --seed 42
+  )
+fi
 
 if [[ "$SWARM_ONLY" -eq 0 ]]; then
   for (( RUN_IDX = 1; RUN_IDX <= RUNS; ++RUN_IDX )); do
@@ -845,13 +1021,18 @@ if [[ "$SWARM_ENABLED" -eq 1 ]]; then
     run_gen_step "Step [$SWARM_STEP/$TOTAL_STEPS] (swarm solo K=0 baseline)" \
       "$TMP_DIR/swarm_k0_ref.log" \
       "$STRATA_BIN" "$RUN_CMD" \
-      --bundle "$BUNDLE_DIR" "${EXTRA_RUN_ARGS[@]}" --no-think --effort medium \
+      --bundle "$BUNDLE_DIR" "${EXTRA_RUN_ARGS[@]}" --no-think --effort "$RUN_EFFORT" \
       --draft-k 0 --max-tokens 256 --max-seq-len 8192 --no-eos-stop \
       --prompt "$CODE_PROMPT" --greedy
   fi
 
   SWARM_RC=0
-  caffeinate -dimsu python3 -I - "$STRATA_BIN" "$TMP_DIR" "$BUNDLE_DIR" "$SWARM_BATCHES" "$SWARM_TOKENS" "$SWARM_CTX" "$DRAFT_K" "$KV_CACHE" "$INT8_PREFILL" "$RUNS" "$COOLDOWN_SEC" "$DFLASH2_MODE" "$DFLASH2_PATH" "$VCAP_MODE" "$DFLASH2_BV_MODE" "$SWARM_TEMP" << 'SWARMPY' || SWARM_RC=$?
+  MF_EFF_DIR="$MFLASHKV_DIR"
+  if [[ "$MFLASHKV_MODE" == "on" && -z "$MF_EFF_DIR" ]]; then
+    MF_EFF_DIR="$TMP_DIR/mflashkv_swarm"
+    mkdir -p "$MF_EFF_DIR"
+  fi
+  caffeinate -dimsu python3 -I - "$STRATA_BIN" "$TMP_DIR" "$BUNDLE_DIR" "$SWARM_BATCHES" "$SWARM_TOKENS" "$SWARM_CTX" "$DRAFT_K" "$KV_CACHE" "$INT8_PREFILL" "$RUNS" "$COOLDOWN_SEC" "$DFLASH2_MODE" "$DFLASH2_PATH" "$VCAP_MODE" "$DFLASH2_BV_MODE" "$SWARM_TEMP" "$MODEL" "$PLE_MODE" "$MFLASHKV_MODE" "$MFLASHKV_POOL_MB" "$MF_EFF_DIR" "$MFLASHKV_DISK_GB" << 'SWARMPY' || SWARM_RC=$?
 import concurrent.futures, http.client, json, os, re, signal, socket, statistics, subprocess, sys, threading, time
 
 def _on_sigterm(_signum, _frame):
@@ -860,7 +1041,8 @@ signal.signal(signal.SIGTERM, _on_sigterm)
 
 (strata_bin, tmp_dir, bundle_dir, batches_s, gen_toks_s, swarm_ctx_s,
  draft_k_s, kv_cache, int8_prefill_s, runs_s, cooldown_s,
- dflash2_mode, dflash2_path, vcap_mode, dflash2_bv_mode, swarm_temp_s) = sys.argv[1:17]
+ dflash2_mode, dflash2_path, vcap_mode, dflash2_bv_mode, swarm_temp_s,
+ model_kind, ple_mode, mflashkv_mode, mflashkv_pool_mb, mflashkv_dir, mflashkv_disk_gb) = sys.argv[1:23]
 batches      = list(dict.fromkeys(int(x) for x in batches_s.split(",") if x.strip()))
 gen_toks     = int(gen_toks_s)
 swarm_ctx    = int(swarm_ctx_s)
@@ -906,7 +1088,7 @@ def get_swap_used_gib():
         return 0.0
 
 def text_loop_warn(body):
-    toks = re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", body)
+    toks = re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]+", body)
     n = len(toks)
     if n < 48:
         return False
@@ -934,8 +1116,9 @@ def http_get_json(port, path, timeout=5.0):
         conn.close()
 
 def run_sse_request(port, prompt, max_tokens, barrier=None, temp=0.0):
+    req_model = "qwen4-35b-a3b" if model_kind == "qwen4" else "inkling-2-mini"
     payload_obj = {
-        "model": "inkling-2-mini",
+        "model": req_model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": temp,
         "max_tokens": max_tokens,
@@ -943,9 +1126,11 @@ def run_sse_request(port, prompt, max_tokens, barrier=None, temp=0.0):
         "enable_thinking": False,
         "stream_options": {"include_usage": True},
     }
+    if model_kind == "qwen4":
+        payload_obj["reasoning_effort"] = "off"
     if temp > 0.0:
         payload_obj["top_k"] = 20
-        payload_obj["top_p"] = 0.95
+        payload_obj["top_p"] = 0.80 if model_kind == "qwen4" else 0.95
     payload = json.dumps(payload_obj).encode("utf-8")
     if barrier is not None:
         barrier.wait()
@@ -1032,9 +1217,10 @@ def run_sse_request(port, prompt, max_tokens, barrier=None, temp=0.0):
     }
 
 port = pick_free_port()
+serve_model = "qwen4" if model_kind == "qwen4" else "inkling2"
 cmd = [
     strata_bin, "serve",
-    "--model", "inkling2",
+    "--model", serve_model,
     "--bundle", bundle_dir,
     "--host", "127.0.0.1",
     "--port", str(port),
@@ -1047,20 +1233,50 @@ if kv_cache:
     cmd += ["--kv-cache", kv_cache]
 if int8_prefill:
     cmd += ["--int8-prefill"]
-if dflash2_mode == "on":
-    cmd += ["--dflash2"]
-    if dflash2_path:
-        cmd += [dflash2_path]
-elif dflash2_mode == "off":
-    cmd += ["--no-dflash2"]
-if vcap_mode == "on":
-    cmd += ["--vcap"]
-elif vcap_mode == "off":
-    cmd += ["--no-vcap"]
-if dflash2_bv_mode == "on":
-    cmd += ["--dflash2-bv"]
-elif dflash2_bv_mode == "off":
-    cmd += ["--no-dflash2-bv"]
+if model_kind == "qwen4":
+    if dflash2_mode == "on":
+        cmd += ["--dflash2"]
+        if dflash2_path:
+            cmd += [dflash2_path]
+    elif dflash2_mode == "off":
+        cmd += ["--no-dflash2"]
+    if ple_mode == "nvme":
+        cmd += ["--ple-nvme"]
+    elif ple_mode == "uma":
+        cmd += ["--ple-uma"]
+    if vcap_mode == "on":
+        cmd += ["--vcap"]
+    elif vcap_mode == "off":
+        cmd += ["--no-vcap"]
+    if dflash2_bv_mode == "on":
+        cmd += ["--bv"]
+    elif dflash2_bv_mode == "off":
+        cmd += ["--no-bv"]
+    if mflashkv_mode == "on":
+        cmd += ["--mflashkv"]
+        if mflashkv_pool_mb:
+            cmd += ["--mflashkv-pool-mb", mflashkv_pool_mb]
+        if mflashkv_dir:
+            cmd += ["--mflashkv-dir", mflashkv_dir]
+        if mflashkv_disk_gb:
+            cmd += ["--mflashkv-disk-gb", mflashkv_disk_gb]
+    elif mflashkv_mode == "off":
+        cmd += ["--no-mflashkv"]
+else:
+    if dflash2_mode == "on":
+        cmd += ["--dflash2"]
+        if dflash2_path:
+            cmd += [dflash2_path]
+    elif dflash2_mode == "off":
+        cmd += ["--no-dflash2"]
+    if vcap_mode == "on":
+        cmd += ["--vcap"]
+    elif vcap_mode == "off":
+        cmd += ["--no-vcap"]
+    if dflash2_bv_mode == "on":
+        cmd += ["--dflash2-bv"]
+    elif dflash2_bv_mode == "off":
+        cmd += ["--no-dflash2-bv"]
 
 srv_log_path = os.path.join(tmp_dir, "swarm_serve.log")
 srv_pid_path = os.path.join(tmp_dir, "swarm_serve.pid")
@@ -1178,12 +1394,18 @@ try:
             tl_any      = any(r.get("bad_tool_calls", 0) > 0 for r in res_list)
             swap_delta  = max(0.0, get_swap_used_gib() - swap_before)
 
+            h_tot_uma  = float(h_after.get("total_uma_gib", 0.0) or 0.0)
+            h_gpu_uma  = float(h_after.get("gpu_wired_gib", 0.0) or 0.0)
+            h_host_uma = float(h_after.get("host_rss_gib", 0.0) or 0.0)
+            eff_uma    = h_tot_uma if h_tot_uma > 0.0 else h_gpu_uma
             samples_by_c[c_val].append({
                 "c": c_val,
                 "dec_agg_tps": dec_agg_tps,
                 "per_agent_tps": dec_agg_tps / float(c_val),
                 "e2e_agg_tps": e2e_agg_tps,
-                "uma_gib": float(h_after.get("total_uma_gib", 0.0) or 0.0),
+                "uma_gib": eff_uma,
+                "gpu_wired_gib": h_gpu_uma,
+                "host_rss_gib": h_host_uma,
                 "majflt": int(h_after.get("steady_majflt", 0) or 0),
                 "swap_gib": swap_delta,
                 "ok_streams": ok_cnt,
@@ -1248,11 +1470,12 @@ try:
         "swarm_ctx": swarm_ctx,
         "swarm_tokens": gen_toks,
         "swarm_temp": swarm_temp,
-        "kv_cache": health.get("kv_cache", kv_cache or "f16"),
+        "kv_cache": health.get("kv_cache", kv_cache or ("q8" if model_kind == "qwen4" else "f16")),
+        "ple_mode": health.get("ple_mode", ple_mode or "uma"),
         "dflash2": bool(health.get("dflash2", False)),
         "dflash2_max_batch": df2_max_b,
         "vcap": bool(health.get("vcap", False)),
-        "dflash2_bv": bool(health.get("dflash2_bv", False)),
+        "dflash2_bv": bool(health.get("bv", health.get("dflash2_bv", False))),
         "dflash2_mib": float(health.get("dflash2_mib", 0.0) or 0.0),
         "iso_target_c": iso_target_c if swarm_temp == 0.0 else None,
         "iso_exact_cnt": iso_exact_cnt,
@@ -1416,7 +1639,7 @@ def text_shingle_loop_check(txt):
     parts = re.split(r"^={20,}\s*$", txt, maxsplit=2, flags=re.M)
     body = parts[2] if len(parts) >= 3 else txt
     body = re.split(r"^-{20,}\s*$", body, maxsplit=1, flags=re.M)[0]
-    toks = re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", body)
+    toks = re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]+", body)
     n = len(toks)
     if n < 48:
         return (0.0, 0.0, False)
@@ -1547,6 +1770,15 @@ def prefill_tops(tok_s, ctx):
         swa_ops  = (40 * (4 * 24 * 128 + 2 * 24 * 16) * avg_swa) / 1e9
         glb_ops  = (8 * (4 * 24 * 128 * (L / 2.0) + 2 * 24 * 16 * avg_swa)) / 1e9
         gops_tok = backbone + swa_ops + glb_ops + (lm_head / L)
+    elif model == "qwen4":
+        # Qwen4-35B-A3B 40L (30L DeltaNet + 10L QSA w/ 16Q/2KV hd=256 budget=2048 + 256E top-8 MoE):
+        #   Backbone = 5.752 GOPS/tok, LM Head = 1.017 GOPS/tok (qwen4_perf_blueprint.md §3)
+        backbone = 5.752
+        lm_head  = 1.017
+        avg_kv   = (min(L, 2048) ** 2 / 2.0 + max(0, L - 2048) * 2048.0) / L
+        qsa_ops  = (4 * 10 * 16 * 256 * avg_kv) / 1e9
+        idx_ops  = (max(0, L - 2048) / L) * (10 * 4 * 128 * 2 * ((L + 2048) / 2.0) / 4.0) / 1e9
+        gops_tok = backbone + qsa_ops + idx_ops + (lm_head / L)
     elif model == "glm53":
         # GLM-5.3-Flash 45L (320B / 18B active):
         #   45L mHC (0.088) + 34L KDA proj/conv/rec (9.579) + 11L DSA NoPE MLA proj (2.607)
@@ -1575,6 +1807,11 @@ def decode_tops(tok_s, prompt_toks, gen_toks):
         swa_ops  = (40 * (4 * 24 * 128 + 2 * 24 * 16) * min(avg_pos, 1024.0)) / 1e9
         glb_ops  = (8 * (4 * 24 * 128 * avg_pos + 2 * 24 * 16 * min(avg_pos, 1024.0))) / 1e9
         gops_tok = backbone + swa_ops + glb_ops
+    elif model == "qwen4":
+        backbone = 5.752 + 1.017
+        qsa_ops  = (4 * 10 * 16 * 256 * min(avg_pos, 2048.0)) / 1e9
+        idx_ops  = ((10 * 4 * 128 * 2 * (avg_pos / 4.0)) / 1e9) if avg_pos > 2048.0 else 0.0
+        gops_tok = backbone + qsa_ops + idx_ops
     elif model == "glm53":
         backbone = 32.305 + 1.269
         mla_ops  = (4 * 11 * 64 * 512 * min(avg_pos, 2048.0)) / 1e9
@@ -1649,15 +1886,48 @@ if model == "inkling2":
         bundle_variant = "Unified"
     elif "concise" in bname:
         bundle_variant = "Concise"
+elif model == "qwen4":
+    if swarm_data:
+        dflash2_active = bool(swarm_data.get("dflash2", False))
+        vcap_active = bool(swarm_data.get("vcap", True))
+        dflash2_bv_active = bool(swarm_data.get("dflash2_bv", True))
+    else:
+        dflash2_active = (
+            ("Causal DFlash2" in ctx1_log_txt)
+            or bool(pg.get("has_dflash2", False))
+            or bool(cg.get("has_dflash2", False))
+        ) and (dflash2_mode_arg != "off")
+        vcap_active = ("VCAP: ON" in ctx1_log_txt) or bool(pg.get("has_vcap", False)) or (vcap_mode_arg != "off")
+        dflash2_bv_active = ("BV: ON" in ctx1_log_txt) or (dflash2_bv_mode_arg != "off")
+    raw_kv = (
+        (swarm_data.get("kv_cache", "") if swarm_data else "")
+        or ctx1_json_kv
+        or kv_cache_arg
+        or "q8"
+    ).strip().lower()
+    if "mflashkv" in raw_kv or "MFlashKV" in ctx1_log_txt:
+        kv_lbl = "Q8-MFlashKV"
+    else:
+        kv_lbl = "Q8" if raw_kv.startswith("q8") else "F16"
+    bname = os.path.basename(bundle_dir.rstrip("/")).lower()
+    if bname.endswith("-q8") or "-q8-" in bname or "q8_0" in bname:
+        bundle_variant = "Q8_0"
 
-turbo_name = "DFlash2" if (model == "inkling2" and dflash2_active) else "MTP"
-if model == "inkling2" and dflash2_active:
+turbo_name = "DFlash2" if ((model == "inkling2" or model == "qwen4") and dflash2_active) else "MTP"
+if (model == "inkling2" or model == "qwen4") and dflash2_active:
     _df_parts = ["DFlash2"]
     if vcap_active:
         _df_parts.append("VCAP")
     if dflash2_bv_active:
         _df_parts.append("BV")
     turbo_detail = "+".join(_df_parts)
+elif model == "qwen4":
+    _q4_parts = ["MTP"]
+    if vcap_active:
+        _q4_parts.append("VCAP")
+    if dflash2_bv_active:
+        _q4_parts.append("BV")
+    turbo_detail = "+".join(_q4_parts)
 else:
     turbo_detail = "MTP"
 
@@ -1689,6 +1959,25 @@ if model == "inkling2":
     if int8_prefill:
         md_tags.append("INT8 Prefill")
     md_model_title = "Inkling-2-Mini (26B)" + (f" — {' · '.join(md_tags)}" if md_tags else "")
+elif model == "qwen4":
+    p0  = grep_insp(r"UMA Part 0[^:]*:\s*([0-9.]+)\s*GiB", "?")
+    p1  = grep_insp(r"UMA Part 1[^:]*:\s*([0-9.]+)\s*GiB", "?")
+    ple = grep_insp(r"(?:UMA/NVMe|NVMe) PLE Store[^:]*:\s*([0-9.]+)\s*GiB", "?")
+    ram_gb_s = f"{(float(p0) + float(p1)) * GIB_TO_GB:.1f}" if (p0 != "?" and p1 != "?") else "?"
+    ple_gb_s = fmt_gib_to_gb(ple)
+    i8_short = " · INT8" if int8_prefill else ""
+    ple_s    = f"+{ple_gb_s}" if ple_gb_s != "?" else ""
+    var_tag  = f" {bundle_variant}" if bundle_variant else ""
+    model_line = f"Qwen4-35B-A3B{var_tag} (35B·3B) · {ram_gb_s}{ple_s} GB · {turbo_detail} · {kv_lbl} KV{i8_short}"
+    if len(model_line) > 80:
+        model_line = f"Qwen4-35B-A3B{var_tag} (35B) · {ram_gb_s}{ple_s} GB · {turbo_detail} · {kv_lbl}{i8_short}"
+    md_tags = []
+    if bundle_variant:
+        md_tags.append(bundle_variant)
+    md_tags.extend([turbo_detail, f"{kv_lbl} KV"])
+    if int8_prefill:
+        md_tags.append("INT8 Prefill")
+    md_model_title = "Qwen4-35B-A3B (35B-A3B MoE)" + f" — {' · '.join(md_tags)}"
 elif model == "glm53":
     ram_total = grep_insp(r"Total Mapped UMA\s*:\s*([0-9.]+)\s*GiB", "")
     if ram_total:
@@ -1705,7 +1994,7 @@ elif model == "glm53":
 else:
     p0  = grep_insp(r"UMA Part 0[^:]*:\s*([0-9.]+)\s*GiB", "?")
     p1  = grep_insp(r"UMA Part 1[^:]*:\s*([0-9.]+)\s*GiB", "?")
-    ple = grep_insp(r"NVMe PLE Store[^:]*:\s*([0-9.]+)\s*GiB", "?")
+    ple = grep_insp(r"(?:UMA/NVMe|NVMe) PLE Store[^:]*:\s*([0-9.]+)\s*GiB", "?")
     ram_gb_s = f"{(float(p0) + float(p1)) * GIB_TO_GB:.1f}" if (p0 != "?" and p1 != "?") else "?"
     ple_gb_s = fmt_gib_to_gb(ple)
     if int8_prefill:
@@ -1715,10 +2004,23 @@ else:
     md_model_title = "Qwen3.8-Flash-Next (180B)" + (" — INT8 Prefill" if int8_prefill else "")
 
 # ── Build Context Rows (True Median Across Runs) & Compute Paired Peaks ──────
+def effective_ctx_uma_gib(row_obj, ple_uma_gib=0.0):
+    tot  = float(row_obj.get("total_uma_gib", 0.0) or 0.0)
+    gpu  = float(row_obj.get("gpu_wired_gib", 0.0) or 0.0)
+    host = float(row_obj.get("host_rss_gib", 0.0) or 0.0)
+    phys = float(row_obj.get("phys_footprint_gib", 0.0) or 0.0)
+    if ple_uma_gib > 0.1 and gpu > 0.1 and host >= ple_uma_gib * 0.90 and abs(tot - (gpu + host)) < 0.25:
+        return max(gpu + max(0.0, host - ple_uma_gib), phys)
+    if tot > 0.0:
+        return tot
+    return max(gpu, phys)
+
 ctx_samples = {}
+ctx_ple_uma_gib = 0.0
 if not swarm_only:
     for i in range(1, runs + 1):
         ctx_data = json.load(open(os.path.join(tmp_dir, f"ctx_{i}.json")))
+        ctx_ple_uma_gib = max(ctx_ple_uma_gib, float(ctx_data.get("ple_uma_mapped_gib", 0.0) or 0.0))
         for r in ctx_data.get("results", []):
             ctx_samples.setdefault((r["context"], r["draft_k"]), []).append(r)
 
@@ -1736,7 +2038,7 @@ for (ctx, dk_val), slist in ctx_samples.items():
         "tg_vals": tg_vals,
         "phys_dram_gbps": statistics.median([x.get("phys_dram_gbps", 0.0) for x in slist]),
         "eff_dram_gbps": statistics.median([x.get("eff_dram_gbps", 0.0) for x in slist]),
-        "total_uma_gib": statistics.median([x["total_uma_gib"] for x in slist]),
+        "total_uma_gib": statistics.median([effective_ctx_uma_gib(x, ctx_ple_uma_gib) for x in slist]),
         "swap_delta_gib": max([x.get("swap_delta_gib", 0.0) for x in slist]),
         "steady_majflt": max([int(x.get("steady_majflt", 0) or 0) for x in slist]),
         "needle_pass": all(bool(x.get("needle_pass", False)) for x in slist),
@@ -1836,15 +2138,16 @@ for ctx in sorted(by_ctx.keys()):
 greedy_k0_gb_per_tok = active_gb_per_tok
 for r in ctx_rows:
     if r["d0"] > 0.0 and r["d0_bw"] > 0.0:
-        if model == "inkling2" or r["ctx"] <= 2048:
+        if model in ("inkling2", "qwen4") or r["ctx"] <= 2048:
             greedy_k0_gb_per_tok = r["d0_bw"] / r["d0"]
         break
 
+mat_temp_lbl = ("1.0" if think_flag == "--think" else "0.7") if model == "qwen4" else "0.6"
 mat_specs = [
-    ("Prose · Deterministic",  "Prose Det", pg, pg.get("k0_tps"),    pg.get("k0_tps_vals", []),   None,  True),
-    ("Prose · Creative (0.6)", "Prose 0.6", ps, ps_k0.get("tg_tps"), ps_k0.get("tg_tps_vals", []), ps_k0, False),
-    ("Code  · Deterministic",  "Code Det",  cg, cg.get("k0_tps"),    cg.get("k0_tps_vals", []),   None,  True),
-    ("Code  · Creative (0.6)", "Code 0.6",  cs, cs_k0.get("tg_tps"), cs_k0.get("tg_tps_vals", []), cs_k0, False),
+    ("Prose · Deterministic",            "Prose Det",             pg, pg.get("k0_tps"),    pg.get("k0_tps_vals", []),   None,  True),
+    (f"Prose · Creative ({mat_temp_lbl})", f"Prose {mat_temp_lbl}", ps, ps_k0.get("tg_tps"), ps_k0.get("tg_tps_vals", []), ps_k0, False),
+    ("Code  · Deterministic",            "Code Det",              cg, cg.get("k0_tps"),    cg.get("k0_tps_vals", []),   None,  True),
+    (f"Code  · Creative ({mat_temp_lbl})", f"Code {mat_temp_lbl}",  cs, cs_k0.get("tg_tps"), cs_k0.get("tg_tps_vals", []), cs_k0, False),
 ]
 
 mat_rows = []
@@ -2029,6 +2332,13 @@ if swarm_data:
                 lbl = f"{c_val} ag (DF2)"
             else:
                 lbl = f"{c_val} ag (AR)"
+        elif model == "qwen4":
+            if c_val == 1:
+                lbl = "1 solo (MTP)"
+            elif c_val <= df2_max_b:
+                lbl = f"{c_val} ag (MTP)"
+            else:
+                lbl = f"{c_val} ag (AR)"
         else:
             lbl = "1 solo (MTP)" if c_val == 1 else f"{c_val} agents"
         swarm_rows.append({
@@ -2183,7 +2493,7 @@ if not swarm_only:
     t1_w = [9, 12, 11, 9, 10, 10, 10, 8]  # sum(t1_w) + 9 borders = 79 + 9 = 88!
     t1_a = ["r", "r", "r", "r", "r", "r", "r", "c"]
     pp_mode_lbl = "INT8" if int8_prefill else "FP16"
-    if model == "inkling2":
+    if model in ("inkling2", "qwen4"):
         t1_meta = fit_n(f"{pp_mode_lbl} prefill · {kv_lbl} KV · {turbo_name}", 61)
         emit("  " + c(WHITE, "PROMPT & CONTEXT SCALING") + " " + c(DIM, f"({t1_meta})"))
     else:
@@ -2307,7 +2617,7 @@ ceil_lbl = f"{M5_MAX_PP_TOPS:.1f}T {'INT8' if int8_prefill else 'FP16'}"
 footer_notes = []
 sw_base_tag = f" (vs {swarm_k0_base:.1f}/s Std)" if swarm_k0_base > 0.0 else ""
 if swarm_only:
-    if dflash2_active:
+    if dflash2_active or model == "qwen4":
         footer = f"Swarm: {turbo_detail} (c<={df2_max_b}) / AR (c>{df2_max_b}); Steady=overlap; E2E=wall{sw_base_tag}"
     else:
         footer = f"Swarm: Steady Agg = full-overlap decode; E2E Wall = start to end{sw_base_tag}"
@@ -2319,6 +2629,8 @@ footer_notes.append(footer)
 if swarm_rows and not swarm_only:
     if dflash2_active:
         footer2 = f"Swarm: DF2 batched spec (c<={df2_max_b}) / AR (c>{df2_max_b}); Steady=overlap; E2E=wall{sw_base_tag}"
+    elif model == "qwen4":
+        footer2 = f"Swarm: {turbo_detail} (c<={df2_max_b}) / AR (c>{df2_max_b}); Steady=overlap; E2E=wall{sw_base_tag}"
     else:
         footer2 = f"Swarm: Steady Agg = full-overlap decode; E2E Wall = start to end{sw_base_tag}"
     emit("  " + c(DIM, fit_88(footer2)))
@@ -2395,7 +2707,7 @@ if out_md:
     md.append(f"- **System:** {sys_line}")
     md.append(f"- **Binary:** `{os.path.basename(strata_bin)}` (built {bin_mtime}{' · STALE' if bin_stale else ''})")
     md.append(f"- **Model:** {model_line}")
-    if model == "inkling2":
+    if model in ("inkling2", "qwen4"):
         md.append(f"- **Engine Config:** Prefill `{'INT8' if int8_prefill else 'FP16'}` · KV `{kv_lbl}` · Speculative `{turbo_detail}` (K={draft_k})")
     if not swarm_only:
         md.append(f"- **Peak:** {peak_line}")

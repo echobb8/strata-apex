@@ -479,21 +479,26 @@ struct SafetensorsFile {
  * 3. Config Validation & Slice Allocation Helpers
  * ============================================================================ */
 
-static bool json_eq_u32(const JsonVal* obj, const char* key, uint32_t want) {
+static bool json_get_u32(const JsonVal* obj, const char* key, uint32_t& out) {
     if (!obj) return false;
     const JsonVal* v = obj->get(key);
-    return v && v->kind == JsonVal::J_NUM && static_cast<uint64_t>(v->num) == want;
+    if (!v || v->kind != JsonVal::J_NUM || v->num < 0.0) return false;
+    out = static_cast<uint32_t>(v->num + 0.5);
+    return true;
 }
 
-static bool json_near_f32(const JsonVal* obj, const char* key, float want) {
+static bool json_get_f32(const JsonVal* obj, const char* key, float& out) {
     if (!obj) return false;
     const JsonVal* v = obj->get(key);
     if (!v || v->kind != JsonVal::J_NUM) return false;
-    const double tol = std::max(1e-6 * std::fabs(static_cast<double>(want)), 1e-12);
-    return std::fabs(v->num - static_cast<double>(want)) <= tol;
+    out = static_cast<float>(v->num);
+    return true;
 }
 
-static bool parse_and_validate_dflash2_config(const std::string& hf_dir, StrataDFlash2Config& cfg) {
+static bool parse_and_validate_dflash2_config(
+    const std::string&   hf_dir,
+    StrataDFlash2Header& hdr_out
+) {
     std::string text;
     if (!read_file_to_string(hf_dir + "/config.json", text)) {
         std::fprintf(stderr, "[dflash2] ERROR: cannot read %s/config.json\n", hf_dir.c_str());
@@ -511,81 +516,108 @@ static bool parse_and_validate_dflash2_config(const std::string& hf_dir, StrataD
         return false;
     }
 
+    StrataDFlash2Config& cfg = hdr_out.cfg;
+    std::memset(&cfg, 0, sizeof(cfg));
+    std::memset(hdr_out.extra_target_layer_ids, 0, sizeof(hdr_out.extra_target_layer_ids));
+
     bool ok = true;
-    ok = ok && json_eq_u32(&root, "num_hidden_layers", STRATA_DFLASH2_NUM_LAYERS);
-    ok = ok && json_eq_u32(&root, "hidden_size", STRATA_DFLASH2_HIDDEN_SIZE);
-    ok = ok && json_eq_u32(&root, "intermediate_size", STRATA_DFLASH2_INTERMEDIATE_SIZE);
-    ok = ok && json_eq_u32(&root, "num_attention_heads", STRATA_DFLASH2_NUM_Q_HEADS);
-    ok = ok && json_eq_u32(&root, "num_key_value_heads", STRATA_DFLASH2_NUM_KV_HEADS);
-    ok = ok && json_eq_u32(&root, "head_dim", STRATA_DFLASH2_HEAD_DIM);
-    ok = ok && json_eq_u32(&root, "sliding_window", STRATA_DFLASH2_SLIDING_WINDOW);
-    ok = ok && json_eq_u32(&root, "num_target_layers", 48U);
-    ok = ok && json_eq_u32(&root, "vocab_size", STRATA_DFLASH2_VOCAB_PADDED);
-    ok = ok && json_near_f32(&root, "rms_norm_eps", STRATA_DFLASH2_RMS_NORM_EPS);
+    ok = ok && json_get_u32(&root, "num_hidden_layers", cfg.num_layers);
+    ok = ok && json_get_u32(&root, "hidden_size", cfg.hidden_size);
+    ok = ok && json_get_u32(&root, "intermediate_size", cfg.intermediate_size);
+    ok = ok && json_get_u32(&root, "num_attention_heads", cfg.num_attention_heads);
+    ok = ok && json_get_u32(&root, "num_key_value_heads", cfg.num_key_value_heads);
+    ok = ok && json_get_u32(&root, "head_dim", cfg.head_dim);
+    ok = ok && json_get_u32(&root, "sliding_window", cfg.sliding_window);
+    ok = ok && json_get_u32(&root, "vocab_size", cfg.vocab_size_padded);
+    ok = ok && json_get_f32(&root, "rms_norm_eps", cfg.rms_norm_eps);
 
-    const JsonVal* is_causal_v = root.get("is_causal");
-    if (!is_causal_v || is_causal_v->kind != JsonVal::J_BOOL || is_causal_v->b) ok = false;
-
-    const JsonVal* rp = root.get("rope_parameters");
-    if (rp && rp->kind == JsonVal::J_OBJ) {
-        ok = ok && json_near_f32(rp, "rope_theta", STRATA_DFLASH2_ROPE_THETA);
-    } else {
-        ok = ok && json_near_f32(&root, "rope_theta", STRATA_DFLASH2_ROPE_THETA);
+    /* Optional `num_target_layers` (null in RadixArk/Qwen4-35B-A3B-Dflash2 -> inferred from target_layer_ids) */
+    uint32_t n_tgt_layers = 0U;
+    if (!json_get_u32(&root, "num_target_layers", n_tgt_layers)) {
+        (void)json_get_u32(dc, "num_target_layers", n_tgt_layers);
     }
 
-    ok = ok && json_eq_u32(dc, "block_size", STRATA_DFLASH2_BLOCK_SIZE);
-    ok = ok && json_eq_u32(dc, "mask_token_id", STRATA_DFLASH2_MASK_TOKEN_ID);
-    ok = ok && json_eq_u32(dc, "conv_kernel_size", STRATA_DFLASH2_CONV_KERNEL_SIZE);
-    ok = ok && json_eq_u32(dc, "conv_group_size", STRATA_DFLASH2_CONV_GROUP_SIZE);
-    ok = ok && json_eq_u32(dc, "selector_rank", STRATA_DFLASH2_SELECTOR_RANK);
-    ok = ok && json_eq_u32(dc, "selector_top_k", STRATA_DFLASH2_SELECTOR_TOP_K);
-    ok = ok && json_near_f32(dc, "final_logit_softcapping", STRATA_DFLASH2_SOFTCAP);
+    const JsonVal* is_causal_v = root.get("is_causal");
+    if (is_causal_v && is_causal_v->kind == JsonVal::J_BOOL) {
+        cfg.is_causal = is_causal_v->b ? 1U : 0U;
+    } else {
+        cfg.is_causal = 0U;
+    }
 
-    const JsonVal* scm = dc->get("selector_softcap_mode");
-    if (!scm || scm->kind != JsonVal::J_STR || scm->str != "after_correction") ok = false;
+    const JsonVal* rp = root.get("rope_parameters");
+    if (!(rp && rp->kind == JsonVal::J_OBJ && json_get_f32(rp, "rope_theta", cfg.rope_theta))) {
+        ok = ok && json_get_f32(&root, "rope_theta", cfg.rope_theta);
+    }
+
+    if (!json_get_u32(dc, "block_size", cfg.block_size)) {
+        ok = ok && json_get_u32(&root, "block_size", cfg.block_size);
+    }
+    ok = ok && json_get_u32(dc, "mask_token_id", cfg.mask_token_id);
+    ok = ok && json_get_u32(dc, "conv_kernel_size", cfg.conv_kernel_size);
+    ok = ok && json_get_u32(dc, "conv_group_size", cfg.conv_group_size);
+    ok = ok && json_get_u32(dc, "selector_rank", cfg.selector_rank);
+    ok = ok && json_get_u32(dc, "selector_top_k", cfg.selector_top_k);
+
+    /* Optional `final_logit_softcapping` (30.0 on Inkling-2; null/absent => 0.0 disabled on Qwen4) */
+    float softcap = 0.0f;
+    if (json_get_f32(dc, "final_logit_softcapping", softcap) && softcap > 0.0f) {
+        cfg.final_logit_softcapping = softcap;
+        const JsonVal* scm = dc->get("selector_softcap_mode");
+        cfg.selector_softcap_mode = (scm && scm->kind == JsonVal::J_STR && scm->str == "before_correction")
+            ? STRATA_DFLASH2_SOFTCAP_BEFORE_CORRECTION
+            : STRATA_DFLASH2_SOFTCAP_AFTER_CORRECTION;
+    } else {
+        cfg.final_logit_softcapping = 0.0f;
+        cfg.selector_softcap_mode   = STRATA_DFLASH2_SOFTCAP_AFTER_CORRECTION;
+    }
 
     const JsonVal* tids = dc->get("target_layer_ids");
-    const uint32_t expect_taps[4] = {5U, 23U, 41U, 48U};
-    if (!tids || tids->kind != JsonVal::J_ARR || tids->arr.size() != 4) {
+    if (!tids || tids->kind != JsonVal::J_ARR || tids->arr.empty() ||
+        tids->arr.size() > STRATA_DFLASH2_MAX_TAPS) {
         ok = false;
     } else {
-        for (size_t i = 0; i < 4; ++i) {
-            if (tids->arr[i].kind != JsonVal::J_NUM ||
-                static_cast<uint32_t>(tids->arr[i].num) != expect_taps[i]) {
-                ok = false;
+        cfg.num_taps = static_cast<uint32_t>(tids->arr.size());
+        uint32_t max_tid = 0U;
+        for (size_t i = 0; i < tids->arr.size(); ++i) {
+            if (tids->arr[i].kind != JsonVal::J_NUM) { ok = false; break; }
+            const uint32_t lid = static_cast<uint32_t>(tids->arr[i].num + 0.5);
+            if (lid > max_tid) max_tid = lid;
+            if (i < STRATA_DFLASH2_NUM_TAPS) {
+                cfg.target_layer_ids[i] = lid;
+            } else {
+                hdr_out.extra_target_layer_ids[i - STRATA_DFLASH2_NUM_TAPS] = lid;
             }
         }
+        cfg.num_target_layers = (n_tgt_layers > 0U) ? n_tgt_layers : (max_tid + 1U);
+    }
+
+    /* Architectural sanity checks (supports Inkling-2-Mini AND Qwen4-35B-A3B DFlash2) */
+    ok = ok && (cfg.num_layers >= 1U && cfg.num_layers <= STRATA_DFLASH2_MAX_LAYERS);
+    ok = ok && (cfg.hidden_size >= 256U && cfg.hidden_size <= STRATA_DFLASH2_HIDDEN_SIZE && (cfg.hidden_size % 64U) == 0U);
+    ok = ok && (cfg.intermediate_size >= 256U && (cfg.intermediate_size % 64U) == 0U);
+    ok = ok && (cfg.head_dim == STRATA_DFLASH2_HEAD_DIM);
+    ok = ok && (cfg.num_attention_heads >= 1U && cfg.num_key_value_heads >= 1U &&
+                (cfg.num_attention_heads % cfg.num_key_value_heads) == 0U);
+    ok = ok && (cfg.sliding_window == STRATA_DFLASH2_SLIDING_WINDOW);
+    ok = ok && (cfg.block_size >= 2U && cfg.block_size <= STRATA_DFLASH2_BLOCK_SIZE);
+    ok = ok && (cfg.conv_kernel_size == STRATA_DFLASH2_CONV_KERNEL_SIZE);
+    ok = ok && (cfg.conv_group_size == STRATA_DFLASH2_CONV_GROUP_SIZE && (cfg.hidden_size % cfg.conv_group_size) == 0U);
+    ok = ok && (cfg.selector_rank == STRATA_DFLASH2_SELECTOR_RANK);
+    ok = ok && (cfg.selector_top_k == STRATA_DFLASH2_SELECTOR_TOP_K);
+
+    /* Unpadded vocab: Inkling-2 trims padded 201024 -> 200058; Qwen4 / others use vocab_size directly. */
+    if (cfg.vocab_size_padded == STRATA_DFLASH2_VOCAB_PADDED && cfg.hidden_size == STRATA_DFLASH2_HIDDEN_SIZE) {
+        cfg.vocab_size_unpadded = STRATA_DFLASH2_VOCAB_UNPADDED;
+    } else {
+        uint32_t dv = 0U;
+        cfg.vocab_size_unpadded = (json_get_u32(&root, "draft_vocab_size", dv) && dv > 0U && dv <= cfg.vocab_size_padded)
+            ? dv : cfg.vocab_size_padded;
     }
 
     if (!ok) {
-        std::fprintf(stderr, "[dflash2] ERROR: config.json does not match incoai/Inkling-2-Mini-DFlash2\n");
+        std::fprintf(stderr, "[dflash2] ERROR: unsupported DFlash2 config.json in %s\n", hf_dir.c_str());
         return false;
     }
-
-    std::memset(&cfg, 0, sizeof(cfg));
-    cfg.num_layers              = STRATA_DFLASH2_NUM_LAYERS;
-    cfg.hidden_size             = STRATA_DFLASH2_HIDDEN_SIZE;
-    cfg.intermediate_size       = STRATA_DFLASH2_INTERMEDIATE_SIZE;
-    cfg.num_attention_heads     = STRATA_DFLASH2_NUM_Q_HEADS;
-    cfg.num_key_value_heads     = STRATA_DFLASH2_NUM_KV_HEADS;
-    cfg.head_dim                = STRATA_DFLASH2_HEAD_DIM;
-    cfg.sliding_window          = STRATA_DFLASH2_SLIDING_WINDOW;
-    cfg.block_size              = STRATA_DFLASH2_BLOCK_SIZE;
-    cfg.mask_token_id           = STRATA_DFLASH2_MASK_TOKEN_ID;
-    cfg.num_target_layers       = 48U;
-    cfg.num_taps                = STRATA_DFLASH2_NUM_TAPS;
-    cfg.is_causal               = 0U;
-    for (int i = 0; i < 4; ++i) cfg.target_layer_ids[i] = expect_taps[i];
-    cfg.conv_kernel_size        = STRATA_DFLASH2_CONV_KERNEL_SIZE;
-    cfg.conv_group_size         = STRATA_DFLASH2_CONV_GROUP_SIZE;
-    cfg.selector_rank           = STRATA_DFLASH2_SELECTOR_RANK;
-    cfg.selector_top_k          = STRATA_DFLASH2_SELECTOR_TOP_K;
-    cfg.selector_softcap_mode   = STRATA_DFLASH2_SOFTCAP_AFTER_CORRECTION;
-    cfg.vocab_size_unpadded     = STRATA_DFLASH2_VOCAB_UNPADDED;
-    cfg.vocab_size_padded       = STRATA_DFLASH2_VOCAB_PADDED;
-    cfg.rms_norm_eps            = STRATA_DFLASH2_RMS_NORM_EPS;
-    cfg.rope_theta              = STRATA_DFLASH2_ROPE_THETA;
-    cfg.final_logit_softcapping = STRATA_DFLASH2_SOFTCAP;
     return true;
 }
 
@@ -991,6 +1023,7 @@ static void cpu_grouped_conv_block(
 struct CpuWeightSource {
     const StrataDFlash2Sidecar* sidecar = nullptr;
     const SafetensorsFile*      hf      = nullptr;
+    StrataDFlash2Config         cfg{};
 
     bool load_matrix(const StrataDFlash2TensorSlice* sl, const std::string& hf_name,
                      const std::vector<uint64_t>& shape, std::vector<float>& out) const {
@@ -1007,7 +1040,7 @@ struct CpuWeightSource {
     }
 
     bool load_codebook_row(bool is_pred, uint32_t token_id, float* out_row) const {
-        if (token_id >= STRATA_DFLASH2_VOCAB_UNPADDED) return false;
+        if (token_id >= cfg.vocab_size_unpadded) return false;
         if (sidecar) {
             const StrataDFlash2TensorSlice& sl = is_pred ? sidecar->hdr.selector_pred_codebook
                                                          : sidecar->hdr.selector_succ_codebook;
@@ -1016,13 +1049,17 @@ struct CpuWeightSource {
         }
         const std::string name = is_pred ? "candidate_selector.predecessor_codebook"
                                          : "candidate_selector.successor_codebook";
-        const uint16_t* p = hf->get_bf16(name, {STRATA_DFLASH2_VOCAB_PADDED, STRATA_DFLASH2_SELECTOR_RANK});
+        const uint16_t* p = hf->get_bf16(name, {cfg.vocab_size_padded, cfg.selector_rank});
         if (!p) return false;
-        const uint16_t* row = p + static_cast<size_t>(token_id) * STRATA_DFLASH2_SELECTOR_RANK;
-        for (uint32_t i = 0; i < STRATA_DFLASH2_SELECTOR_RANK; ++i) out_row[i] = bf16_to_f32_scalar(row[i]);
+        const uint16_t* row = p + static_cast<size_t>(token_id) * cfg.selector_rank;
+        for (uint32_t i = 0; i < cfg.selector_rank; ++i) out_row[i] = bf16_to_f32_scalar(row[i]);
         return true;
     }
 };
+
+static inline float apply_optional_softcap(float x, float cap) {
+    return (cap > 0.0f) ? (cap * std::tanh(x / cap)) : x;
+}
 
 } /* namespace */
 
@@ -1031,12 +1068,31 @@ struct CpuWeightSource {
  * ============================================================================ */
 
 struct StrataDFlash2CpuCtx {
-    /* Per-layer FP32 SWA-2048 ring: [5][2048][1024] each for K and V. */
+    /* Per-layer FP32 SWA-2048 ring: [num_layers][sliding_window][kv_dim] each for K and V. */
     std::vector<float> ring_k;
     std::vector<float> ring_v;
-    uint32_t           from_pos = 0U;
-    uint32_t           end_pos  = 0U;
+    uint32_t           num_layers     = STRATA_DFLASH2_NUM_LAYERS;
+    uint32_t           sliding_window = STRATA_DFLASH2_SLIDING_WINDOW;
+    uint32_t           kv_dim         = STRATA_DFLASH2_KV_DIM;
+    uint32_t           from_pos       = 0U;
+    uint32_t           end_pos        = 0U;
 };
+
+static void cpu_ctx_ensure_shape(StrataDFlash2CpuCtx* ctx, const StrataDFlash2Config& cfg) {
+    const uint32_t nl = cfg.num_layers;
+    const uint32_t win = cfg.sliding_window;
+    const uint32_t kv = cfg.num_key_value_heads * cfg.head_dim;
+    const size_t want = static_cast<size_t>(nl) * win * kv;
+    if (ctx->num_layers != nl || ctx->sliding_window != win || ctx->kv_dim != kv || ctx->ring_k.size() != want) {
+        ctx->num_layers     = nl;
+        ctx->sliding_window = win;
+        ctx->kv_dim         = kv;
+        ctx->ring_k.assign(want, 0.0f);
+        ctx->ring_v.assign(want, 0.0f);
+        ctx->from_pos       = 0U;
+        ctx->end_pos        = 0U;
+    }
+}
 
 static int cpu_ingest_ctx_impl(
     const CpuWeightSource& ws,
@@ -1048,12 +1104,15 @@ static int cpu_ingest_ctx_impl(
     if (!ctx || (!taps_f32 && n_ctx > 0U)) return -1;
     if (n_ctx == 0U) return 0;
 
-    const uint32_t H    = STRATA_DFLASH2_HIDDEN_SIZE;
-    const uint32_t T4H  = STRATA_DFLASH2_NUM_TAPS * H;
-    const uint32_t KV   = STRATA_DFLASH2_KV_DIM;
-    const uint32_t NKV  = STRATA_DFLASH2_NUM_KV_HEADS;
-    const uint32_t HD   = STRATA_DFLASH2_HEAD_DIM;
-    const uint32_t WIN  = STRATA_DFLASH2_SLIDING_WINDOW;
+    const StrataDFlash2Config& cfg = ws.cfg;
+    cpu_ctx_ensure_shape(ctx, cfg);
+
+    const uint32_t H    = cfg.hidden_size;
+    const uint32_t TNH  = cfg.num_taps * H;
+    const uint32_t NKV  = cfg.num_key_value_heads;
+    const uint32_t HD   = cfg.head_dim;
+    const uint32_t KV   = NKV * HD;
+    const uint32_t WIN  = cfg.sliding_window;
 
     if (pos0 > ctx->end_pos || ctx->end_pos == 0U) {
         ctx->from_pos = pos0;
@@ -1061,20 +1120,20 @@ static int cpu_ingest_ctx_impl(
 
     const uint32_t skip = (n_ctx > WIN) ? (n_ctx - WIN) : 0U;
     const uint32_t n    = n_ctx - skip;
-    const float*   src  = taps_f32 + static_cast<size_t>(skip) * T4H;
+    const float*   src  = taps_f32 + static_cast<size_t>(skip) * TNH;
     const uint32_t p0   = pos0 + skip;
 
     std::vector<float> fc_w, hnorm_w;
-    if (!ws.load_matrix(ws.sidecar ? &ws.sidecar->hdr.fc : nullptr, "fc.weight", {H, T4H}, fc_w)) return -2;
+    if (!ws.load_matrix(ws.sidecar ? &ws.sidecar->hdr.fc : nullptr, "fc.weight", {H, TNH}, fc_w)) return -2;
     if (!ws.load_matrix(ws.sidecar ? &ws.sidecar->hdr.hidden_norm : nullptr, "hidden_norm.weight", {H}, hnorm_w)) return -3;
 
     std::vector<float> c1(static_cast<size_t>(n) * H);
     std::vector<float> ctx_h(static_cast<size_t>(n) * H);
-    cpu_linear_f32(src, fc_w.data(), c1.data(), n, H, T4H);
-    cpu_rmsnorm_rows(c1.data(), hnorm_w.data(), ctx_h.data(), n, H, STRATA_DFLASH2_RMS_NORM_EPS);
+    cpu_linear_f32(src, fc_w.data(), c1.data(), n, H, TNH);
+    cpu_rmsnorm_rows(c1.data(), hnorm_w.data(), ctx_h.data(), n, H, cfg.rms_norm_eps);
 
     std::vector<float> wk, wv, kn, k_raw(static_cast<size_t>(n) * KV), v_raw(static_cast<size_t>(n) * KV);
-    for (uint32_t l = 0; l < STRATA_DFLASH2_NUM_LAYERS; ++l) {
+    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
         const StrataDFlash2LayerDesc* ld = ws.sidecar ? &ws.sidecar->hdr.layers[l] : nullptr;
         const std::string pfx = "layers." + std::to_string(l) + ".";
         if (!ws.load_matrix(ld ? &ld->k_proj : nullptr, pfx + "self_attn.k_proj.weight", {KV, H}, wk)) return -4;
@@ -1095,8 +1154,8 @@ static int cpu_ingest_ctx_impl(
             const float* src_v = v_raw.data() + static_cast<size_t>(i) * KV;
             std::memcpy(dst_v, src_v, KV * sizeof(float));
             for (uint32_t kh = 0; kh < NKV; ++kh) {
-                cpu_rmsnorm_rows(src_k + kh * HD, kn.data(), dst_k + kh * HD, 1U, HD, STRATA_DFLASH2_RMS_NORM_EPS);
-                cpu_neox_rope_head(dst_k + kh * HD, HD, pos, STRATA_DFLASH2_ROPE_THETA);
+                cpu_rmsnorm_rows(src_k + kh * HD, kn.data(), dst_k + kh * HD, 1U, HD, cfg.rms_norm_eps);
+                cpu_neox_rope_head(dst_k + kh * HD, HD, pos, cfg.rope_theta);
             }
         }
     }
@@ -1112,6 +1171,7 @@ static int cpu_ref_block_impl(
     const CpuWeightSource&     ws,
     const StrataDFlash2CpuCtx* ctx,
     const float*               block_embeds_f32,
+    uint32_t                   block_len,
     uint32_t                   anchor_id,
     uint32_t                   anchor_pos,
     StrataDFlash2Top16Callback top16_cb,
@@ -1124,22 +1184,24 @@ static int cpu_ref_block_impl(
     if (!block_embeds_f32 || !out) return -1;
     std::memset(out, 0, sizeof(*out));
 
-    const uint32_t B     = STRATA_DFLASH2_BLOCK_SIZE;
-    const uint32_t H     = STRATA_DFLASH2_HIDDEN_SIZE;
-    const uint32_t INTER = STRATA_DFLASH2_INTERMEDIATE_SIZE;
-    const uint32_t NQ    = STRATA_DFLASH2_NUM_Q_HEADS;
-    const uint32_t NKV   = STRATA_DFLASH2_NUM_KV_HEADS;
-    const uint32_t HD    = STRATA_DFLASH2_HEAD_DIM;
-    const uint32_t QDIM  = STRATA_DFLASH2_Q_DIM;
-    const uint32_t KVDIM = STRATA_DFLASH2_KV_DIM;
-    const uint32_t WIN   = STRATA_DFLASH2_SLIDING_WINDOW;
-    const uint32_t CDIM  = STRATA_DFLASH2_CONV_PROJ_DIM;
-    const uint32_t RANK  = STRATA_DFLASH2_SELECTOR_RANK;
-    const uint32_t TOP   = STRATA_DFLASH2_SELECTOR_TOP_K;
-    const float    eps   = STRATA_DFLASH2_RMS_NORM_EPS;
-    const float    theta = STRATA_DFLASH2_ROPE_THETA;
+    const StrataDFlash2Config& cfg = ws.cfg;
+    const uint32_t B     = (block_len >= 2U && block_len <= cfg.block_size) ? block_len : cfg.block_size;
+    const uint32_t H     = cfg.hidden_size;
+    const uint32_t INTER = cfg.intermediate_size;
+    const uint32_t NQ    = cfg.num_attention_heads;
+    const uint32_t NKV   = cfg.num_key_value_heads;
+    const uint32_t HD    = cfg.head_dim;
+    const uint32_t QDIM  = NQ * HD;
+    const uint32_t KVDIM = NKV * HD;
+    const uint32_t WIN   = cfg.sliding_window;
+    const uint32_t CDIM  = 2U * cfg.conv_kernel_size * (H / cfg.conv_group_size);
+    const uint32_t RANK  = cfg.selector_rank;
+    const uint32_t TOP   = cfg.selector_top_k;
+    const float    eps   = cfg.rms_norm_eps;
+    const float    theta = cfg.rope_theta;
     const float    scale = 1.0f / std::sqrt(static_cast<float>(HD));
-    const float    cap   = STRATA_DFLASH2_SOFTCAP;
+    const float    cap   = cfg.final_logit_softcapping;
+    const bool     is_causal = (cfg.is_causal != 0U);
 
     std::vector<float> x(B * H);
     std::memcpy(x.data(), block_embeds_f32, B * H * sizeof(float));
@@ -1153,7 +1215,7 @@ static int cpu_ref_block_impl(
     std::vector<float> w_ab, w_ap, w_mb, w_mp;
     std::vector<float> w_q, w_k, w_v, w_o, w_g, w_u, w_d;
 
-    for (uint32_t l = 0; l < STRATA_DFLASH2_NUM_LAYERS; ++l) {
+    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
         const StrataDFlash2LayerDesc* ld = ws.sidecar ? &ws.sidecar->hdr.layers[l] : nullptr;
         const std::string pfx = "layers." + std::to_string(l) + ".";
 
@@ -1199,17 +1261,19 @@ static int cpu_ref_block_impl(
             }
         }
 
-        /* 3. Non-causal SWA-2048 GQA-4 Attention over [ctx_lo .. ctx_end-1] U [0 .. B-1] */
-        const float* lk = (ctx != nullptr) ? (ctx->ring_k.data() + static_cast<size_t>(l) * WIN * KVDIM) : nullptr;
-        const float* lv = (ctx != nullptr) ? (ctx->ring_v.data() + static_cast<size_t>(l) * WIN * KVDIM) : nullptr;
+        /* 3. Causal or Non-Causal SWA-2048 GQA Attention over [ctx_lo .. ctx_end-1] U [0 .. blk_lim-1] */
+        const bool has_ctx = (ctx != nullptr && ctx->kv_dim == KVDIM && ctx->sliding_window == WIN);
+        const float* lk = has_ctx ? (ctx->ring_k.data() + static_cast<size_t>(l) * WIN * KVDIM) : nullptr;
+        const float* lv = has_ctx ? (ctx->ring_v.data() + static_cast<size_t>(l) * WIN * KVDIM) : nullptr;
         std::vector<double> scores_buf;
         for (uint32_t t = 0; t < B; ++t) {
             const uint32_t pos = anchor_pos + t;
             uint32_t lo = (pos >= (WIN - 1U)) ? (pos - (WIN - 1U)) : 0U;
-            if (ctx != nullptr && lo < ctx->from_pos) lo = ctx->from_pos;
-            const uint32_t ctx_end = (ctx != nullptr) ? std::min(anchor_pos, ctx->end_pos) : 0U;
-            const uint32_t n_ctx   = (ctx != nullptr && ctx_end > lo) ? (ctx_end - lo) : 0U;
-            const uint32_t total_k = n_ctx + B;
+            if (has_ctx && lo < ctx->from_pos) lo = ctx->from_pos;
+            const uint32_t ctx_end = has_ctx ? std::min(anchor_pos, ctx->end_pos) : 0U;
+            const uint32_t n_ctx   = (has_ctx && ctx_end > lo) ? (ctx_end - lo) : 0U;
+            const uint32_t blk_lim = is_causal ? (t + 1U) : B;
+            const uint32_t total_k = n_ctx + blk_lim;
             scores_buf.resize(total_k);
 
             for (uint32_t hq = 0; hq < NQ; ++hq) {
@@ -1273,7 +1337,7 @@ static int cpu_ref_block_impl(
         cpu_grouped_conv_block(proj_out.data(), dyn.data(), w_mb.data(), 1U, x.data(), true, B, H);
     }
 
-    /* Final RMSNorm -> out->h_final [8, 2304] */
+    /* Final RMSNorm -> out->h_final [B, H] */
     std::vector<float> w_fnorm, w_hproj;
     if (!ws.load_matrix(ws.sidecar ? &ws.sidecar->hdr.final_norm : nullptr, "norm.weight", {H}, w_fnorm)) return -25;
     if (!ws.load_matrix(ws.sidecar ? &ws.sidecar->hdr.selector_hidden_proj : nullptr,
@@ -1281,8 +1345,8 @@ static int cpu_ref_block_impl(
 
     cpu_rmsnorm_rows(x.data(), w_fnorm.data(), out->h_final, B, H, eps);
 
-    /* Selector hidden projection on draft rows 1..7 -> [7, 256] */
-    const uint32_t K = STRATA_DFLASH2_MAX_DRAFT_K;
+    /* Selector hidden projection on draft rows 1..B-1 -> [K, 256] */
+    const uint32_t K = B - 1U;
     cpu_linear_f32(out->h_final + H, w_hproj.data(), out->selector_g, K, RANK, H);
 
     if (!top16_cb) return 0;
@@ -1300,7 +1364,7 @@ static int cpu_ref_block_impl(
         }
     }
 
-    /* Build full [7, 16, 16] selector lattice with softcap = 30.0 AFTER correction */
+    /* Build full [K, 16, 16] selector lattice (optional softcap AFTER correction; disabled when cap <= 0) */
     float pred_vec[STRATA_DFLASH2_SELECTOR_RANK];
     float succ_vecs[STRATA_DFLASH2_SELECTOR_TOP_K][STRATA_DFLASH2_SELECTOR_RANK];
     for (uint32_t t = 0; t < K; ++t) {
@@ -1325,12 +1389,12 @@ static int cpu_ref_block_impl(
                     dot += static_cast<double>(pg[r]) * static_cast<double>(succ_vecs[c][r]);
                 }
                 const float raw_s = out->raw_unary[t][c] + static_cast<float>(dot);
-                out->lattice_scores[t][p][c] = cap * std::tanh(raw_s / cap);
+                out->lattice_scores[t][p][c] = apply_optional_softcap(raw_s, cap);
             }
         }
     }
 
-    /* Walk 7 steps over the lattice */
+    /* Walk K steps over the lattice */
     uint32_t prev_idx = 0U;
     const bool is_sampled = (temperature > 0.0f && std::isfinite(temperature));
     const float inv_t = is_sampled ? (1.0f / temperature) : 0.0f;
@@ -1361,7 +1425,7 @@ static int cpu_ref_block_impl(
                 float hh = -std::numeric_limits<float>::infinity();
                 float u_cap[STRATA_DFLASH2_SELECTOR_TOP_K];
                 for (uint32_t c = 0; c < TOP; ++c) {
-                    u_cap[c] = cap * std::tanh(out->raw_unary[t][c] / cap);
+                    u_cap[c] = apply_optional_softcap(out->raw_unary[t][c], cap);
                     if (u_cap[c] > hh) hh = u_cap[c];
                 }
                 double z1 = 0.0;
@@ -1420,34 +1484,35 @@ int strata_dflash2_convert_hf(
     hdr.magic               = STRATA_DFLASH2_MAGIC_U64;
     hdr.version             = STRATA_DFLASH2_FORMAT_VERSION;
     hdr.header_padded_bytes = STRATA_DFLASH2_HEADER_PADDED_BYTES;
-    if (!parse_and_validate_dflash2_config(hf_dir, hdr.cfg)) return -3;
+    if (!parse_and_validate_dflash2_config(hf_dir, hdr)) return -3;
 
     SafetensorsFile sf;
     if (!sf.open(hf_dir + "/model.safetensors")) {
         std::fprintf(stderr, "[dflash2] ERROR: failed to open %s/model.safetensors\n", hf_dir.c_str());
         return -4;
     }
-    if (sf.tensors.size() != 81U) {
-        std::fprintf(stderr, "[dflash2] ERROR: expected 81 tensors in model.safetensors, found %zu\n",
-                     sf.tensors.size());
+    const uint32_t expected_tensors = 6U + 15U * hdr.cfg.num_layers;
+    if (sf.tensors.size() != expected_tensors) {
+        std::fprintf(stderr, "[dflash2] ERROR: expected %u tensors in model.safetensors, found %zu\n",
+                     expected_tensors, sf.tensors.size());
         return -5;
     }
     hdr.num_tensors = static_cast<uint32_t>(sf.tensors.size());
 
-    const uint32_t H     = STRATA_DFLASH2_HIDDEN_SIZE;
-    const uint32_t INTER = STRATA_DFLASH2_INTERMEDIATE_SIZE;
-    const uint32_t QDIM  = STRATA_DFLASH2_Q_DIM;
-    const uint32_t KVDIM = STRATA_DFLASH2_KV_DIM;
-    const uint32_t HD    = STRATA_DFLASH2_HEAD_DIM;
-    const uint32_t CDIM  = STRATA_DFLASH2_CONV_PROJ_DIM;
-    const uint32_t RANK  = STRATA_DFLASH2_SELECTOR_RANK;
-    const uint32_t T4H   = STRATA_DFLASH2_NUM_TAPS * H;
-    const uint32_t V_UNP = STRATA_DFLASH2_VOCAB_UNPADDED;
-    const uint32_t V_PAD = STRATA_DFLASH2_VOCAB_PADDED;
+    const uint32_t H     = hdr.cfg.hidden_size;
+    const uint32_t INTER = hdr.cfg.intermediate_size;
+    const uint32_t HD    = hdr.cfg.head_dim;
+    const uint32_t QDIM  = hdr.cfg.num_attention_heads * HD;
+    const uint32_t KVDIM = hdr.cfg.num_key_value_heads * HD;
+    const uint32_t CDIM  = 2U * hdr.cfg.conv_kernel_size * (H / hdr.cfg.conv_group_size);
+    const uint32_t RANK  = hdr.cfg.selector_rank;
+    const uint32_t TNH   = hdr.cfg.num_taps * H;
+    const uint32_t V_UNP = hdr.cfg.vocab_size_unpadded;
+    const uint32_t V_PAD = hdr.cfg.vocab_size_padded;
 
     uint64_t cursor = STRATA_DFLASH2_HEADER_PADDED_BYTES;
     std::vector<ConvertTask> tasks;
-    tasks.reserve(81);
+    tasks.reserve(expected_tensors);
 
     auto add_task = [&](const std::string& hf_name,
                         const std::vector<uint64_t>& hf_shape,
@@ -1472,22 +1537,22 @@ int strata_dflash2_convert_hf(
     };
 
     /* Global tensors */
-    if (!add_task("fc.weight", {H, T4H}, fc_dt, H, T4H, hdr.fc)) return -6;
+    if (!add_task("fc.weight", {H, TNH}, fc_dt, H, TNH, hdr.fc)) return -6;
     if (!add_task("hidden_norm.weight", {H}, STRATA_DFLASH2_DTYPE_F32, H, 1U, hdr.hidden_norm)) return -6;
     if (!add_task("norm.weight", {H}, STRATA_DFLASH2_DTYPE_F32, H, 1U, hdr.final_norm)) return -6;
     if (!add_task("candidate_selector.hidden_projection.weight", {RANK, H},
                   STRATA_DFLASH2_DTYPE_F16, RANK, H, hdr.selector_hidden_proj)) return -6;
-    /* Trim padded rows 200058..201023 (unused storage padding) while checking valid unpadded rows. */
+    /* Trim optional padded vocab rows when V_UNP < V_PAD (Inkling-2); exact full rows on Qwen4. */
     if (!add_task("candidate_selector.predecessor_codebook", {V_PAD, RANK},
                   codebook_dt, V_UNP, RANK, hdr.selector_pred_codebook)) return -6;
     if (!add_task("candidate_selector.successor_codebook", {V_PAD, RANK},
                   codebook_dt, V_UNP, RANK, hdr.selector_succ_codebook)) return -6;
 
-    /* 5 Decoder layers */
+    /* Decoder layers */
     uint64_t active_block_bytes = hdr.final_norm.bytes + hdr.selector_hidden_proj.bytes;
     uint64_t ctx_ingest_bytes   = hdr.fc.bytes + hdr.hidden_norm.bytes;
 
-    for (uint32_t l = 0; l < STRATA_DFLASH2_NUM_LAYERS; ++l) {
+    for (uint32_t l = 0; l < hdr.cfg.num_layers; ++l) {
         StrataDFlash2LayerDesc& ld = hdr.layers[l];
         ld.layer_idx = l;
         const std::string pfx = "layers." + std::to_string(l) + ".";
@@ -1521,7 +1586,7 @@ int strata_dflash2_convert_hf(
         ctx_ingest_bytes += ld.k_proj.bytes + ld.v_proj.bytes + ld.k_norm.bytes;
     }
 
-    if (tasks.size() != 81U) return -8;
+    if (tasks.size() != expected_tensors) return -8;
 
     /* Sparse gather ~209 rows x 256 x 2B (~107 KiB) per stream from codebooks */
     active_block_bytes += 209ULL * RANK * ((codebook_dt == STRATA_DFLASH2_DTYPE_F16) ? 2ULL : 1ULL);
@@ -1530,8 +1595,8 @@ int strata_dflash2_convert_hf(
     hdr.active_bytes_per_block   = active_block_bytes;
     hdr.ctx_ingest_bytes_per_tok = ctx_ingest_bytes;
     hdr.kv_ring_bytes_per_stream =
-        static_cast<uint64_t>(STRATA_DFLASH2_NUM_LAYERS) * 2ULL *
-        STRATA_DFLASH2_SLIDING_WINDOW * KVDIM * 2ULL;
+        static_cast<uint64_t>(hdr.cfg.num_layers) * 2ULL *
+        hdr.cfg.sliding_window * KVDIM * 2ULL;
 
     std::vector<uint8_t> blob(static_cast<size_t>(hdr.total_file_bytes), 0U);
     std::memcpy(blob.data(), &hdr, sizeof(hdr));
@@ -1661,9 +1726,10 @@ int strata_dflash2_load_sidecar(
         hdr.version != STRATA_DFLASH2_FORMAT_VERSION ||
         hdr.header_padded_bytes != STRATA_DFLASH2_HEADER_PADDED_BYTES ||
         hdr.total_file_bytes != static_cast<uint64_t>(fsize) ||
-        hdr.cfg.num_layers != STRATA_DFLASH2_NUM_LAYERS ||
-        hdr.cfg.hidden_size != STRATA_DFLASH2_HIDDEN_SIZE ||
-        hdr.cfg.block_size != STRATA_DFLASH2_BLOCK_SIZE) {
+        hdr.cfg.num_layers == 0U || hdr.cfg.num_layers > STRATA_DFLASH2_MAX_LAYERS ||
+        hdr.cfg.hidden_size < 256U || hdr.cfg.hidden_size > STRATA_DFLASH2_HIDDEN_SIZE ||
+        hdr.cfg.num_taps == 0U || hdr.cfg.num_taps > STRATA_DFLASH2_MAX_TAPS ||
+        hdr.cfg.block_size < 2U || hdr.cfg.block_size > STRATA_DFLASH2_BLOCK_SIZE) {
         munmap(base, fsize);
         ::close(fd);
         return -6;
@@ -1753,16 +1819,57 @@ int strata_dflash2_resolve_path(
     return 0;
 }
 
-StrataDFlash2CpuCtx* strata_dflash2_cpu_ctx_create(void) {
+int strata_dflash2_resolve_qwen4_path(
+    const char* bundle_dir,
+    char*       out_path,
+    size_t      out_cap
+) {
+    if (!out_path || out_cap < 16U) return 0;
+    auto exists_file = [](const std::string& p) -> bool {
+        struct stat st;
+        return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+               st.st_size >= static_cast<off_t>(STRATA_DFLASH2_HEADER_PADDED_BYTES);
+    };
+
+    if (bundle_dir && bundle_dir[0] != '\0') {
+        std::string b(bundle_dir);
+        if (exists_file(b)) {
+            std::snprintf(out_path, out_cap, "%s", b.c_str());
+            return 1;
+        }
+        std::string candidate = b + "/" + STRATA_DFLASH2_QWEN4_FILENAME;
+        if (exists_file(candidate)) {
+            std::snprintf(out_path, out_cap, "%s", candidate.c_str());
+            return 1;
+        }
+    }
+
+    const char* def_path = STRATA_DFLASH2_QWEN4_DEFAULT_PATH;
+    if (def_path && exists_file(def_path)) {
+        std::snprintf(out_path, out_cap, "%s", def_path);
+        return 1;
+    }
+    return 0;
+}
+
+StrataDFlash2CpuCtx* strata_dflash2_cpu_ctx_create_for_cfg(const StrataDFlash2Config* cfg) {
     auto* ctx = new StrataDFlash2CpuCtx();
-    const size_t ring_elems =
-        static_cast<size_t>(STRATA_DFLASH2_NUM_LAYERS) *
-        STRATA_DFLASH2_SLIDING_WINDOW * STRATA_DFLASH2_KV_DIM;
+    const uint32_t nl  = cfg ? cfg->num_layers : STRATA_DFLASH2_NUM_LAYERS;
+    const uint32_t win = cfg ? cfg->sliding_window : STRATA_DFLASH2_SLIDING_WINDOW;
+    const uint32_t kv  = cfg ? (cfg->num_key_value_heads * cfg->head_dim) : STRATA_DFLASH2_KV_DIM;
+    const size_t ring_elems = static_cast<size_t>(nl) * win * kv;
+    ctx->num_layers     = nl;
+    ctx->sliding_window = win;
+    ctx->kv_dim         = kv;
     ctx->ring_k.assign(ring_elems, 0.0f);
     ctx->ring_v.assign(ring_elems, 0.0f);
-    ctx->from_pos = 0U;
-    ctx->end_pos  = 0U;
+    ctx->from_pos       = 0U;
+    ctx->end_pos        = 0U;
     return ctx;
+}
+
+StrataDFlash2CpuCtx* strata_dflash2_cpu_ctx_create(void) {
+    return strata_dflash2_cpu_ctx_create_for_cfg(nullptr);
 }
 
 void strata_dflash2_cpu_ctx_destroy(StrataDFlash2CpuCtx* ctx) {
@@ -1785,8 +1892,28 @@ int strata_dflash2_cpu_ingest_ctx(
     uint32_t                    pos0
 ) {
     if (!sidecar || !sidecar->base) return -1;
-    CpuWeightSource ws{sidecar, nullptr};
+    CpuWeightSource ws{sidecar, nullptr, sidecar->hdr.cfg};
     return cpu_ingest_ctx_impl(ws, ctx, taps_f32, n_ctx, pos0);
+}
+
+int strata_dflash2_cpu_ref_block_len(
+    const StrataDFlash2Sidecar* sidecar,
+    const StrataDFlash2CpuCtx*  ctx,
+    const float*                block_embeds_f32,
+    uint32_t                    block_len,
+    uint32_t                    anchor_id,
+    uint32_t                    anchor_pos,
+    StrataDFlash2Top16Callback  top16_cb,
+    void*                       top16_user_ctx,
+    float                       temperature,
+    uint64_t                    draft_seed,
+    bool                        bv_mode,
+    StrataDFlash2CpuBlockOut*   out
+) {
+    if (!sidecar || !sidecar->base) return -1;
+    CpuWeightSource ws{sidecar, nullptr, sidecar->hdr.cfg};
+    return cpu_ref_block_impl(ws, ctx, block_embeds_f32, block_len, anchor_id, anchor_pos,
+                              top16_cb, top16_user_ctx, temperature, draft_seed, bv_mode, out);
 }
 
 int strata_dflash2_cpu_ref_block(
@@ -1803,9 +1930,9 @@ int strata_dflash2_cpu_ref_block(
     StrataDFlash2CpuBlockOut*   out
 ) {
     if (!sidecar || !sidecar->base) return -1;
-    CpuWeightSource ws{sidecar, nullptr};
-    return cpu_ref_block_impl(ws, ctx, block_embeds_f32, anchor_id, anchor_pos,
-                              top16_cb, top16_user_ctx, temperature, draft_seed, bv_mode, out);
+    return strata_dflash2_cpu_ref_block_len(sidecar, ctx, block_embeds_f32, sidecar->hdr.cfg.block_size,
+                                            anchor_id, anchor_pos, top16_cb, top16_user_ctx,
+                                            temperature, draft_seed, bv_mode, out);
 }
 
 int strata_dflash2_cpu_ingest_ctx_hf(
@@ -1816,9 +1943,11 @@ int strata_dflash2_cpu_ingest_ctx_hf(
     uint32_t             pos0
 ) {
     if (!hf_dir) return -1;
+    StrataDFlash2Header hdr{};
+    if (!parse_and_validate_dflash2_config(hf_dir, hdr)) return -3;
     SafetensorsFile sf;
     if (!sf.open(std::string(hf_dir) + "/model.safetensors")) return -2;
-    CpuWeightSource ws{nullptr, &sf};
+    CpuWeightSource ws{nullptr, &sf, hdr.cfg};
     return cpu_ingest_ctx_impl(ws, ctx, taps_f32, n_ctx, pos0);
 }
 
@@ -1836,10 +1965,12 @@ int strata_dflash2_cpu_ref_block_hf(
     StrataDFlash2CpuBlockOut*   out
 ) {
     if (!hf_dir) return -1;
+    StrataDFlash2Header hdr{};
+    if (!parse_and_validate_dflash2_config(hf_dir, hdr)) return -3;
     SafetensorsFile sf;
     if (!sf.open(std::string(hf_dir) + "/model.safetensors")) return -2;
-    CpuWeightSource ws{nullptr, &sf};
-    return cpu_ref_block_impl(ws, ctx, block_embeds_f32, anchor_id, anchor_pos,
+    CpuWeightSource ws{nullptr, &sf, hdr.cfg};
+    return cpu_ref_block_impl(ws, ctx, block_embeds_f32, hdr.cfg.block_size, anchor_id, anchor_pos,
                               top16_cb, top16_user_ctx, temperature, draft_seed, bv_mode, out);
 }
 

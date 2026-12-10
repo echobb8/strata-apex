@@ -142,6 +142,8 @@ typedef int64_t  sqf_i64;
 #define STRATA_QWEN_FLASH_PART1_MAGIC_U64        0x31504651354D5453ULL /* "STM5QFP1" */
 #define STRATA_QWEN_FLASH_PLE_MAGIC_U64          0x454C5051354D5453ULL /* "STM5QPLE" */
 #define STRATA_QWEN_FLASH_FORMAT_VERSION         1U
+#define STRATA_QWEN_FLASH_FORMAT_VERSION_V1      1U
+#define STRATA_QWEN_FLASH_FORMAT_VERSION_V2      2U
 
 #define STRATA_QWEN_FLASH_PAGE_BYTES             16384ULL              /* 16 KiB Apple Silicon VM/UAT page */
 #define STRATA_QWEN_FLASH_HEADER_PADDED_BYTES    131072U               /* 8 * 16 KiB (128 KiB) for Part0 & Part1 */
@@ -149,7 +151,7 @@ typedef int64_t  sqf_i64;
 #define STRATA_QWEN_FLASH_TENSOR_ALIGN           256ULL                /* 256 B Metal buffer offset alignment */
 
 #define STRATA_QWEN_FLASH_MAX_LAYERS             64U
-#define STRATA_QWEN_FLASH_MAX_PART_LAYERS        32U                   /* Each UMA file holds 24 layers (<= 32) */
+#define STRATA_QWEN_FLASH_MAX_PART_LAYERS        32U                   /* Each UMA file holds <= 32 layers (24 for Qwen3.8, 20 for Qwen4) */
 #define STRATA_QWEN_FLASH_MAX_NGRAM_SIZE         4U
 #define STRATA_QWEN_FLASH_MAX_NGRAM_HEADS        32U
 #define STRATA_QWEN_FLASH_MAX_PLE_SHARDS         128U
@@ -157,38 +159,74 @@ typedef int64_t  sqf_i64;
 #define STRATA_QWEN_FLASH_MAX_PLE_GROUPS         (STRATA_QWEN_FLASH_MAX_PLE_HEAD_DIM / STRATA_QWEN_FLASH_QUANT_GROUP_SIZE)
 #define STRATA_QWEN_FLASH_MAX_SPEC_DRAFT_K       6U                    /* Supports draft_k = 0..6 (verify M <= 7) */
 #define STRATA_QWEN_FLASH_DEFAULT_MAX_SEQ_LEN    263168U               /* 256K (262,144) + 1,024 decode headroom */
-#define STRATA_QWEN_FLASH_MAX_SEQ_LEN_CAP        524288U               /* 512K max supported by sel_bits[4096] */
+#define STRATA_QWEN_FLASH_MAX_SEQ_LEN_CAP        1048576U              /* 1M native context (Qwen4-35B-A3B zero-bitmap TopK) */
+#define STRATA_QWEN_FLASH_MAX_BATCH_SIZE         64U                   /* Max concurrent continuous-batch streams (AR) */
+#define STRATA_QWEN_FLASH_MAX_SPEC_BATCH_SIZE    16U                   /* Max concurrent speculative Swarm streams */
 
 #define STRATA_QWEN_FLASH_QUANT_GROUP_SIZE       64U
 #define STRATA_QWEN_FLASH_QUANT_BITS             4U
+#define STRATA_QWEN_FLASH_NVFP4_BLOCK_SIZE       16U                   /* NVFP4 E2M1 block size (matches strata_inkling2) */
+
+/* Model family discriminator (`StrataQwenFlashConfig.model_type_id`; 0 in v1 bundles) */
+#define STRATA_QWEN_FLASH_MODEL_TYPE_QWEN4_EXP   0U /* Qwen3.8-Flash-Next (`qwen4_exp`) */
+#define STRATA_QWEN_FLASH_MODEL_TYPE_QWEN4_MOE   1U /* Qwen4-35B-A3B (`qwen4_moe`) */
 
 /* Layer types in 3:1 hybrid schedule */
-#define STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN      0U /* GatedDeltaNet (`l % 4 != 3`, 36 layers) */
-#define STRATA_QWEN_FLASH_LAYER_FULL_ATTN        1U /* QSA + Indexer (`l % 4 == 3`, 12 layers + MTP) */
+#define STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN      0U /* GatedDeltaNet (`l % 4 != 3`, 36 layers Qwen3.8 / 30 layers Qwen4) */
+#define STRATA_QWEN_FLASH_LAYER_FULL_ATTN        1U /* QSA + Indexer (`l % 4 == 3`, 12 layers Qwen3.8 / 10 layers Qwen4 + MTP) */
 
-/* Tensor dtypes in `uma_part0.strata` & `uma_part1.strata` */
+/* Tensor dtypes in `uma_part0.strata`, `uma_part1.strata`, & `ple_ngram.strata` */
 #define STRATA_QWEN_FLASH_DTYPE_NONE             0U
 #define STRATA_QWEN_FLASH_DTYPE_F32              1U /* IEEE-754 float32 (`float`) */
 #define STRATA_QWEN_FLASH_DTYPE_F16              2U /* IEEE-754 float16 (`uint16_t` / `half`) */
 #define STRATA_QWEN_FLASH_DTYPE_U32              3U /* Packed 8x 4-bit unsigned nibbles per `uint32_t` */
 #define STRATA_QWEN_FLASH_DTYPE_Q8_0             4U /* Planar symmetric Int8 gs=64: `int8_t[rows, cols]` + 256B-aligned `half[rows, cols/64]` */
 #define STRATA_QWEN_FLASH_DTYPE_Q4_A             5U /* Planar affine Q4 gs=64: `uint32_t[rows_pad, cols/8]` + `half` scales + `half` biases */
+#define STRATA_QWEN_FLASH_DTYPE_NVFP4            6U /* E2M1 packed u32/u8 nibbles + F8_E4M3FN blk-16 scales + F32 per-expert outer scale */
 
-/* Canonical Qwen3.8 / Qwen4-Exp special token IDs (`vocab_size = 248320`) */
+/* Runtime QSA KV + Indexer cache dtypes (`strata_qwen_flash_gpu_create_ex`; shared with Metal MSL) */
+#define STRATA_QWEN_FLASH_KV_DTYPE_F16           0U /* Lossless IEEE FP16 KV + FP16 block_k */
+#define STRATA_QWEN_FLASH_KV_DTYPE_Q8_0          1U /* Per-head Q8_0 vec16 KV + Q8_0 block_k (11.71 KB/tok across 11L) */
+
+/* Runtime PLE residency modes (`strata_qwen_flash_gpu_create_ex`) */
+#define STRATA_QWEN_FLASH_PLE_MODE_AUTO          0U /* Auto: GPU UMA if ple_file fits UMA budget (e.g. Qwen4 on >=64 GiB), else NVMe */
+#define STRATA_QWEN_FLASH_PLE_MODE_UMA           1U /* Force 100% zero-copy GPU-resident UMA PLE (`b_ple_table` MTLBuffer) */
+#define STRATA_QWEN_FLASH_PLE_MODE_NVME          2U /* Force F_NOCACHE NVMe pread + mlock CPU LFU cache */
+
+/* Converter quantization presets (`StrataQwenFlashConvertOptions.quant_cfg`) */
+#define STRATA_QWEN_FLASH_QUANT_CFG_AUTO         0U /* Auto: v2 Cfg_B++ for qwen4_moe, v1 for qwen4_exp */
+#define STRATA_QWEN_FLASH_QUANT_CFG_V1_F16       1U /* Legacy v1: Q4_A routed+dense+head, F16 HC/shared/PLE-proj/MTP-FC */
+#define STRATA_QWEN_FLASH_QUANT_CFG_V1_DENSE     2U /* Legacy v1 repack: Q4_A routed+dense+shared+head, Q8_0 HC/PLE-proj/MTP-FC */
+#define STRATA_QWEN_FLASH_QUANT_CFG_V2_CFG_BPP   3U /* v2 Cfg_B++ Apex: NVFP4 MoE, Q4_A dense/embed/shared, Q8_0 HC/PLE-proj/MTP-FC/lm_head */
+#define STRATA_QWEN_FLASH_QUANT_CFG_V2_CFG_C     4U /* v2 Cfg_C Ultra-Speed: NVFP4 MoE, Q4_A dense/embed/shared/lm_head, Q8_0 HC/PLE-proj/MTP-FC */
+#define STRATA_QWEN_FLASH_QUANT_CFG_V2_Q8_MOE    5U /* v2 Q8-MoE: Q8_0 routed MoE, Q4_A dense/embed/shared, Q8_0 HC/PLE-proj/MTP-FC/lm_head */
+#define STRATA_QWEN_FLASH_QUANT_CFG_V2_Q8_FULL   6U /* v2 Q8 Full: Q8_0 routed MoE + Q8_0 dense/attn/shared/embed/HC/PLE-proj/MTP-FC/lm_head */
+
+/* Canonical Qwen3.8 / Qwen4 special token IDs (`vocab_size = 248320`) */
 #define STRATA_QWEN_FLASH_TOKEN_ENDOFTEXT        248044U /* `<|endoftext|>` (PLE boundary EOS & secondary EOS) */
 #define STRATA_QWEN_FLASH_TOKEN_IM_START         248045U /* `<|im_start|>` */
 #define STRATA_QWEN_FLASH_TOKEN_IM_END           248046U /* `<|im_end|>` (primary chat EOS) */
+#define STRATA_QWEN_FLASH_TOKEN_VISION_START     248053U /* `<|vision_start|>` */
+#define STRATA_QWEN_FLASH_TOKEN_VISION_END       248054U /* `<|vision_end|>` */
+#define STRATA_QWEN_FLASH_TOKEN_IMAGE_PAD        248056U /* `<|image_pad|>` */
+#define STRATA_QWEN_FLASH_TOKEN_VIDEO_PAD        248057U /* `<|video_pad|>` */
+#define STRATA_QWEN_FLASH_TOKEN_TOOL_CALL_START  248058U /* `<tool_call>` */
+#define STRATA_QWEN_FLASH_TOKEN_TOOL_CALL_END    248059U /* `</tool_call>` */
+#define STRATA_QWEN_FLASH_TOKEN_TOOL_RESP_START  248066U /* `<tool_response>` */
+#define STRATA_QWEN_FLASH_TOKEN_TOOL_RESP_END    248067U /* `</tool_response>` */
 #define STRATA_QWEN_FLASH_TOKEN_THINK_START      248068U /* `<think>` */
 #define STRATA_QWEN_FLASH_TOKEN_THINK_END        248069U /* `</think>` */
 
-/* Default bundle filenames inside `$HOME/.cache/strata-apex/qwen3.8-flash-next/` */
+/* Default bundle filenames inside `$HOME/.cache/strata-apex/<model>/` */
 #define STRATA_QWEN_FLASH_PART0_FILENAME         "uma_part0.strata"
 #define STRATA_QWEN_FLASH_PART1_FILENAME         "uma_part1.strata"
 #define STRATA_QWEN_FLASH_PLE_FILENAME           "ple_ngram.strata"
 #define STRATA_QWEN_FLASH_DEFAULT_HF_REPO        "Qwen/Qwen3.8-Flash-Next"
+#define STRATA_QWEN4_DEFAULT_HF_REPO             "Qwen/Qwen4-35B-A3B"
 #ifndef __METAL_VERSION__
 #include "strata_paths.h"
 #define STRATA_QWEN_FLASH_DEFAULT_BUNDLE_DIR     strata_apex_bundle_path("qwen3.8-flash-next")
+#define STRATA_QWEN4_DEFAULT_BUNDLE_DIR          strata_apex_bundle_path("qwen4-35b-a3b")
 #endif
 
 /* ============================================================================
@@ -196,27 +234,78 @@ typedef int64_t  sqf_i64;
  * ============================================================================ */
 
 /*
- * 4-Bit Affine Matrix Descriptor (`group_size = 64`, `sizeof = 64` bytes):
- *   - `weight_off`: 256B-aligned offset (within `uma_part0` or `uma_part1`) to `uint32_t [rows_padded, cols / 8]`
- *   - `scales_off`: 256B-aligned offset to IEEE-754 FP16 `uint16_t [rows_padded, cols / 64]`
- *   - `biases_off`: 256B-aligned offset to IEEE-754 FP16 `uint16_t [rows_padded, cols / 64]`
- *   - Dequantization: `w[r, c] = float((u32 >> (4 * (c & 7))) & 0xF) * float(scale[r, c >> 6]) + float(bias[r, c >> 6])`
+ * Quantized Matrix Descriptor (`sizeof = 64` bytes — 100% v1/v2 binary-compatible!):
+ *   1. `STRATA_QWEN_FLASH_DTYPE_Q4_A` (`group_size == 64`, `biases_bytes > 0`):
+ *      - `weight_off`: 256B-aligned offset to `uint32_t [rows_padded, cols / 8]`
+ *      - `scales_off`: 256B-aligned offset to IEEE-754 FP16 `uint16_t [rows_padded, cols / 64]`
+ *      - `biases_off`: 256B-aligned offset to IEEE-754 FP16 `uint16_t [rows_padded, cols / 64]`
+ *      - Dequant: `w[r, c] = float((u32 >> (4 * (c & 7))) & 0xF) * float(scale[r, c >> 6]) + float(bias[r, c >> 6])`
+ *   2. `STRATA_QWEN_FLASH_DTYPE_Q8_0` (`group_size == 64`, `biases_off == 0`, `biases_bytes == 0`, e.g. v2 `lm_head`):
+ *      - `weight_off`: 256B-aligned offset to `int8_t [rows_padded, cols]`
+ *      - `scales_off`: 256B-aligned offset to IEEE-754 FP16 `uint16_t [rows_padded, cols / 64]`
+ *      - Dequant: `w[r, c] = float(q_i8[r, c]) * float(scale[r, c >> 6])`
+ *   3. `STRATA_QWEN_FLASH_DTYPE_NVFP4` (`group_size == 16`, 100% byte-identical to `strata_inkling2` NVFP4!):
+ *      - `weight_off`: 256B-aligned offset to `uint8_t [E, rows_per_expert, cols / 2]` (packed E2M1 little-endian
+ *                      nibbles: low nibble = col 2k, high nibble = col 2k+1; `uint32_t` aligned when `cols % 8 == 0`)
+ *      - `scales_off`: 256B-aligned offset to `uint8_t [E, rows_per_expert, cols / 16]` (`float8_e4m3fn` block-16 scales)
+ *      - `biases_off`: 256B-aligned offset to `float [E]` (per-expert outer scale `expert_amax / (6.0f * 448.0f)`)
+ *      - `biases_bytes`: `align256(E * sizeof(float))`
+ *      - Dequant: `w[e, r, c] = e2m1_lut[nib] * f8_e4m3fn(scales[e, r, c >> 4]) * expert_scale[e]`
  *   - For 3D stacked experts (`[E, R_e, C]`): `rows_logical = rows_padded = E * R_e`, `cols = C`.
- *     Because `R_e % 64 == 0` and `C % 64 == 0`, expert `e` (`0 .. E-1`) begins at exact 256B-aligned offsets:
- *       `weight_off + e * R_e * (C / 2)`, `scales_off + e * R_e * (C / 64) * 2`, `biases_off + e * R_e * (C / 64) * 2`.
+ *     Expert `e` starts at `e * R_e * (C / 2)` bytes in `weight_off`, `e * R_e * (C / 16)` in `scales_off` (NVFP4)
+ *     or `e * R_e * (C / 64) * 2` in `scales_off`/`biases_off` (Q4_A).
  */
 typedef struct StrataQwenFlashQuantMatrix {
     sqf_u64 weight_off;
     sqf_u64 weight_bytes;
-    sqf_u64 scales_off;
+    sqf_u64 scales_off;   /* Q4_A/Q8_0: FP16 group-64 scales; NVFP4: uint8 F8_E4M3FN block-16 scales */
     sqf_u64 scales_bytes;
-    sqf_u64 biases_off;
+    sqf_u64 biases_off;   /* Q4_A: FP16 group-64 biases; Q8_0: 0; NVFP4: float32[E] per-expert outer scales */
     sqf_u64 biases_bytes;
     sqf_u32 rows_logical;
     sqf_u32 rows_padded;
     sqf_u32 cols;
-    sqf_u32 group_size;
+    sqf_u32 group_size;   /* 64 for Q4_A/Q8_0; 16 for NVFP4 */
 } StrataQwenFlashQuantMatrix;
+
+static inline bool strata_qwen_flash_version_supported(sqf_u32 v) {
+    return (v == STRATA_QWEN_FLASH_FORMAT_VERSION_V1) || (v == STRATA_QWEN_FLASH_FORMAT_VERSION_V2);
+}
+
+#ifndef __METAL_VERSION__
+static inline sqf_u32 sqf_qmat_dtype(const StrataQwenFlashQuantMatrix* m) {
+    if (!m || m->weight_bytes == 0ULL || m->cols == 0U || m->rows_logical == 0U) {
+        return STRATA_QWEN_FLASH_DTYPE_NONE;
+    }
+    if (m->group_size == STRATA_QWEN_FLASH_NVFP4_BLOCK_SIZE) {
+        return STRATA_QWEN_FLASH_DTYPE_NVFP4;
+    }
+    if (m->biases_bytes == 0ULL) {
+        return STRATA_QWEN_FLASH_DTYPE_Q8_0;
+    }
+    return STRATA_QWEN_FLASH_DTYPE_Q4_A;
+}
+
+static inline bool sqf_qmat_is_nvfp4(const StrataQwenFlashQuantMatrix* m) {
+    return sqf_qmat_dtype(m) == STRATA_QWEN_FLASH_DTYPE_NVFP4;
+}
+
+static inline bool sqf_qmat_is_q8(const StrataQwenFlashQuantMatrix* m) {
+    return sqf_qmat_dtype(m) == STRATA_QWEN_FLASH_DTYPE_Q8_0;
+}
+
+static inline bool sqf_qmat_is_q4a(const StrataQwenFlashQuantMatrix* m) {
+    return sqf_qmat_dtype(m) == STRATA_QWEN_FLASH_DTYPE_Q4_A;
+}
+
+static inline sqf_u64 sqf_qmat_fp8_scales_off(const StrataQwenFlashQuantMatrix* m) {
+    return m->scales_off;
+}
+
+static inline sqf_u64 sqf_qmat_expert_scales_off(const StrataQwenFlashQuantMatrix* m) {
+    return m->biases_off;
+}
+#endif
 
 /*
  * Dense 1D/2D Tensor Slice Descriptor (`sizeof = 32` bytes, 256B-aligned offset):
@@ -387,8 +476,16 @@ typedef struct StrataQwenFlashConfig {
     sqf_u32 bos_token_id;               /* 248044 */
     sqf_u32 eos_token_ids[4];           /* {248046, 248044, 0, 0} */
     sqf_u32 num_eos_token_ids;          /* 2 */
-    sqf_u32 reserved_pad;
+    sqf_u32 model_type_id;              /* 0 = qwen4_exp (Qwen3.8-Flash-Next, v1 default), 1 = qwen4_moe (Qwen4-35B-A3B) */
 } StrataQwenFlashConfig;
+
+#ifndef __METAL_VERSION__
+static inline bool strata_qwen_flash_is_qwen4_moe(const StrataQwenFlashConfig* cfg) {
+    if (!cfg) return false;
+    if (cfg->model_type_id == STRATA_QWEN_FLASH_MODEL_TYPE_QWEN4_MOE) return true;
+    return (cfg->hidden_size == 2048U && cfg->num_experts == 256U && cfg->num_attention_heads == 16U);
+}
+#endif
 
 /*
  * Header at byte offset `0` of `<bundle_dir>/uma_part0.strata` (`~33.65 GiB << 80.64 GiB` MTLBuffer limit).
@@ -409,10 +506,16 @@ typedef struct StrataQwenFlashPart0Header {
     sqf_u64                     embed_page_bytes;
     StrataQwenFlashQuantMatrix  embed_tokens;
 
-    /* Layers `0 .. num_part0_layers - 1` (`0 .. 23`) */
+    /* Layers `0 .. num_part0_layers - 1` (`0 .. 23` Qwen3.8 / `0 .. 19` Qwen4) */
     sqf_u32                     num_part0_layers;
     sqf_u32                     reserved0;
     StrataQwenFlashLayerDesc    layers[STRATA_QWEN_FLASH_MAX_PART_LAYERS];
+
+    /* v2 Extension metadata (appended at end of 128 KiB zero-padded header; 0 on v1 bundles) */
+    sqf_u32                     quant_cfg;                /* STRATA_QWEN_FLASH_QUANT_CFG_* */
+    sqf_u32                     moe_expert_dtype;         /* 0/Q4_A on v1; NVFP4 (6) on v2 Cfg_B++ */
+    sqf_u32                     lm_head_dtype;            /* 0/Q4_A on v1; Q8_0 (4) on v2 Cfg_B++ */
+    sqf_u32                     ple_row_dtype;            /* 0/Q4_A (5) default; Q8_0 (4) High-PLE */
 } StrataQwenFlashPart0Header;
 
 /*
@@ -474,10 +577,248 @@ typedef struct StrataQwenFlashPleHeader {
     sqf_u32 ple_seed;                                           /* 1234 */
 
     sqf_u64 layer_multipliers[STRATA_QWEN_FLASH_MAX_NGRAM_SIZE];    /* {23703573157769, 20109073645365, 8052911324071, 0} */
-    sqf_u64 head_vocab_sizes[STRATA_QWEN_FLASH_MAX_NGRAM_HEADS];    /* 16 consecutive primes >= 20,000,000 */
+    sqf_u64 head_vocab_sizes[STRATA_QWEN_FLASH_MAX_NGRAM_HEADS];    /* 16 consecutive primes >= ngram_vocab_size_base */
     sqf_u64 head_offsets[STRATA_QWEN_FLASH_MAX_NGRAM_HEADS];        /* Cumulative row offsets for heads 0..15 */
     sqf_u64 shard_byte_offsets[STRATA_QWEN_FLASH_MAX_PLE_SHARDS];   /* Deterministic pwrite start offset per shard 0..127 */
+
+    /* v2 Extension metadata (appended at end of 16 KiB zero-padded header; 0 on v1 bundles => Q4_A) */
+    sqf_u32 ple_row_dtype;                                          /* 0/Q4_A (5): 72B/92B rows; Q8_0 (4): 132B rows */
+    sqf_u32 reserved_v2;
 } StrataQwenFlashPleHeader;
+
+#ifndef __METAL_VERSION__
+static inline sqf_u32 sqf_ple_effective_row_dtype(const StrataQwenFlashPleHeader* ph) {
+    return (ph && ph->ple_row_dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0)
+               ? STRATA_QWEN_FLASH_DTYPE_Q8_0
+               : STRATA_QWEN_FLASH_DTYPE_Q4_A;
+}
+#endif
+
+/* ============================================================================
+ * 2.5 Shared Host C++ / Metal 4 MSL Kernel Parameter Structs & Barret Mod
+ *
+ * CANONICAL METAL 4.1 KERNEL NAMES (W2 `qwen4-metal` <-> W3 `qwen4-gpu` ABI):
+ *   PLE GPU-Resident UMA (`SqfPleGpuMeta`, `SqfPleGpuGatherParams`):
+ *     - `sqf_ple_hash_gather_dequant_q4a`     (Q4_A 72B/92B rows -> F16/F32, decode/prefill/ragged + Barret mod)
+ *     - `sqf_ple_hash_gather_dequant_q8`      (Q8_0 132B rows    -> F16/F32, decode/prefill/ragged + Barret mod)
+ *     - `sqf_ple_prev_rollback`               (restore per-slot prev[2] from spec rollback snap)
+ *   Double-Buffered Morton FP16 NAX & Lossless 1-Pass INT8 NAX Dense GEMM:
+ *     - `sqf_q4a_gemm_nax_db_m128`, `sqf_q4a_gemm_nax_db_m64`
+ *     - `sqf_q8_gemm_nax_db_m128`,  `sqf_q8_gemm_nax_db_m64`
+ *     - `sqf_q4a_gemm_nax_i8_q8m_m128`, `sqf_q4a_gemm_nax_i8_q8m_m64`, `sqf_q4a_gemm_nax_i8_q8m_m32`
+ *     - `sqf_q8_gemm_nax_i8_fp32_m128`, `sqf_q8_gemm_nax_i8_fp32_m64`, `sqf_q8_gemm_nax_i8_fp32_m32`
+ *   NVFP4 Routed MoE (`SqfNvfp4MoeParams`):
+ *     - `sqf_moe_decode_w13_nvfp4`,  `sqf_moe_decode_w2_nvfp4`
+ *     - `sqf_moe_grouped_w13_nvfp4`, `sqf_moe_grouped_w2_nvfp4`
+ *     - `sqf_moe_bin_tokens_quad_nvfp4`
+ *     - `sqf_moe_prefill_w13_nvfp4_fp16_m16`, `sqf_moe_prefill_w13_nvfp4_fp16_m64`, `sqf_moe_prefill_w13_nvfp4_fp16_m128`
+ *     - `sqf_moe_prefill_w2_nvfp4_fp16_m16`,  `sqf_moe_prefill_w2_nvfp4_fp16_m64`,  `sqf_moe_prefill_w2_nvfp4_fp16_m128`
+ *     - `sqf_moe_prefill_w13_nvfp4_i8_fq128_m16`, `sqf_moe_prefill_w13_nvfp4_i8_fq128_m64`, `sqf_moe_prefill_w13_nvfp4_i8_fq128_m128`
+ *     - `sqf_moe_prefill_w2_nvfp4_i8_m16`, `sqf_moe_prefill_w2_nvfp4_i8_m64`, `sqf_moe_prefill_w2_nvfp4_i8_m128`
+ *   QSA Q8_0 KV + Q8_0 Indexer + Zero-Bitmap 1M TopK (`SqfQsaQ8Params`, `SqfIndexerTopk1mParams`):
+ *     - `sqf_qsa_kv_write_q8`
+ *     - `sqf_qsa_indexer_build_blocks_q8`
+ *     - `sqf_qsa_indexer_score_nax_q8`, `sqf_qsa_indexer_score_decode_q8`
+ *     - `sqf_qsa_indexer_topk_1m`
+ *     - `sqf_qsa_decode_splitkv_gqa8_hd256_f16`, `sqf_qsa_decode_splitkv_gqa8_hd256_q8`, `sqf_qsa_decode_splitkv_gqa8_hd256_q8_ragged`
+ *     - `sqf_qsa_dense_prefill_nax_q8`, `sqf_qsa_sparse_prefill_nax_q8`
+ *   Vectorized 2-Tile float4 DeltaNet & Ragged Swarm (`SqfDeltaNetRaggedParams`):
+ *     - `sqf_deltanet_conv1d_silu_ragged`
+ *     - `sqf_deltanet_rec_2tile_f4`, `sqf_deltanet_rec_2tile_f4_ragged`
+ *     - `sqf_deltanet_wy_qk_chunk32_ragged`, `sqf_deltanet_wy_prep_hv_chunk32_ragged`, `sqf_deltanet_wy_recur_chunk32_ragged`
+ *   Fused Batched HC & Q8_0 LM Head + 2-Stage Bitplane-Head (`SqfBitplaneHeadParams`):
+ *     - `sqf_hc_res_add_rmsnorm_2d`, `sqf_q8_hc_up_blend_2d`
+ *     - `sqf_q8_lm_head_gemv_batch`
+ *     - `sqf_bp_repack_q8_to_hi4`, `sqf_bp_prep_x`, `sqf_bp_stage1_hi4`, `sqf_bp_stage15_seed`, `sqf_bp_stage2_exact_cand`
+ *   Exact Block Verification Law Export (`SqfBvLawExportParams`, `SqfBvFullRowReq`):
+ *     - `sqf_bv_export_sparse_rows`, `sqf_bv_export_full_rows`
+ * ============================================================================ */
+
+/* Exact 64-bit unsigned modulo via precomputed Granlund-Montgomery / Barret magic reciprocal:
+ *   Valid for ALL `x in [0, UINT64_MAX]` and ALL `d in [2, 2^63 - 1]` (exact bit parity with `x % d`). */
+static inline sqf_u64 sqf_barret_mod_u64(sqf_u64 x, sqf_u64 d, sqf_u64 magic, sqf_u32 shift) {
+    if (d <= 1ULL) return 0ULL;
+#ifdef __METAL_VERSION__
+    sqf_u64 t1 = metal::mulhi(magic, x);
+#else
+    sqf_u64 t1 = (sqf_u64)(((__uint128_t)magic * (__uint128_t)x) >> 64);
+#endif
+    sqf_u64 q  = (t1 + ((x - t1) >> 1U)) >> shift;
+    return x - q * d;
+}
+
+/* Per-row ragged stream descriptor shared by GPU PLE, DeltaNet, and QSA Swarm kernels */
+typedef struct SqfRaggedTokenDesc {
+    sqf_u32 slot_idx;        /* Index into active slot pointer table [0..B-1] */
+    sqf_u32 local_t;         /* Position within this stream's current pass [0..tok_len-1] */
+    sqf_u32 tok_start;       /* Global row offset of stream's first token in this batch */
+    sqf_u32 tok_len;         /* Number of tokens belonging to this stream in this batch */
+    sqf_u32 seq_pos;         /* Absolute RoPE / KV position of this token */
+    sqf_u32 parent_row;      /* Parent row index for spec-tree (or 0xFFFFFFFFu) */
+    sqf_u32 pad0;
+    sqf_u32 pad1;
+} SqfRaggedTokenDesc;
+
+/* Constant GPU PLE hash metadata + precomputed 64-bit Barret reciprocals */
+typedef struct SqfPleGpuMeta {
+    sqf_u32 ngram_size;                                           /* 3 */
+    sqf_u32 heads_per_ngram;                                      /* 8 */
+    sqf_u32 ngram_heads;                                          /* 16 */
+    sqf_u32 head_dim_per_ngram;                                   /* 128 (Qwen4) or 160 (Qwen3.8) */
+    sqf_u32 quant_group_size;                                     /* 64 */
+    sqf_u32 num_groups_per_row;                                   /* 2 (Qwen4) or 3 (Qwen3.8) */
+    sqf_u32 row_bytes;                                            /* 72 (Q4_A) or 132 (Q8_0) for hd=128 */
+    sqf_u32 row_dtype;                                            /* Q4_A (5) or Q8_0 (4) */
+    sqf_u32 ple_eos_token_id;                                     /* 248044 */
+    sqf_u32 ple_embed_dim;                                        /* 2048 (Qwen4) or 2560 (Qwen3.8) */
+    sqf_u64 data_page_off;                                        /* 16384 (byte offset inside ple_ngram.strata) */
+    sqf_u64 padded_vocab_rows;                                    /* 160003584 */
+    sqf_u64 layer_multipliers[STRATA_QWEN_FLASH_MAX_NGRAM_SIZE];
+    sqf_u64 head_vocab_sizes[STRATA_QWEN_FLASH_MAX_NGRAM_HEADS];
+    sqf_u64 head_offsets[STRATA_QWEN_FLASH_MAX_NGRAM_HEADS];
+    sqf_u64 head_barret_magic[STRATA_QWEN_FLASH_MAX_NGRAM_HEADS]; /* 64-bit mulhi reciprocal per head */
+    sqf_u32 head_barret_shift[STRATA_QWEN_FLASH_MAX_NGRAM_HEADS]; /* Right-shift (l - 1) per head */
+} SqfPleGpuMeta;
+
+typedef struct SqfPleGpuGatherParams {
+    sqf_u32 M_total;         /* Total tokens across all active streams in this pass */
+    sqf_u32 num_streams;     /* 1 for solo decode/prefill; B (1..64) for batched/ragged Swarm */
+    sqf_u32 is_ragged;       /* 0 => single contiguous stream (slot 0); 1 => SqfRaggedTokenDesc[M_total] */
+    sqf_u32 save_snap_mask;  /* >0 => snapshot prev[2] per step for speculative rollback */
+    sqf_u32 tree_mode;       /* 0 => linear; 1 => width-2 depth-3 spec tree parent lookback */
+    sqf_u32 out_dtype;       /* 0 => F16 (`half[M, ple_embed_dim]`), 1 => F32 (`float[M, ple_embed_dim]`) */
+    sqf_u32 update_prev;     /* 1 => advance slot prev[2] at end of pass; 0 => read-only */
+    sqf_u32 pad0;
+} SqfPleGpuGatherParams;
+
+typedef struct SqfNvfp4MoeParams {
+    sqf_u32 M_valid;           /* Active token rows */
+    sqf_u32 top_k;             /* 8 (Qwen4-35B-A3B) or 10 (Qwen3.8) */
+    sqf_u32 D;                 /* hidden_size (2048) */
+    sqf_u32 intermediate_size; /* moe_intermediate_size (512) */
+    sqf_u32 num_experts;       /* 256 (Qwen4-35B-A3B) or 512 (Qwen3.8) */
+    sqf_u32 tile_cap;          /* 8 (decode) or 16/64/128 (prefill quad-bin) */
+    sqf_u32 bin_stride;        /* Work-tile buffer stride per bin (e.g. 512) */
+    sqf_u32 pad0;
+} SqfNvfp4MoeParams;
+
+typedef struct SqfQsaQ8Params {
+    sqf_u32 M_valid;           /* Active query rows */
+    sqf_u32 n_q;               /* 16 (Qwen4) or 24 (Qwen3.8) */
+    sqf_u32 n_kv;              /* 2 */
+    sqf_u32 head_dim;          /* 256 */
+    sqf_u32 seq_pos_start;     /* Starting RoPE position (solo) */
+    sqf_u32 max_seq_stride;    /* KV sequence stride in tokens (up to 1,048,576) */
+    sqf_u32 block_topk;        /* 512 */
+    sqf_u32 compress_ratio;    /* 4 */
+    sqf_u32 num_splits;        /* Split-KV partitions */
+    sqf_u32 is_sparse;         /* 0 => dense causal, 1 => top-512 sparse block list */
+    sqf_u32 is_paged;          /* 0 => linear KV, 1 => paged block_loc indirection */
+    sqf_u32 is_ragged;         /* 0 => solo contiguous, 1 => batched/ragged Swarm */
+    sqf_u32 num_streams;       /* B (1..64) */
+    sqf_u32 tree_mode;         /* 0 => linear, 1 => spec tree */
+    float   attn_scale;        /* 1 / sqrt(head_dim) = 0.0625f */
+    sqf_u32 pad0;
+} SqfQsaQ8Params;
+
+typedef struct SqfIndexerTopk1mParams {
+    sqf_u32 M_valid;           /* Query rows in this sub-batch (e.g. <= 128 at 1M ctx) */
+    sqf_u32 seq_pos_start;     /* Starting query position (solo) */
+    sqf_u32 max_blocks_stride; /* Stride of scores_in [M_valid, max_blocks_stride] (up to 262,144+) */
+    sqf_u32 block_topk;        /* 512 */
+    sqf_u32 compress_ratio;    /* 4 */
+    sqf_u32 idx_n_heads;       /* 4 */
+    sqf_u32 idx_head_dim;      /* 128 */
+    sqf_u32 raw_k_ring_len;    /* 16 (circular ring replacing raw_k[max_seq]) */
+    sqf_u32 is_q8_block_k;     /* 1 => Q8_0 block_k (int8[128] + half scale), 0 => FP16 block_k */
+    sqf_u32 is_ragged;         /* 0 => solo, 1 => batched/ragged Swarm */
+    sqf_u32 tree_mode;         /* 0 => linear, 1 => spec tree */
+    sqf_u32 block_offset;      /* Starting block index for tiled/sub-batched scoring */
+} SqfIndexerTopk1mParams;
+
+typedef struct SqfDeltaNetRaggedParams {
+    sqf_u32 M_total;           /* Total tokens across all streams in this pass */
+    sqf_u32 num_streams;       /* B (1..64) */
+    sqf_u32 n_k;               /* 16 */
+    sqf_u32 n_v;               /* 32 (Qwen4) or 48 (Qwen3.8) */
+    sqf_u32 head_dim;          /* 128 */
+    sqf_u32 conv_dim;          /* 2*n_k*hd + n_v*hd (8192 for Qwen4) */
+    sqf_u32 conv_kernel;       /* 4 */
+    sqf_u32 output_gate_sig;   /* 1 (sigmoid gate) */
+    sqf_u32 save_snap_mask;    /* >0 => write rollback state snapshots per step */
+    sqf_u32 is_ragged;         /* 0 => single stream, 1 => multi-stream ragged */
+    sqf_u32 v_tiles_per_head;  /* 2 (64 dims/tile) or 4 (32 dims/tile) for 40-core saturation */
+    float   rms_norm_eps;      /* 1e-6f */
+    sqf_u32 layer_lin_idx;     /* Linear layer index [0..29] */
+    sqf_u32 tree_mode;         /* 0 => linear, 1 => spec tree */
+    sqf_u32 pad0;
+    sqf_u32 pad1;
+} SqfDeltaNetRaggedParams;
+
+typedef struct SqfBitplaneHeadParams {
+    sqf_u32 V;                 /* 248320 */
+    sqf_u32 D;                 /* 2048 (or 2560) */
+    sqf_u32 top_k;             /* 1 => greedy; >1 => stochastic top-k (<=64) */
+    sqf_u32 num_seeds;         /* Stage 1.5 exact seeds (<=64) */
+    sqf_u32 has_pen;           /* 1 => apply completion penalties */
+    float   pres_pen;
+    float   freq_pen;
+    float   rep_pen;
+    sqf_u32 pen_tgs;           /* Fallback penalty dispatch TGs */
+    sqf_u32 is_greedy;         /* 1 => deterministic argmax */
+    float   inv_temp;          /* 1 / temperature */
+    float   top_p;             /* Nucleus cutoff */
+    sqf_u32 rng_lo;
+    sqf_u32 rng_hi;
+    float   min_p;             /* Min-P cutoff (<=0 => disabled; (0,1] => keep w >= min_p) */
+    sqf_u32 pad1;
+} SqfBitplaneHeadParams;
+
+/* Unified Multi-Row Exact Candidate LM Head (`M = 1..8` rows in ONE index pass):
+ *   - Target verify (`mode = 0`): exact `sqf_q8_lm_head_gemv_batch` arithmetic, greedy / sparse-BV top-K;
+ *   - Solo DFlash2 draft (`mode = 1`): exact `sqf_df2_q8_gemv_1r_h4` FP16-pipe arithmetic, top-16.
+ * Writes exact logits for every row that can reach the exact top-K and `-INF` elsewhere, so ALL
+ * downstream penalty / sampler / BV-export / top-16 kernels run unchanged (0-ULP, 0-KL). */
+#define SQF_UH_MAX_M     8
+#define SQF_UH_MAX_CAND  65536
+#define SQF_UH_S1_BLKS   512
+#define SQF_UH_XP_STRIDE 256
+typedef struct SqfUnifiedHeadParams {
+    sqf_u32 V;
+    sqf_u32 D;
+    sqf_u32 M;                 /* 1..8 rows */
+    sqf_u32 top_k;             /* exact top-K required per row (1 = greedy, <= 64) */
+    sqf_u32 num_seeds;         /* exact seeds per row (top_k..64) */
+    sqf_u32 mode;              /* 0 = target Q8_0 FP32 arithmetic, 1 = DFlash2 draft FP16-pipe arithmetic */
+    sqf_u32 excl_pen;          /* 1 => seeds exclude any token with a (history or in-block) penalty */
+    sqf_u32 n_excl_tok;        /* in-block tokens to exclude from seeds (<= 8) */
+    float   arith_slack;       /* draft only: bound multiplier on sum_g sc_g * |x|_1,g */
+    sqf_u32 pad0;
+    sqf_u32 pad1;
+    sqf_u32 pad2;
+} SqfUnifiedHeadParams;
+
+/* Exact 17-outcome full-vocab BV law export request (matches StrataDFlash2BvLaw 36-word layout) */
+typedef struct SqfBvFullRowReq {
+    sqf_u64 fallback_seed;     /* strata_dflash2_bv_fallback_seed(req_seed, verify_nonce, row_j) */
+    sqf_u32 chunk_row;         /* Row inside logits_buf [0..B_chunk-1] */
+    sqf_u32 global_row;        /* Row inside bv_laws_out / out_tok [0..M_total-1] */
+    float   inv_temp;          /* 1 / temperature */
+    sqf_u32 write_tok;         /* 1 => also write outside_tok to out_tok[global_row] */
+    sqf_u32 cand_ids[16];      /* Drafter's top-16 candidates (0xFFFFFFFFu = unused) */
+} SqfBvFullRowReq;
+
+/* Sparse top-64 (130 words) / 17-outcome full-vocab (36 words) Exact BV law export params */
+typedef struct SqfBvLawExportParams {
+    sqf_u32 num_reqs;          /* Number of rows to export */
+    sqf_u32 vocab_size;        /* 248320 */
+    sqf_u32 top_k;             /* 0 => 17-outcome full-vocab (36 words); 1..64 => sparse top-k (130 words) */
+    sqf_u32 bv_law_words;      /* 130 (STRATA_DFLASH2_BV_LAW_WORDS) */
+    float   inv_temp;          /* Default 1 / temperature for sparse top-k export */
+    float   top_p;             /* Nucleus cutoff (<=0 or >=1 => disabled) */
+    sqf_u32 pad0;              /* 1 => per-row row_params[] active */
+    float   min_p;             /* Min-P cutoff (<=0 => disabled; (0,1] => keep w >= min_p) */
+} SqfBvLawExportParams;
 
 /* ============================================================================
  * 3. Host Deterministic Layout Builder, Lock-Free `mlock` PLE LFU Cache & ABIs
@@ -494,6 +835,8 @@ typedef struct StrataQwenFlashPleHeader {
 #include <unistd.h>
 
 #ifdef __cplusplus
+static_assert(sizeof(StrataQwenFlashQuantMatrix) == 64U,
+              "StrataQwenFlashQuantMatrix must stay 64 bytes for v1/v2 ABI compatibility");
 static_assert(sizeof(StrataQwenFlashPart0Header) <= STRATA_QWEN_FLASH_HEADER_PADDED_BYTES,
               "Part0Header exceeds 128 KiB padded header region");
 static_assert(sizeof(StrataQwenFlashPart1Header) <= STRATA_QWEN_FLASH_HEADER_PADDED_BYTES,
@@ -594,6 +937,64 @@ static inline bool sqf_is_prime_u64(uint64_t v) {
     return true;
 }
 
+/* Precomputes Granlund-Montgomery / Barret magic multiplier + right-shift for exact `x % d` across all `uint64_t x`. */
+static inline void sqf_barret_u64_init(uint64_t d, uint64_t* magic_out, uint32_t* shift_out) {
+    if (d <= 1ULL) {
+        *magic_out = 0ULL;
+        *shift_out = 0U;
+        return;
+    }
+    if ((d & (d - 1ULL)) == 0ULL) {
+        uint32_t k = 0U;
+        while ((1ULL << k) < d) ++k;
+        *magic_out = 0ULL;
+        *shift_out = k - 1U;
+        return;
+    }
+    uint32_t l = 0U;
+    uint64_t t = d - 1ULL;
+    while (t > 0ULL) {
+        t >>= 1U;
+        ++l;
+    }
+    /* For all d < 2^63 (l <= 63), ((2^l - d) << 64) fits in __uint128_t with room to spare. */
+    const __uint128_t two_l = ((__uint128_t)1U) << l;
+    const __uint128_t rem_hi = (two_l - (__uint128_t)d) << 64U;
+    *magic_out = (uint64_t)(rem_hi / (__uint128_t)d) + 1ULL;
+    *shift_out = l - 1U;
+}
+
+static inline void strata_qwen_flash_ple_build_gpu_meta(
+    const StrataQwenFlashPleHeader* ph,
+    uint32_t                        ple_embed_dim,
+    SqfPleGpuMeta*                  out
+) {
+    memset(out, 0, sizeof(*out));
+    if (!ph) return;
+    out->ngram_size         = ph->ngram_size;
+    out->heads_per_ngram    = ph->heads_per_ngram;
+    out->ngram_heads        = ph->ngram_heads;
+    out->head_dim_per_ngram = ph->head_dim_per_ngram;
+    out->quant_group_size   = ph->quant_group_size;
+    out->num_groups_per_row = ph->num_groups_per_row;
+    out->row_bytes          = ph->row_bytes;
+    out->row_dtype          = sqf_ple_effective_row_dtype(ph);
+    out->ple_eos_token_id   = ph->ple_eos_token_id;
+    out->ple_embed_dim      = (ple_embed_dim > 0U) ? ple_embed_dim : (ph->ngram_heads * ph->head_dim_per_ngram);
+    out->data_page_off      = ph->data_page_off;
+    out->padded_vocab_rows  = ph->padded_vocab_rows;
+    for (uint32_t i = 0U; i < STRATA_QWEN_FLASH_MAX_NGRAM_SIZE; ++i) {
+        out->layer_multipliers[i] = ph->layer_multipliers[i];
+    }
+    for (uint32_t h = 0U; h < STRATA_QWEN_FLASH_MAX_NGRAM_HEADS; ++h) {
+        out->head_vocab_sizes[h] = ph->head_vocab_sizes[h];
+        out->head_offsets[h]     = ph->head_offsets[h];
+        if (h < ph->ngram_heads && ph->head_vocab_sizes[h] > 0ULL) {
+            sqf_barret_u64_init(ph->head_vocab_sizes[h], &out->head_barret_magic[h], &out->head_barret_shift[h]);
+        }
+    }
+}
+
 /* ---- 3.3 Canonical `Qwen/Qwen3.8-Flash-Next` Default Config & Deterministic Offset Planner ---- */
 
 static inline void strata_qwen_flash_default_config(StrataQwenFlashConfig* cfg) {
@@ -655,6 +1056,70 @@ static inline void strata_qwen_flash_default_config(StrataQwenFlashConfig* cfg) 
     cfg->eos_token_ids[0]           = STRATA_QWEN_FLASH_TOKEN_IM_END;
     cfg->eos_token_ids[1]           = STRATA_QWEN_FLASH_TOKEN_ENDOFTEXT;
     cfg->num_eos_token_ids          = 2U;
+    cfg->model_type_id              = STRATA_QWEN_FLASH_MODEL_TYPE_QWEN4_EXP;
+}
+
+/* Canonical `Qwen/Qwen4-35B-A3B` (`qwen4_moe`) Default Config */
+static inline void strata_qwen4_default_config(StrataQwenFlashConfig* cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->num_hidden_layers          = 40U;
+    cfg->split_layer_idx            = 20U;
+    cfg->hidden_size                = 2048U;
+    cfg->vocab_size                 = 248320U;
+    cfg->num_linear_layers          = 30U;
+    cfg->num_full_attn_layers       = 10U;
+    cfg->full_attention_interval    = 4U;
+
+    cfg->hc_count                   = 4U;
+    cfg->hc_lowrank                 = 256U;
+
+    cfg->num_attention_heads        = 16U;
+    cfg->num_key_value_heads        = 2U;
+    cfg->head_dim                   = 256U;
+    cfg->rotary_dim                 = 64U;
+    cfg->rope_theta                 = 10000000.0f;
+    cfg->indexer_n_heads            = 4U;
+    cfg->indexer_kv_heads           = 1U;
+    cfg->indexer_head_dim           = 128U;
+    cfg->indexer_budget             = 2048U;
+    cfg->indexer_compress_ratio     = 4U;
+
+    cfg->linear_num_key_heads       = 16U;
+    cfg->linear_key_head_dim        = 128U;
+    cfg->linear_num_value_heads     = 32U;
+    cfg->linear_value_head_dim      = 128U;
+    cfg->linear_conv_kernel_dim     = 4U;
+    cfg->linear_output_gate_sigmoid = 1U;
+
+    cfg->num_experts                = 256U;
+    cfg->num_experts_per_tok        = 8U;
+    cfg->moe_intermediate_size      = 512U;
+    cfg->shared_intermediate_size   = 512U;
+    cfg->norm_topk_prob             = 1U;
+
+    cfg->has_ple                    = 1U;
+    cfg->ple_layer_idx              = 1U; /* 0-indexed (`ple_layer_ids = [2]`) */
+    cfg->ple_embed_dim              = 2048U;
+    cfg->ple_conv_kernel_size       = 4U;
+    cfg->ngram_size                 = 3U;
+    cfg->heads_per_ngram            = 8U;
+    cfg->ngram_vocab_size_base      = 10000000U;
+    cfg->ngram_vocab_pad_div        = 512U;
+    cfg->split_ngram_parts          = 128U;
+    cfg->ple_seed                   = 1234U;
+    cfg->ple_eos_token_id           = STRATA_QWEN_FLASH_TOKEN_ENDOFTEXT;
+    cfg->has_mtp                    = 1U;
+
+    cfg->rms_norm_eps               = 1e-6f;
+    cfg->quant_group_size           = 64U;
+    cfg->quant_bits                 = 4U;
+    cfg->tie_word_embeddings        = 0U;
+    cfg->max_position_embeddings    = 1048576U;
+    cfg->bos_token_id               = STRATA_QWEN_FLASH_TOKEN_ENDOFTEXT;
+    cfg->eos_token_ids[0]           = STRATA_QWEN_FLASH_TOKEN_IM_END;
+    cfg->eos_token_ids[1]           = STRATA_QWEN_FLASH_TOKEN_ENDOFTEXT;
+    cfg->num_eos_token_ids          = 2U;
+    cfg->model_type_id              = STRATA_QWEN_FLASH_MODEL_TYPE_QWEN4_MOE;
 }
 
 static inline void sqf_q8_slice_layout(
@@ -761,6 +1226,73 @@ static inline StrataQwenFlashQuantMatrix sqf_alloc_q4(
     return m;
 }
 
+static inline StrataQwenFlashQuantMatrix sqf_alloc_q8_mat(
+    uint64_t* cursor,
+    uint32_t  rows_logical,
+    uint32_t  cols,
+    uint32_t  group_size
+) {
+    StrataQwenFlashQuantMatrix m;
+    memset(&m, 0, sizeof(m));
+    uint32_t rows_padded = (rows_logical + 63U) & ~63U;
+    uint64_t w_bytes = sqf_align_up_u64((uint64_t)rows_padded * (uint64_t)cols, STRATA_QWEN_FLASH_TENSOR_ALIGN);
+    uint64_t s_bytes = sqf_align_up_u64((uint64_t)rows_padded * (uint64_t)(cols / group_size) * 2ULL, STRATA_QWEN_FLASH_TENSOR_ALIGN);
+    uint64_t off     = sqf_align_up_u64(*cursor, STRATA_QWEN_FLASH_TENSOR_ALIGN);
+
+    m.weight_off   = off;
+    m.weight_bytes = w_bytes;
+    off += w_bytes;
+
+    m.scales_off   = off;
+    m.scales_bytes = s_bytes;
+    off += s_bytes;
+
+    m.biases_off   = 0ULL;
+    m.biases_bytes = 0ULL;
+
+    m.rows_logical = rows_logical;
+    m.rows_padded  = rows_padded;
+    m.cols         = cols;
+    m.group_size   = group_size;
+    *cursor        = off;
+    return m;
+}
+
+static inline StrataQwenFlashQuantMatrix sqf_alloc_nvfp4(
+    uint64_t* cursor,
+    uint32_t  num_experts,
+    uint32_t  rows_per_expert,
+    uint32_t  cols
+) {
+    StrataQwenFlashQuantMatrix m;
+    memset(&m, 0, sizeof(m));
+    const uint32_t total_rows = num_experts * rows_per_expert;
+    const uint64_t w_bytes = sqf_align_up_u64(((uint64_t)total_rows * (uint64_t)cols) / 2ULL, STRATA_QWEN_FLASH_TENSOR_ALIGN);
+    const uint64_t s_bytes = sqf_align_up_u64((uint64_t)total_rows * (uint64_t)(cols / STRATA_QWEN_FLASH_NVFP4_BLOCK_SIZE),
+                                              STRATA_QWEN_FLASH_TENSOR_ALIGN);
+    const uint64_t e_bytes = sqf_align_up_u64((uint64_t)num_experts * sizeof(float), STRATA_QWEN_FLASH_TENSOR_ALIGN);
+    uint64_t off = sqf_align_up_u64(*cursor, STRATA_QWEN_FLASH_TENSOR_ALIGN);
+
+    m.weight_off   = off;
+    m.weight_bytes = w_bytes;
+    off += w_bytes;
+
+    m.scales_off   = off; /* uint8_t F8_E4M3FN block-16 scales [E, rows_per_expert, cols/16] */
+    m.scales_bytes = s_bytes;
+    off += s_bytes;
+
+    m.biases_off   = off; /* float32[E] per-expert outer scales */
+    m.biases_bytes = e_bytes;
+    off += e_bytes;
+
+    m.rows_logical = total_rows;
+    m.rows_padded  = total_rows;
+    m.cols         = cols;
+    m.group_size   = STRATA_QWEN_FLASH_NVFP4_BLOCK_SIZE;
+    *cursor        = off;
+    return m;
+}
+
 static inline void sqf_plan_hc_ex(
     uint64_t* cursor,
     const StrataQwenFlashConfig* cfg,
@@ -802,7 +1334,7 @@ static inline void sqf_plan_mixer(
     sqf_plan_mixer_ex(cursor, cfg, STRATA_QWEN_FLASH_DTYPE_F16, mx);
 }
 
-static inline uint64_t sqf_plan_decoder_layer_ex(
+static inline uint64_t sqf_plan_decoder_layer_v2_ex(
     uint64_t* cursor,
     const StrataQwenFlashConfig* cfg,
     uint32_t global_layer_idx,
@@ -810,6 +1342,9 @@ static inline uint64_t sqf_plan_decoder_layer_ex(
     uint32_t layer_type,
     uint32_t has_ple,
     bool quantize_dense,
+    uint32_t expert_dtype,
+    bool q8_dense_attn,
+    bool q8_shared,
     StrataQwenFlashLayerDesc* ld
 ) {
     memset(ld, 0, sizeof(*ld));
@@ -829,8 +1364,10 @@ static inline uint64_t sqf_plan_decoder_layer_ex(
                                    ? STRATA_QWEN_FLASH_DTYPE_Q8_0 : STRATA_QWEN_FLASH_DTYPE_F16;
     const uint32_t ple_dt    = (quantize_dense && (cfg->ple_embed_dim % gs == 0U))
                                    ? STRATA_QWEN_FLASH_DTYPE_Q8_0 : STRATA_QWEN_FLASH_DTYPE_F16;
-    const uint32_t shared_dt = (quantize_dense && (d % gs == 0U) && (cfg->shared_intermediate_size % gs == 0U))
-                                   ? STRATA_QWEN_FLASH_DTYPE_Q4_A : STRATA_QWEN_FLASH_DTYPE_F16;
+    const uint32_t shared_dt = (q8_shared && (d % gs == 0U) && (cfg->shared_intermediate_size % gs == 0U))
+                                   ? STRATA_QWEN_FLASH_DTYPE_Q8_0
+                                   : ((quantize_dense && (d % gs == 0U) && (cfg->shared_intermediate_size % gs == 0U))
+                                          ? STRATA_QWEN_FLASH_DTYPE_Q4_A : STRATA_QWEN_FLASH_DTYPE_F16);
     uint64_t active_bytes = 0ULL;
 
     if (has_ple) {
@@ -856,9 +1393,10 @@ static inline uint64_t sqf_plan_decoder_layer_ex(
         const uint32_t v_dim    = cfg->linear_num_value_heads * cfg->linear_value_head_dim;
         const uint32_t conv_dim = 2U * k_dim + v_dim;
         const uint32_t nv       = cfg->linear_num_value_heads;
-        ld->lin_in_proj_qkv   = sqf_alloc_q4(cursor, conv_dim, d, gs);
-        ld->lin_in_proj_z     = sqf_alloc_q4(cursor, v_dim, d, gs);
-        ld->lin_out_proj      = sqf_alloc_q4(cursor, d, v_dim, gs);
+        const bool use_q8_lin   = q8_dense_attn && ((d % gs) == 0U) && ((v_dim % gs) == 0U);
+        ld->lin_in_proj_qkv   = use_q8_lin ? sqf_alloc_q8_mat(cursor, conv_dim, d, gs) : sqf_alloc_q4(cursor, conv_dim, d, gs);
+        ld->lin_in_proj_z     = use_q8_lin ? sqf_alloc_q8_mat(cursor, v_dim, d, gs)    : sqf_alloc_q4(cursor, v_dim, d, gs);
+        ld->lin_out_proj      = use_q8_lin ? sqf_alloc_q8_mat(cursor, d, v_dim, gs)    : sqf_alloc_q4(cursor, d, v_dim, gs);
         ld->lin_in_proj_a     = sqf_alloc_slice(cursor, STRATA_QWEN_FLASH_DTYPE_F16, nv, d);
         ld->lin_in_proj_b     = sqf_alloc_slice(cursor, STRATA_QWEN_FLASH_DTYPE_F16, nv, d);
         ld->lin_conv1d_weight = sqf_alloc_slice(cursor, STRATA_QWEN_FLASH_DTYPE_F32, conv_dim, cfg->linear_conv_kernel_dim);
@@ -870,10 +1408,11 @@ static inline uint64_t sqf_plan_decoder_layer_ex(
         const uint32_t kv_out  = cfg->num_key_value_heads * cfg->head_dim;
         const uint32_t o_in    = cfg->num_attention_heads * cfg->head_dim;
         const uint32_t idx_out = (cfg->indexer_n_heads + cfg->indexer_kv_heads) * cfg->indexer_head_dim;
-        ld->attn_q_proj       = sqf_alloc_q4(cursor, q_out, d, gs);
-        ld->attn_k_proj       = sqf_alloc_q4(cursor, kv_out, d, gs);
-        ld->attn_v_proj       = sqf_alloc_q4(cursor, kv_out, d, gs);
-        ld->attn_o_proj       = sqf_alloc_q4(cursor, d, o_in, gs);
+        const bool use_q8_qsa  = q8_dense_attn && ((d % gs) == 0U) && ((o_in % gs) == 0U);
+        ld->attn_q_proj       = use_q8_qsa ? sqf_alloc_q8_mat(cursor, q_out, d, gs)  : sqf_alloc_q4(cursor, q_out, d, gs);
+        ld->attn_k_proj       = use_q8_qsa ? sqf_alloc_q8_mat(cursor, kv_out, d, gs) : sqf_alloc_q4(cursor, kv_out, d, gs);
+        ld->attn_v_proj       = use_q8_qsa ? sqf_alloc_q8_mat(cursor, kv_out, d, gs) : sqf_alloc_q4(cursor, kv_out, d, gs);
+        ld->attn_o_proj       = use_q8_qsa ? sqf_alloc_q8_mat(cursor, d, o_in, gs)   : sqf_alloc_q4(cursor, d, o_in, gs);
         ld->attn_q_norm       = sqf_alloc_slice(cursor, STRATA_QWEN_FLASH_DTYPE_F32, cfg->head_dim, 1U);
         ld->attn_k_norm       = sqf_alloc_slice(cursor, STRATA_QWEN_FLASH_DTYPE_F32, cfg->head_dim, 1U);
         ld->indexer_qk_proj   = sqf_alloc_slice(cursor, STRATA_QWEN_FLASH_DTYPE_F16, idx_out, d);
@@ -882,7 +1421,7 @@ static inline uint64_t sqf_plan_decoder_layer_ex(
     }
     active_bytes += (*cursor - attn_before);
 
-    /* Router + Shared Expert (always active) + 512 Routed Experts (top_k active) */
+    /* Router + Shared Expert (always active) + Routed Experts (top_k active) */
     const uint64_t shared_before = *cursor;
     ld->moe_router_gate    = sqf_alloc_slice(cursor, STRATA_QWEN_FLASH_DTYPE_F16, cfg->num_experts, d);
     ld->shared_gate_proj   = sqf_alloc_slice(cursor, shared_dt, cfg->shared_intermediate_size, d);
@@ -891,19 +1430,76 @@ static inline uint64_t sqf_plan_decoder_layer_ex(
     ld->shared_expert_gate = sqf_alloc_slice(cursor, STRATA_QWEN_FLASH_DTYPE_F32, d, 1U);
     active_bytes += (*cursor - shared_before);
 
-    ld->moe_experts_gate_up = sqf_alloc_q4(cursor, cfg->num_experts * (2U * cfg->moe_intermediate_size), d, gs);
-    ld->moe_experts_down    = sqf_alloc_q4(cursor, cfg->num_experts * d, cfg->moe_intermediate_size, gs);
+    const bool use_nvfp4 = (expert_dtype == STRATA_QWEN_FLASH_DTYPE_NVFP4) &&
+                           ((d % STRATA_QWEN_FLASH_NVFP4_BLOCK_SIZE) == 0U) &&
+                           ((cfg->moe_intermediate_size % STRATA_QWEN_FLASH_NVFP4_BLOCK_SIZE) == 0U);
+    const bool use_q8_moe = (expert_dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0) &&
+                            ((d % gs) == 0U) &&
+                            ((cfg->moe_intermediate_size % gs) == 0U);
+    if (use_nvfp4) {
+        ld->moe_experts_gate_up = sqf_alloc_nvfp4(cursor, cfg->num_experts, 2U * cfg->moe_intermediate_size, d);
+        ld->moe_experts_down    = sqf_alloc_nvfp4(cursor, cfg->num_experts, d, cfg->moe_intermediate_size);
 
-    const uint64_t one_gu = ((uint64_t)(2U * cfg->moe_intermediate_size) * (uint64_t)d) / 2ULL +
-                            (uint64_t)(2U * cfg->moe_intermediate_size) * (uint64_t)(d / gs) * 4ULL;
-    const uint64_t one_dn = ((uint64_t)d * (uint64_t)cfg->moe_intermediate_size) / 2ULL +
-                            (uint64_t)d * (uint64_t)(cfg->moe_intermediate_size / gs) * 4ULL;
-    active_bytes += (uint64_t)cfg->num_experts_per_tok * (one_gu + one_dn);
+        const uint64_t one_gu = ((uint64_t)(2U * cfg->moe_intermediate_size) * (uint64_t)d) / 2ULL +
+                                (uint64_t)(2U * cfg->moe_intermediate_size) * (uint64_t)(d / STRATA_QWEN_FLASH_NVFP4_BLOCK_SIZE) + 4ULL;
+        const uint64_t one_dn = ((uint64_t)d * (uint64_t)cfg->moe_intermediate_size) / 2ULL +
+                                (uint64_t)d * (uint64_t)(cfg->moe_intermediate_size / STRATA_QWEN_FLASH_NVFP4_BLOCK_SIZE) + 4ULL;
+        active_bytes += (uint64_t)cfg->num_experts_per_tok * (one_gu + one_dn);
+    } else if (use_q8_moe) {
+        ld->moe_experts_gate_up = sqf_alloc_q8_mat(cursor, cfg->num_experts * (2U * cfg->moe_intermediate_size), d, gs);
+        ld->moe_experts_down    = sqf_alloc_q8_mat(cursor, cfg->num_experts * d, cfg->moe_intermediate_size, gs);
+
+        const uint64_t one_gu = (uint64_t)(2U * cfg->moe_intermediate_size) * (uint64_t)d +
+                                (uint64_t)(2U * cfg->moe_intermediate_size) * (uint64_t)(d / gs) * 2ULL;
+        const uint64_t one_dn = (uint64_t)d * (uint64_t)cfg->moe_intermediate_size +
+                                (uint64_t)d * (uint64_t)(cfg->moe_intermediate_size / gs) * 2ULL;
+        active_bytes += (uint64_t)cfg->num_experts_per_tok * (one_gu + one_dn);
+    } else {
+        ld->moe_experts_gate_up = sqf_alloc_q4(cursor, cfg->num_experts * (2U * cfg->moe_intermediate_size), d, gs);
+        ld->moe_experts_down    = sqf_alloc_q4(cursor, cfg->num_experts * d, cfg->moe_intermediate_size, gs);
+
+        const uint64_t one_gu = ((uint64_t)(2U * cfg->moe_intermediate_size) * (uint64_t)d) / 2ULL +
+                                (uint64_t)(2U * cfg->moe_intermediate_size) * (uint64_t)(d / gs) * 4ULL;
+        const uint64_t one_dn = ((uint64_t)d * (uint64_t)cfg->moe_intermediate_size) / 2ULL +
+                                (uint64_t)d * (uint64_t)(cfg->moe_intermediate_size / gs) * 4ULL;
+        active_bytes += (uint64_t)cfg->num_experts_per_tok * (one_gu + one_dn);
+    }
 
     const uint64_t end_off = sqf_align_up_u64(*cursor, STRATA_QWEN_FLASH_PAGE_BYTES);
     *cursor = end_off;
     ld->layer_page_bytes = end_off - start_off;
     return active_bytes;
+}
+
+static inline uint64_t sqf_plan_decoder_layer_v2(
+    uint64_t* cursor,
+    const StrataQwenFlashConfig* cfg,
+    uint32_t global_layer_idx,
+    uint32_t part_id,
+    uint32_t layer_type,
+    uint32_t has_ple,
+    bool quantize_dense,
+    bool nvfp4_experts,
+    StrataQwenFlashLayerDesc* ld
+) {
+    return sqf_plan_decoder_layer_v2_ex(
+        cursor, cfg, global_layer_idx, part_id, layer_type, has_ple,
+        quantize_dense,
+        nvfp4_experts ? STRATA_QWEN_FLASH_DTYPE_NVFP4 : STRATA_QWEN_FLASH_DTYPE_Q4_A,
+        false, false, ld);
+}
+
+static inline uint64_t sqf_plan_decoder_layer_ex(
+    uint64_t* cursor,
+    const StrataQwenFlashConfig* cfg,
+    uint32_t global_layer_idx,
+    uint32_t part_id,
+    uint32_t layer_type,
+    uint32_t has_ple,
+    bool quantize_dense,
+    StrataQwenFlashLayerDesc* ld
+) {
+    return sqf_plan_decoder_layer_v2(cursor, cfg, global_layer_idx, part_id, layer_type, has_ple, quantize_dense, false, ld);
 }
 
 static inline uint64_t sqf_plan_decoder_layer(
@@ -918,18 +1514,40 @@ static inline uint64_t sqf_plan_decoder_layer(
     return sqf_plan_decoder_layer_ex(cursor, cfg, global_layer_idx, part_id, layer_type, has_ple, false, ld);
 }
 
-/*
- * Deterministically computes EVERY file size and tensor byte offset across `uma_part0.strata`,
- * `uma_part1.strata`, and `ple_ngram.strata` purely from `cfg` (zero shard reads required!).
- * When `quantize_dense == true`, HC mixers + PLE projs + MTP FC use `Q8_0` and Shared Experts use `Q4_A`.
- */
-static inline void strata_qwen_flash_init_layout_quant(
+static inline void strata_qwen_flash_init_layout_v2(
     const StrataQwenFlashConfig* cfg,
-    bool                         quantize_dense,
+    uint32_t                     quant_cfg,
+    uint32_t                     ple_row_dtype,
     StrataQwenFlashPart0Header*  part0_out,
     StrataQwenFlashPart1Header*  part1_out,
     StrataQwenFlashPleHeader*    ple_out
 ) {
+    uint32_t eff_qcfg = quant_cfg;
+    if (eff_qcfg == STRATA_QWEN_FLASH_QUANT_CFG_AUTO) {
+        eff_qcfg = strata_qwen_flash_is_qwen4_moe(cfg)
+                       ? STRATA_QWEN_FLASH_QUANT_CFG_V2_CFG_BPP
+                       : STRATA_QWEN_FLASH_QUANT_CFG_V1_F16;
+    }
+    const bool is_q8_moe  = (eff_qcfg == STRATA_QWEN_FLASH_QUANT_CFG_V2_Q8_MOE);
+    const bool is_q8_full = (eff_qcfg == STRATA_QWEN_FLASH_QUANT_CFG_V2_Q8_FULL);
+    const bool is_v2 = (eff_qcfg == STRATA_QWEN_FLASH_QUANT_CFG_V2_CFG_BPP) ||
+                       (eff_qcfg == STRATA_QWEN_FLASH_QUANT_CFG_V2_CFG_C) ||
+                       is_q8_moe || is_q8_full;
+    const bool quantize_dense = is_v2 || (eff_qcfg == STRATA_QWEN_FLASH_QUANT_CFG_V1_DENSE);
+    const uint32_t expert_dtype = (is_q8_moe || is_q8_full)
+                                      ? STRATA_QWEN_FLASH_DTYPE_Q8_0
+                                      : (is_v2 ? STRATA_QWEN_FLASH_DTYPE_NVFP4 : STRATA_QWEN_FLASH_DTYPE_Q4_A);
+    const bool q8_lm_head     = (eff_qcfg == STRATA_QWEN_FLASH_QUANT_CFG_V2_CFG_BPP) || is_q8_moe || is_q8_full;
+    const bool q8_dense_attn  = is_q8_full;
+    const bool q8_shared      = is_q8_full;
+    const bool q8_embed       = is_q8_full;
+    const uint32_t eff_ple_dt = (ple_row_dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0)
+                                    ? STRATA_QWEN_FLASH_DTYPE_Q8_0
+                                    : STRATA_QWEN_FLASH_DTYPE_Q4_A;
+    const uint32_t fmt_ver = (is_v2 || eff_ple_dt == STRATA_QWEN_FLASH_DTYPE_Q8_0)
+                                 ? STRATA_QWEN_FLASH_FORMAT_VERSION_V2
+                                 : STRATA_QWEN_FLASH_FORMAT_VERSION_V1;
+
     memset(part0_out, 0, sizeof(*part0_out));
     memset(part1_out, 0, sizeof(*part1_out));
     if (ple_out) memset(ple_out, 0, sizeof(*ple_out));
@@ -947,30 +1565,43 @@ static inline void strata_qwen_flash_init_layout_quant(
 
     /* ---- Part 0 (`uma_part0.strata`: Embed + Layers `0 .. split_layer_idx - 1`) ---- */
     part0_out->magic               = STRATA_QWEN_FLASH_PART0_MAGIC_U64;
-    part0_out->version             = STRATA_QWEN_FLASH_FORMAT_VERSION;
+    part0_out->version             = fmt_ver;
     part0_out->header_padded_bytes = STRATA_QWEN_FLASH_HEADER_PADDED_BYTES;
     part0_out->cfg                 = *cfg;
+    if (fmt_ver == STRATA_QWEN_FLASH_FORMAT_VERSION_V2) {
+        part0_out->quant_cfg        = eff_qcfg;
+        part0_out->moe_expert_dtype = expert_dtype;
+        part0_out->lm_head_dtype    = q8_lm_head ? STRATA_QWEN_FLASH_DTYPE_Q8_0 : STRATA_QWEN_FLASH_DTYPE_Q4_A;
+        part0_out->ple_row_dtype    = eff_ple_dt;
+    }
 
     uint64_t cur0 = STRATA_QWEN_FLASH_HEADER_PADDED_BYTES;
     part0_out->embed_page_off   = cur0;
-    part0_out->embed_tokens     = sqf_alloc_q4(&cur0, cfg->vocab_size, cfg->hidden_size, gs);
+    const bool use_q8_emb       = q8_embed && ((cfg->hidden_size % gs) == 0U);
+    part0_out->embed_tokens     = use_q8_emb
+                                      ? sqf_alloc_q8_mat(&cur0, cfg->vocab_size, cfg->hidden_size, gs)
+                                      : sqf_alloc_q4(&cur0, cfg->vocab_size, cfg->hidden_size, gs);
     cur0                        = sqf_align_up_u64(cur0, STRATA_QWEN_FLASH_PAGE_BYTES);
     part0_out->embed_page_bytes = cur0 - part0_out->embed_page_off;
 
-    uint64_t total_active = ((uint64_t)cfg->hidden_size / 2ULL) + (uint64_t)(cfg->hidden_size / gs) * 4ULL;
+    uint64_t total_active = use_q8_emb
+                                ? ((uint64_t)cfg->hidden_size + (uint64_t)(cfg->hidden_size / gs) * 2ULL)
+                                : (((uint64_t)cfg->hidden_size / 2ULL) + (uint64_t)(cfg->hidden_size / gs) * 4ULL);
     part0_out->num_part0_layers = p0_cnt;
     for (uint32_t l = 0U; l < p0_cnt; ++l) {
         const uint32_t ltype = ((l + 1U) % full_int == 0U)
                                    ? STRATA_QWEN_FLASH_LAYER_FULL_ATTN
                                    : STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN;
         const uint32_t has_ple = (cfg->has_ple && l == cfg->ple_layer_idx) ? 1U : 0U;
-        total_active += sqf_plan_decoder_layer_ex(&cur0, cfg, l, 0U, ltype, has_ple, quantize_dense, &part0_out->layers[l]);
+        total_active += sqf_plan_decoder_layer_v2_ex(
+            &cur0, cfg, l, 0U, ltype, has_ple, quantize_dense, expert_dtype, q8_dense_attn, q8_shared, &part0_out->layers[l]
+        );
     }
     part0_out->total_file_bytes = sqf_align_up_u64(cur0, STRATA_QWEN_FLASH_PAGE_BYTES);
 
     /* ---- Part 1 (`uma_part1.strata`: Layers `split..L-1` + Final Mixer + LM Head + MTP) ---- */
     part1_out->magic                  = STRATA_QWEN_FLASH_PART1_MAGIC_U64;
-    part1_out->version                = STRATA_QWEN_FLASH_FORMAT_VERSION;
+    part1_out->version                = fmt_ver;
     part1_out->header_padded_bytes    = STRATA_QWEN_FLASH_HEADER_PADDED_BYTES;
     part1_out->cfg                    = *cfg;
     part1_out->first_global_layer_idx = split_i;
@@ -982,8 +1613,8 @@ static inline void strata_qwen_flash_init_layout_quant(
         const uint32_t ltype = ((l + 1U) % full_int == 0U)
                                    ? STRATA_QWEN_FLASH_LAYER_FULL_ATTN
                                    : STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN;
-        total_active += sqf_plan_decoder_layer_ex(
-            &cur1, cfg, l, 1U, ltype, 0U, quantize_dense, &part1_out->layers[i]
+        total_active += sqf_plan_decoder_layer_v2_ex(
+            &cur1, cfg, l, 1U, ltype, 0U, quantize_dense, expert_dtype, q8_dense_attn, q8_shared, &part1_out->layers[i]
         );
     }
 
@@ -996,7 +1627,11 @@ static inline void strata_qwen_flash_init_layout_quant(
     part1_out->head_page_off = sqf_align_up_u64(cur1, STRATA_QWEN_FLASH_PAGE_BYTES);
     cur1 = part1_out->head_page_off;
     sqf_plan_mixer_ex(&cur1, cfg, hc_dt, &part1_out->final_mixer);
-    part1_out->lm_head = sqf_alloc_q4(&cur1, cfg->vocab_size, cfg->hidden_size, gs);
+    if (q8_lm_head && (cfg->hidden_size % gs == 0U)) {
+        part1_out->lm_head = sqf_alloc_q8_mat(&cur1, cfg->vocab_size, cfg->hidden_size, gs);
+    } else {
+        part1_out->lm_head = sqf_alloc_q4(&cur1, cfg->vocab_size, cfg->hidden_size, gs);
+    }
     const uint64_t head_raw_end = cur1;
     cur1 = sqf_align_up_u64(cur1, STRATA_QWEN_FLASH_PAGE_BYTES);
     part1_out->head_page_bytes = cur1 - part1_out->head_page_off;
@@ -1015,8 +1650,9 @@ static inline void strata_qwen_flash_init_layout_quant(
         part1_out->mtp.fc_hidden             = sqf_alloc_slice(&cur1, fc_dt, d, d);
         mtp_active += (cur1 - fc_start);
 
-        mtp_active += sqf_plan_decoder_layer_ex(
-            &cur1, cfg, cfg->num_hidden_layers, 1U, STRATA_QWEN_FLASH_LAYER_FULL_ATTN, 0U, quantize_dense, &part1_out->mtp.layer0
+        mtp_active += sqf_plan_decoder_layer_v2_ex(
+            &cur1, cfg, cfg->num_hidden_layers, 1U, STRATA_QWEN_FLASH_LAYER_FULL_ATTN, 0U,
+            quantize_dense, expert_dtype, q8_dense_attn, q8_shared, &part1_out->mtp.layer0
         );
 
         const uint64_t mx_start = cur1;
@@ -1031,10 +1667,10 @@ static inline void strata_qwen_flash_init_layout_quant(
     part0_out->active_bytes_per_tok     = total_active;
     part0_out->mtp_active_bytes_per_tok = mtp_active;
 
-    /* ---- PLE N-Gram Store (`ple_ngram.strata`: 128 shards -> `27.418 GiB` on NVMe) ---- */
+    /* ---- PLE N-Gram Store (`ple_ngram.strata`: 128 shards, Q4_A 72B/row or Q8_0 132B/row) ---- */
     if (ple_out && cfg->has_ple) {
         ple_out->magic               = STRATA_QWEN_FLASH_PLE_MAGIC_U64;
-        ple_out->version             = STRATA_QWEN_FLASH_FORMAT_VERSION;
+        ple_out->version             = fmt_ver;
         ple_out->header_padded_bytes = STRATA_QWEN_FLASH_PLE_HEADER_BYTES;
         ple_out->data_page_off       = STRATA_QWEN_FLASH_PLE_HEADER_BYTES;
         ple_out->ngram_size          = cfg->ngram_size;
@@ -1045,7 +1681,12 @@ static inline void strata_qwen_flash_init_layout_quant(
         ple_out->head_dim_per_ngram  = cfg->ple_embed_dim / ng_heads;
         ple_out->quant_group_size    = gs;
         ple_out->num_groups_per_row  = (ple_out->head_dim_per_ngram + gs - 1U) / gs;
-        ple_out->row_bytes           = (ple_out->head_dim_per_ngram / 2U) + ple_out->num_groups_per_row * 4U;
+        if (eff_ple_dt == STRATA_QWEN_FLASH_DTYPE_Q8_0) {
+            ple_out->row_bytes       = ple_out->head_dim_per_ngram + ple_out->num_groups_per_row * 2U;
+        } else {
+            ple_out->row_bytes       = (ple_out->head_dim_per_ngram / 2U) + ple_out->num_groups_per_row * 4U;
+        }
+        ple_out->ple_row_dtype       = (fmt_ver == STRATA_QWEN_FLASH_FORMAT_VERSION_V2) ? eff_ple_dt : 0U;
         ple_out->num_shards          = cfg->split_ngram_parts;
         ple_out->ple_eos_token_id    = cfg->ple_eos_token_id;
         ple_out->ple_seed            = cfg->ple_seed;
@@ -1085,6 +1726,28 @@ static inline void strata_qwen_flash_init_layout_quant(
             STRATA_QWEN_FLASH_PAGE_BYTES
         );
     }
+}
+
+/*
+ * Deterministically computes EVERY file size and tensor byte offset across `uma_part0.strata`,
+ * `uma_part1.strata`, and `ple_ngram.strata` purely from `cfg` (zero shard reads required!).
+ * When `quantize_dense == true`, HC mixers + PLE projs + MTP FC use `Q8_0` and Shared Experts use `Q4_A`.
+ */
+static inline void strata_qwen_flash_init_layout_quant(
+    const StrataQwenFlashConfig* cfg,
+    bool                         quantize_dense,
+    StrataQwenFlashPart0Header*  part0_out,
+    StrataQwenFlashPart1Header*  part1_out,
+    StrataQwenFlashPleHeader*    ple_out
+) {
+    strata_qwen_flash_init_layout_v2(
+        cfg,
+        quantize_dense ? STRATA_QWEN_FLASH_QUANT_CFG_V1_DENSE : STRATA_QWEN_FLASH_QUANT_CFG_V1_F16,
+        STRATA_QWEN_FLASH_DTYPE_Q4_A,
+        part0_out,
+        part1_out,
+        ple_out
+    );
 }
 
 static inline void strata_qwen_flash_init_layout(
@@ -1214,13 +1877,25 @@ static inline void strata_qwen_flash_ple_hash_token(
     }
 }
 
-/* Dequantizes one packed PLE Q4 affine row (`92` B for `head_dim=160`) into `out_f16[head_dim]`. */
-static inline void strata_qwen_flash_ple_dequant_row_f16(
+/* Dequantizes one packed PLE Q4_A (`72`/`92` B) or Q8_0 (`132` B) row into `out_f16[head_dim]`. */
+static inline void strata_qwen_flash_ple_dequant_row_f16_ex(
     const uint8_t* raw_row,
     uint32_t       head_dim,
     uint32_t       group_size,
+    uint32_t       row_dtype,
     uint16_t*      out_f16
 ) {
+    if (row_dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0) {
+        const int8_t*  q_ptr = (const int8_t*)raw_row;
+        const uint8_t* s_ptr = raw_row + (size_t)head_dim;
+        for (uint32_t d = 0U; d < head_dim; ++d) {
+            const uint32_t grp = d / group_size;
+            uint16_t sh;
+            memcpy(&sh, s_ptr + (size_t)grp * 2U, sizeof(sh));
+            out_f16[d] = sqf_f32_to_f16((float)q_ptr[d] * sqf_f16_to_f32(sh));
+        }
+        return;
+    }
     const uint32_t num_u32    = head_dim >> 3U;
     const uint32_t num_groups = (head_dim + group_size - 1U) / group_size;
     const uint8_t* q_ptr      = raw_row;
@@ -1242,6 +1917,15 @@ static inline void strata_qwen_flash_ple_dequant_row_f16(
             out_f16[dim_base + j] = sqf_f32_to_f16(nib * sc + bi);
         }
     }
+}
+
+static inline void strata_qwen_flash_ple_dequant_row_f16(
+    const uint8_t* raw_row,
+    uint32_t       head_dim,
+    uint32_t       group_size,
+    uint16_t*      out_f16
+) {
+    strata_qwen_flash_ple_dequant_row_f16_ex(raw_row, head_dim, group_size, STRATA_QWEN_FLASH_DTYPE_Q4_A, out_f16);
 }
 
 /*
@@ -1303,7 +1987,8 @@ static inline int strata_qwen_flash_ple_lookup_head_f32(
         }
 
         uint16_t* dst = cache->values_f16 + (base_slot + victim_w) * (size_t)head_dim;
-        strata_qwen_flash_ple_dequant_row_f16(raw_buf, head_dim, ple_hdr->quant_group_size, dst);
+        strata_qwen_flash_ple_dequant_row_f16_ex(
+            raw_buf, head_dim, ple_hdr->quant_group_size, sqf_ple_effective_row_dtype(ple_hdr), dst);
         cache->tags[base_slot + victim_w]  = global_row;
         cache->freqs[base_slot + victim_w] = 1U;
         for (uint32_t d = 0U; d < head_dim; ++d) out_f32[d] = sqf_f16_to_f32(dst[d]);
@@ -1319,7 +2004,8 @@ static inline int strata_qwen_flash_ple_lookup_head_f32(
     if (rb > sizeof(raw_buf) || head_dim > 512U) return -1;
     const off_t byte_off = (off_t)(ple_hdr->data_page_off + global_row * (uint64_t)rb);
     if (pread(ple_fd, raw_buf, rb, byte_off) != (ssize_t)rb) return -1;
-    strata_qwen_flash_ple_dequant_row_f16(raw_buf, head_dim, ple_hdr->quant_group_size, tmp_f16);
+    strata_qwen_flash_ple_dequant_row_f16_ex(
+        raw_buf, head_dim, ple_hdr->quant_group_size, sqf_ple_effective_row_dtype(ple_hdr), tmp_f16);
     for (uint32_t d = 0U; d < head_dim; ++d) out_f32[d] = sqf_f16_to_f32(tmp_f16[d]);
     if (hit_delta_out)  *hit_delta_out  = 0ULL;
     if (miss_delta_out) *miss_delta_out = 1ULL;
@@ -1358,6 +2044,10 @@ typedef struct StrataQwenFlashBundle {
 
     StrataQwenFlashConfig             cfg;
     StrataQwenFlashTokenizer*         tokenizer;
+
+    /* Optional zero-copy read-only mmap of `ple_ngram.strata` for GPU-resident UMA PLE (NULL if NVMe-only) */
+    const uint8_t*                    ple_uma_base;
+    size_t                            ple_uma_bytes;
 } StrataQwenFlashBundle;
 
 /* Inline convenience helpers to resolve offsets in `part0` / `part1` and lookup PLE sequences */
@@ -1462,9 +2152,26 @@ typedef struct StrataQwenFlashConvertStats {
     bool     staging_clean_verified;
 } StrataQwenFlashConvertStats;
 
+typedef struct StrataQwenFlashConvertOptions {
+    uint32_t quant_cfg;             /* STRATA_QWEN_FLASH_QUANT_CFG_* (0 => auto: v2 Cfg_B++ for qwen4_moe, v1 for qwen4_exp) */
+    uint32_t ple_row_dtype;         /* 0 or Q4_A (5) => 72B/row default; Q8_0 (4) => 132B/row High-PLE */
+    uint32_t download_concurrency;  /* 0 => default 3 */
+    uint32_t max_threads;           /* 0 => hardware core count */
+    bool     force_v1;              /* true => force legacy v1 format even for qwen4_moe */
+    bool     skip_ple_verify;       /* false => cross-check HF I64 PLE metadata against SplitMix64/primes */
+} StrataQwenFlashConvertOptions;
+
+/* One-shot v1/v2 (`Cfg_B++ Apex`, `Cfg_C`, `--ple-dtype q4|q8`) HF -> STRATA streaming converter. */
+int strata_qwen_flash_convert_hf_ex(
+    const char*                          hf_repo_or_dir,
+    const char*                          out_bundle_dir,
+    const StrataQwenFlashConvertOptions* opts,
+    StrataQwenFlashConvertStats*         stats_out
+);
+
 /*
  * Pipelined Multi-Shard Streaming Downloader + ARM NEON Converter + Immediate Shard Deleter:
- *   - `hf_repo_or_dir`: Hugging Face repo ID (`"Qwen/Qwen3.8-Flash-Next"`), base URL, OR local directory.
+ *   - `hf_repo_or_dir`: Hugging Face repo ID (`"Qwen/Qwen3.8-Flash-Next"` or `"Qwen/Qwen4-35B-A3B"`), base URL, OR local directory.
  *     If NULL or empty, defaults to `"Qwen/Qwen3.8-Flash-Next"`.
  *   - `out_bundle_dir`: Destination directory (defaults to `STRATA_QWEN_FLASH_DEFAULT_BUNDLE_DIR` if NULL).
  *   - `download_concurrency`: Number of concurrent `curl` workers (`0` => default `3`, max `4` staged shards on disk).
@@ -1513,9 +2220,11 @@ int strata_qwen_flash_load_bundle(
 
 void strata_qwen_flash_free_bundle(StrataQwenFlashBundle* bundle);
 
-/* ---- 4.1 Byte-Level BPE Tokenizer (`248,320` vocab) & Qwen4-Exp ChatML Formatter ---- */
+/* ---- 4.1 Byte-Level BPE & Native `tiktoken.model` Tokenizer (`248,320` vocab) ---- */
 
-StrataQwenFlashTokenizer* strata_qwen_flash_tokenizer_load(const char* tokenizer_json_path);
+/* Loads `tiktoken.model` (with adjacent `tokenizer_config.json`), `tokenizer.json`, or a bundle/HF directory. */
+StrataQwenFlashTokenizer* strata_qwen_flash_tokenizer_load(const char* tokenizer_path_or_dir);
+StrataQwenFlashTokenizer* strata_qwen_flash_tokenizer_load_dir(const char* bundle_or_hf_dir);
 void strata_qwen_flash_tokenizer_free(StrataQwenFlashTokenizer* tok);
 uint32_t strata_qwen_flash_tokenizer_vocab_size(const StrataQwenFlashTokenizer* tok);
 
@@ -1524,6 +2233,17 @@ int strata_qwen_flash_encode(
     const char* text,
     size_t      text_len,
     bool        parse_special,
+    uint32_t*   out_ids,
+    uint32_t    max_ids,
+    uint32_t*   out_num_ids
+);
+
+/* Explicit Qwen4 segment-level anti-injection encoder (`allow_special == false` keeps special tags literal). */
+int strata_qwen_flash_encode_allow_special(
+    const StrataQwenFlashTokenizer* tok,
+    const char* text,
+    size_t      text_len,
+    bool        allow_special,
     uint32_t*   out_ids,
     uint32_t    max_ids,
     uint32_t*   out_num_ids
@@ -1588,6 +2308,7 @@ typedef struct StrataQwenFlashSamplingParams {
     float    temperature;        /* e.g. 0.6f when `!greedy` */
     uint32_t top_k;              /* e.g. 20 (0 => disabled / default) */
     float    top_p;              /* e.g. 0.95f (<= 0 or >= 1 => disabled) */
+    float    min_p;              /* e.g. 0.05f (<= 0 => disabled; (0, 1] => keep p >= min_p * p_max, always >= top-1) */
     uint64_t rng_seed;           /* PRNG seed/state for Leviathan stochastic verification */
     float    presence_penalty;   /* OpenAI presence penalty [-2..2]; 0 => disabled */
     float    frequency_penalty;  /* OpenAI frequency penalty [-2..2]; 0 => disabled */
@@ -1618,6 +2339,19 @@ typedef struct StrataQwenFlashGpuInfo {
     uint32_t frspec_shortlist_size;       /* Active FR-Spec shortlist vocab size (e.g. 32768) */
     uint32_t metal_cache_hit;             /* 1 iff MTLBinaryArchive warm cache hit at startup */
     double   pso_load_ms;                 /* Wall-clock ms spent loading/compiling Metal PSOs */
+    /* v2 Extended Telemetry */
+    uint32_t kv_dtype;                    /* Active STRATA_QWEN_FLASH_KV_DTYPE_F16 (0) or Q8_0 (1) */
+    uint32_t ple_mode;                    /* Active STRATA_QWEN_FLASH_PLE_MODE_UMA (1) or NVME (2) */
+    uint64_t ple_uma_mapped_bytes;        /* Zero-copy GPU-resident PLE bytes (0 when NVMe mode) */
+    uint32_t bitplane_head_enabled;       /* 1 iff 2-stage bitplane exact Q8_0 LM head active */
+    uint32_t vcap_enabled;                /* 1 iff Context-Only VCAP adaptive draft width active */
+    uint32_t bv_enabled;                  /* 1 iff Sun et al. Exact Block Verification (0.00000 KL) active */
+    uint32_t model_type_id;               /* 0 = qwen4_exp, 1 = qwen4_moe */
+    uint32_t format_version;              /* 1 or 2 */
+    /* Causal DFlash2 Speculative Sidecar Telemetry */
+    uint32_t dflash2_enabled;             /* 1 iff Qwen4 causal DFlash2 sidecar is loaded & active */
+    uint32_t dflash2_block_size;          /* Sidecar max block_size (8) */
+    uint64_t dflash2_mapped_bytes;        /* Zero-copy UMA bytes mapped for qwen4_dflash2.strata */
 } StrataQwenFlashGpuInfo;
 
 typedef struct StrataQwenFlashPerfCounters {
@@ -1642,6 +2376,14 @@ typedef struct StrataQwenFlashPerfCounters {
 StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
     StrataQwenFlashBundle* bundle,
     uint32_t               max_seq_len
+);
+
+/* Extended v2 engine creation with explicit KV cache dtype (`F16` / `Q8_0`) and PLE residency (`AUTO` / `UMA` / `NVME`). */
+StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create_ex(
+    StrataQwenFlashBundle* bundle,
+    uint32_t               max_seq_len,
+    uint32_t               kv_dtype,
+    uint32_t               ple_mode
 );
 
 void strata_qwen_flash_gpu_destroy(StrataQwenFlashGpuEngine* eng);
@@ -1764,6 +2506,23 @@ void strata_qwen_flash_gpu_set_adaptive_k(StrataQwenFlashGpuEngine* eng, bool en
 /* Toggle 100% Lossless 32K SLC-Pinned Draft-Head Shortlist (`FR-Spec`, drafting only; verify always full 248K). */
 void strata_qwen_flash_gpu_set_frspec(StrataQwenFlashGpuEngine* eng, bool enable);
 
+/* Toggle 2-Stage Bitplane Exact Q8_0 LM Head (`-252.3 MB/tok` on M=1 greedy/top-k, 0 logit drift). */
+void strata_qwen_flash_gpu_set_bitplane_head(StrataQwenFlashGpuEngine* eng, bool enable);
+bool strata_qwen_flash_gpu_get_bitplane_head(const StrataQwenFlashGpuEngine* eng);
+
+/* Toggle M5-Max Pre-Draft Context-Only VCAP dynamic draft width planner (`0.00000 KL` invariant). */
+void strata_qwen_flash_gpu_set_vcap(StrataQwenFlashGpuEngine* eng, bool enable);
+bool strata_qwen_flash_gpu_get_vcap(const StrataQwenFlashGpuEngine* eng);
+void strata_qwen_flash_gpu_reset_vcap(StrataQwenFlashGpuEngine* eng);
+
+/* Toggle Sun et al. Exact Block Verification (`0.00000 KL`) for stochastic MTP speculative decoding. */
+void strata_qwen_flash_gpu_set_bv(StrataQwenFlashGpuEngine* eng, bool enable);
+bool strata_qwen_flash_gpu_get_bv(const StrataQwenFlashGpuEngine* eng);
+
+/* Query active PLE residency mode (`UMA` vs `NVME`) and KV cache dtype (`F16` vs `Q8_0`). */
+uint32_t strata_qwen_flash_gpu_get_ple_mode(const StrataQwenFlashGpuEngine* eng);
+uint32_t strata_qwen_flash_gpu_get_kv_dtype(const StrataQwenFlashGpuEngine* eng);
+
 /*
  * O(1) Turn-Boundary GPU Checkpoint / Restore (~110.5 MiB on-demand GPU->GPU blit, < 0.5 ms):
  *   - Allocated lazily ONLY when `strata_qwen_flash_checkpoint_create` is called (`0` bytes in `bench-flash`).
@@ -1859,6 +2618,18 @@ StrataQwenFlashContextSlot* strata_qwen_flash_slot_create(
     const char*               nvme_swap_path
 );
 
+/* Returns the engine's built-in default context slot (owned by `eng`; `slot_destroy` is a no-op).
+ * Reusing it as batch slot 0 avoids an unused duplicate KV allocation in continuous-batching mode. */
+StrataQwenFlashContextSlot* strata_qwen_flash_default_slot(StrataQwenFlashGpuEngine* eng);
+
+/* Creates a context slot with explicit KV dtype (`STRATA_QWEN_FLASH_KV_DTYPE_F16` or `Q8_0`) for Swarm batching. */
+StrataQwenFlashContextSlot* strata_qwen_flash_slot_create_ex(
+    StrataQwenFlashGpuEngine* eng,
+    uint32_t                  uma_kv_pool_tokens,
+    const char*               nvme_swap_path,
+    uint32_t                  kv_dtype
+);
+
 /* Destroys `slot` (if bound, the engine first rebinds its built-in default slot). */
 void strata_qwen_flash_slot_destroy(StrataQwenFlashContextSlot* slot);
 
@@ -1870,7 +2641,116 @@ StrataQwenFlashContextSlot* strata_qwen_flash_bound_slot(const StrataQwenFlashGp
 
 uint32_t strata_qwen_flash_slot_seq_pos(const StrataQwenFlashContextSlot* slot);
 bool     strata_qwen_flash_slot_is_paged(const StrataQwenFlashContextSlot* slot);
+bool     strata_qwen_flash_slot_mtp_synced(const StrataQwenFlashContextSlot* slot);
+bool     strata_qwen_flash_slot_dflash2_synced(const StrataQwenFlashContextSlot* slot);
 uint64_t strata_qwen_flash_slot_bytes(const StrataQwenFlashContextSlot* slot); /* GPU bytes owned by the slot */
+size_t   strata_qwen_flash_slot_memory_bytes(const StrataQwenFlashGpuEngine* eng);
+
+/* ============================================================================
+ * 7. Continuous Batching / Swarm (`B = 1..64` AR, `B = 1..16` MTP+VCAP+BV & Ragged Prefill)
+ *    Mirrors `include/strata_inkling2.h` for direct `strata_openai_server.mm` integration.
+ * ============================================================================ */
+
+typedef struct StrataQwenFlashDecodeBatchItem {
+    StrataQwenFlashContextSlot*          slot;           /* independent DeltaNet + PLE + QSA KV + pen_hist slot */
+    uint32_t                             token_id;       /* incoming token to decode for this stream */
+    const StrataQwenFlashSamplingParams* sampling;       /* per-stream sampling/penalties/seed (NULL => greedy) */
+    uint32_t                             next_token_out; /* filled on return */
+    bool                                 use_alt_out;    /* optional `--no-refusal` alt output-projection overlay */
+} StrataQwenFlashDecodeBatchItem;
+
+int strata_qwen_flash_gpu_decode_batch(
+    StrataQwenFlashGpuEngine*       eng,
+    StrataQwenFlashDecodeBatchItem* items,
+    uint32_t                        batch_size
+);
+
+typedef struct StrataQwenFlashSpecBatchItem {
+    StrataQwenFlashContextSlot*          slot;            /* independent DeltaNet + PLE + QSA KV + MTP + pen_hist */
+    uint32_t                             token_id;        /* incoming anchor token for this stream */
+    uint32_t                             max_draft_k;     /* 0..6 upper bound (0 => force plain 1-row step) */
+    uint32_t                             max_emit_tokens; /* 0 => unlimited (1..7); >0 => cap committed tokens */
+    bool                                 stop_on_eos;     /* clamp accepted prefix at first EOS */
+    bool                                 use_alt_out;     /* optional `--no-refusal` alt output-projection overlay */
+    const StrataQwenFlashSamplingParams* sampling;        /* per-stream sampling/penalties/seed (NULL => greedy) */
+    uint32_t                             emitted_tokens[STRATA_QWEN_FLASH_MAX_SPEC_DRAFT_K + 2U];
+    uint32_t                             num_emitted;     /* 1..7 committed tokens returned */
+    uint32_t                             num_accepted;    /* 0..6 accepted draft tokens */
+    uint32_t                             num_drafted;     /* 0..6 drafts verified by target */
+} StrataQwenFlashSpecBatchItem;
+
+int strata_qwen_flash_gpu_spec_decode_batch(
+    StrataQwenFlashGpuEngine*     eng,
+    StrataQwenFlashSpecBatchItem* items,
+    uint32_t                      batch_size
+);
+
+typedef struct StrataQwenFlashPrefillBatchItem {
+    StrataQwenFlashContextSlot*          slot;            /* independent cold (pos==0) slot */
+    const uint32_t*                      token_ids;       /* [num_tokens] prompt token IDs */
+    uint32_t                             num_tokens;      /* prompt length (>= 1) */
+    const StrataQwenFlashSamplingParams* sampling;        /* per-stream sampling/penalties/seed (NULL => greedy) */
+    uint32_t                             first_token_out; /* filled on return */
+    bool                                 use_alt_out;     /* optional `--no-refusal` alt output-projection overlay */
+} StrataQwenFlashPrefillBatchItem;
+
+int strata_qwen_flash_gpu_prefill_batch(
+    StrataQwenFlashGpuEngine*        eng,
+    StrataQwenFlashPrefillBatchItem* items,
+    uint32_t                         n_items
+);
+
+/* Hook-ready multimodal image embedding span for Phase 2B vision sidecar */
+typedef struct StrataQwenFlashImageSpan {
+    uint32_t     token_offset;   /* start index in token_ids[] */
+    uint32_t     num_tokens;     /* consecutive `<|image_pad|>` tokens to replace */
+    const float* embeddings_f32; /* [num_tokens * hidden_size] */
+    const uint32_t* pos_ids_3d;  /* optional [3 * num_tokens] interleaved M-RoPE (T, H, W) positions */
+} StrataQwenFlashImageSpan;
+
+int strata_qwen_flash_gpu_prefill_with_images(
+    StrataQwenFlashGpuEngine*            eng,
+    const uint32_t*                      token_ids,
+    uint32_t                             num_tokens,
+    const StrataQwenFlashImageSpan*      spans,
+    uint32_t                             num_spans,
+    const StrataQwenFlashSamplingParams* sampling,
+    uint32_t*                            next_token_out,
+    float*                               last_logits_out
+);
+
+/*
+ * Multimodal Prefill with 3D Interleaved M-RoPE (`mrope_section = [11, 11, 10]`, `axis(j) = j % 3`
+ * for rotary pair `j in 0..31`) and `rope_delta` tracking across subsequent decode / MTP / follow-up prefill:
+ *   - `spans[0..num_spans-1]`: image embedding spans overwriting `<|image_pad|>` rows after `embed_tokens`
+ *     and BEFORE 4-stream Hyper-Connection replication (`repeat(4)`). PLE hashes `token_ids` unmodified.
+ *   - `pos_ids_3d`: optional `[3 * num_tokens]` uint32 array laid out `[T[0..N-1], H[0..N-1], W[0..N-1]]`
+ *     (matching `strata_qwen4_vision_compute_mrope_positions`). Applied to QSA Q/K, QSA Indexer (`idx_q` and
+ *     compressed `block_k[b]` using first token `4*b`'s `(T, H, W)`), and MTP prefill. When NULL, falls back
+ *     to 1D positions `kv_pos + current_rope_delta`.
+ *   - `rope_delta`: cumulative M-RoPE position offset stored on the bound slot upon completion (so every
+ *     subsequent decode, MTP, and follow-up text prefill computes `rope_pos = (uint32_t)((int32_t)kv_pos + rope_delta)`
+ *     while keeping KV/indexer storage indexed by `kv_pos`). For cold prompts (`seq_pos == 0`), pass the
+ *     prompt's `rope_delta <= 0`; for warm prefix-cached suffixes (`seq_pos > 0`), pass the cumulative
+ *     `cached_rope_delta + suffix_delta` (equivalently `max_pos_3d + 1 - new_total_seq_pos`).
+ */
+int strata_qwen_flash_gpu_prefill_with_images_mrope(
+    StrataQwenFlashGpuEngine*            eng,
+    const uint32_t*                      token_ids,
+    uint32_t                             num_tokens,
+    const StrataQwenFlashImageSpan*      spans,
+    uint32_t                             num_spans,
+    const uint32_t*                      pos_ids_3d,
+    int32_t                              rope_delta,
+    const StrataQwenFlashSamplingParams* sampling,
+    uint32_t*                            next_token_out,
+    float*                               last_logits_out
+);
+
+/* Query/override cumulative M-RoPE `rope_delta` on the bound slot (0 for text-only prompts; reset to 0 on reset). */
+int32_t strata_qwen_flash_gpu_get_rope_delta(const StrataQwenFlashGpuEngine* eng);
+void    strata_qwen_flash_gpu_set_rope_delta(StrataQwenFlashGpuEngine* eng, int32_t rope_delta);
+int32_t strata_qwen_flash_slot_rope_delta(const StrataQwenFlashContextSlot* slot);
 
 /* Fills the Tier 2 fields of `stats_out` (Tier 1 fields zeroed). `slot == NULL` => zeros. */
 void strata_qwen_flash_slot_get_stats(const StrataQwenFlashContextSlot* slot, StrataQwenFlashCompactionStats* stats_out);
@@ -1899,6 +2779,208 @@ int strata_qwen_flash_gpu_prefill_slice(
  */
 int strata_qwen_flash_state_save_fd(StrataQwenFlashGpuEngine* eng, int fd, uint64_t* bytes_written_out);
 int strata_qwen_flash_state_load_fd(StrataQwenFlashGpuEngine* eng, int fd, uint64_t* bytes_read_out);
+
+/* ============================================================================
+ * 8. Compact No-Refusal Sidecar (`qwen4_norefusal.strata`):
+ *    - Version 1 (`SQFOVLY1`): Hot-swaps modified dense output-projection weights
+ *      (`linear_attn.out_proj`, `self_attn.o_proj`, `shared_expert.down_proj`, ~100-205 MiB UMA).
+ *    - Version 2 (`SQFOVLY2`, same magic, `version == 2`): FP32 runtime per-stream 4-stream HC
+ *      directional erasure (`< 10 MiB` UMA, catches all 256 routed MoE experts + PLE + L0..39).
+ * ============================================================================ */
+
+#define STRATA_QWEN_FLASH_OVERLAY_MAGIC_U64        0x31594C564F465153ULL /* "SQFOVLY1" */
+#define STRATA_QWEN_FLASH_OVERLAY_VERSION          1U
+#define STRATA_QWEN_FLASH_OVERLAY_VERSION_V1       1U
+#define STRATA_QWEN_FLASH_OVERLAY_VERSION_V2       2U
+#define STRATA_QWEN_FLASH_OVERLAY_FILENAME         "qwen4_norefusal.strata"
+
+#define STRATA_QWEN_FLASH_STEER_MAX_RANK           4U
+
+/* SQFOVLY2 runtime directional-erasure modes (`StrataQwenFlashSteerHeader.mode`) */
+#define STRATA_QWEN_FLASH_STEER_MODE_LINEAR        0U /* h -= sum_r (alpha * dot(q_r, h)) * q_r */
+#define STRATA_QWEN_FLASH_STEER_MODE_ACE           1U /* h -= sum_r (alpha * (dot(q_r, h) - aux)) * q_r */
+#define STRATA_QWEN_FLASH_STEER_MODE_COS_CLAMP     2U /* c = dot/norm; if (c > tau_trig) h -= alpha*(c - tau_trig)*norm*q_r */
+#define STRATA_QWEN_FLASH_STEER_MODE_COS_TRIG_PUSH 3U /* c = dot/norm; g = clamp((c - tau_trig)/max(1e-4, aux), 0, 1); h -= g*alpha*(c - tau_target)*norm*q_r */
+
+/* SQFOVLY2 hook enable bitmask (`StrataQwenFlashSteerHeader.hook_flags`) */
+#define STRATA_QWEN_FLASH_STEER_HOOK_PRE_MLP       (1U << 0) /* Hook 1: Post-Attn hc_res_add, BEFORE Pre-MLP grouped RMSNorm */
+#define STRATA_QWEN_FLASH_STEER_HOOK_POST_MOE      (1U << 1) /* Hook 2: Post-MoE combine, in-place on hc_buf */
+
+typedef struct StrataQwenFlashOverlayHeader {
+    sqf_u64                    magic;
+    sqf_u32                    version;
+    sqf_u32                    num_hidden_layers;
+    sqf_u32                    hidden_size;
+    sqf_u32                    quant_group_size;
+    sqf_u64                    attn_layer_mask;   /* bit l => layer l has lin_out_proj / attn_o_proj overlay */
+    sqf_u64                    shared_layer_mask; /* bit l => layer l has shared_down_proj overlay */
+    sqf_u64                    data_bytes;        /* 16 KiB-aligned total overlay file bytes */
+    StrataQwenFlashQuantMatrix attn_out[STRATA_QWEN_FLASH_MAX_LAYERS];
+    StrataQwenFlashTensorSlice shared_down[STRATA_QWEN_FLASH_MAX_LAYERS];
+} StrataQwenFlashOverlayHeader;
+
+/* Version-2 (`SQFOVLY2`) Runtime 4-Stream HC Directional-Erasure Header (`sizeof = 128` B, zero-padded to 16 KiB page).
+ * All payload arrays are FP32 and 256B-aligned after the 16 KiB header:
+ *   - `pre_basis`  / `post_basis` : `[L, H, R, D]` FP32 unit orthonormal vectors `q_{l,s,r}`
+ *   - `pre_params` / `post_params`: `[L, H, R, 4]` FP32 `(alpha, tau_trig, tau_target, aux)`
+ *     (`aux = mu_proj` for `mode=1`, `aux = ramp_width` for `mode=3`). */
+typedef struct StrataQwenFlashSteerHeader {
+    sqf_u64 magic;             /* offset   0: STRATA_QWEN_FLASH_OVERLAY_MAGIC_U64 ("SQFOVLY1") */
+    sqf_u32 version;           /* offset   8: STRATA_QWEN_FLASH_OVERLAY_VERSION_V2 (2) */
+    sqf_u32 num_hidden_layers; /* offset  12: must match cfg.num_hidden_layers (e.g. 40) */
+    sqf_u32 hidden_size;       /* offset  16: must match cfg.hidden_size (e.g. 2048) */
+    sqf_u32 hc_count;          /* offset  20: must match cfg.hc_count (e.g. 4) */
+    sqf_u32 rank;              /* offset  24: 1..STRATA_QWEN_FLASH_STEER_MAX_RANK (4) */
+    sqf_u32 mode;              /* offset  28: STRATA_QWEN_FLASH_STEER_MODE_* (0..3) */
+    sqf_u32 hook_flags;        /* offset  32: bit0=pre_mlp, bit1=post_moe */
+    sqf_u32 reserved0;         /* offset  36: 0 */
+    sqf_u64 pre_layer_mask;    /* offset  40: bit l => apply Hook 1 (pre-MLP) at layer l */
+    sqf_u64 post_layer_mask;   /* offset  48: bit l => apply Hook 2 (post-MoE) at layer l */
+    sqf_u64 data_bytes;        /* offset  56: 16 KiB-aligned total overlay file bytes */
+    sqf_u64 pre_basis_off;     /* offset  64: 256B-aligned offset to FP32 [L, H, R, D] (or 0) */
+    sqf_u64 pre_basis_bytes;   /* offset  72: L * H * R * D * 4 (or 0) */
+    sqf_u64 pre_params_off;    /* offset  80: 256B-aligned offset to FP32 [L, H, R, 4] (or 0) */
+    sqf_u64 pre_params_bytes;  /* offset  88: L * H * R * 4 * 4 (or 0) */
+    sqf_u64 post_basis_off;    /* offset  96: 256B-aligned offset to FP32 [L, H, R, D] (or 0) */
+    sqf_u64 post_basis_bytes;  /* offset 104: L * H * R * D * 4 (or 0) */
+    sqf_u64 post_params_off;   /* offset 112: 256B-aligned offset to FP32 [L, H, R, 4] (or 0) */
+    sqf_u64 post_params_bytes; /* offset 120: L * H * R * 4 * 4 (or 0) */
+} StrataQwenFlashSteerHeader;
+
+/* Returns 1 if `<bundle_dir>/qwen4_norefusal.strata` (or `<bundle_dir>` itself if a file) exists and writes `out_path`. */
+int strata_qwen_flash_overlay_resolve_path(const char* bundle_dir, char* out_path, size_t out_cap);
+
+/* Quantizes modified BF16/F16/F32 dense output projections in `patch_safetensors` matching `base_bundle_dir`
+ * into an atomic 16 KiB-aligned `qwen4_norefusal.strata` sidecar at `out_overlay_path`. */
+int strata_qwen_flash_convert_overlay(
+    const char* base_bundle_dir,
+    const char* patch_safetensors_path,
+    const char* out_overlay_path,
+    uint32_t    num_threads,
+    uint32_t*   attn_layers_out,
+    uint32_t*   shared_layers_out,
+    uint64_t*   bytes_out
+);
+
+/* Hot-loads a `qwen4_norefusal.strata` sidecar (v1 weight overlay OR v2 runtime steer overlay) into GPU UMA (`b_alt_out`). */
+int      strata_qwen_flash_gpu_load_alt_out_overlay(StrataQwenFlashGpuEngine* eng, const char* overlay_path_or_dir);
+void     strata_qwen_flash_gpu_set_alt_out(StrataQwenFlashGpuEngine* eng, bool enable);
+bool     strata_qwen_flash_gpu_has_alt_out(const StrataQwenFlashGpuEngine* eng);
+uint64_t strata_qwen_flash_gpu_alt_out_bytes(const StrataQwenFlashGpuEngine* eng);
+
+/*
+ * Hot-loads a causal DFlash2 sidecar (`qwen4_dflash2.strata`, e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`)
+ * into GPU UMA (`b_dflash2`) and allocates the 10 MiB SWA-2048 context KV ring on existing slots.
+ * Returns 0 on success, <0 on failure (leaving native 1L MTP fallback untouched).
+ */
+int      strata_qwen_flash_gpu_load_dflash2(StrataQwenFlashGpuEngine* eng, const char* sidecar_path);
+bool     strata_qwen_flash_gpu_has_dflash2(const StrataQwenFlashGpuEngine* eng);
+uint64_t strata_qwen_flash_gpu_dflash2_mapped_bytes(const StrataQwenFlashGpuEngine* eng);
+
+/*
+ * Diagnostic GPU vs CPU FP32 oracle parity & speed test for Qwen4 causal DFlash2 Hold:
+ * ingests `taps_f16 [ctx_len, num_taps * D]` into a temporary SWA-2048 ring, runs the GPU
+ * DFlash2 hold with `block_len in 2..8`, and returns `draft_ids_out[7]`, `chances_out[7]`,
+ * optional final pre-head hidden states `h_out_f32 [(block_len - 1) * D]`, and `hold_ms_out`.
+ */
+int strata_qwen_flash_gpu_dflash2_hold_parity_test(
+    StrataQwenFlashGpuEngine* eng,
+    const uint16_t*           taps_f16,
+    uint32_t                  ctx_len,
+    uint32_t                  anchor_id,
+    uint32_t                  block_len,
+    float                     temperature,
+    uint64_t                  seed,
+    bool                      use_frspec,
+    uint32_t*                 draft_ids_out,
+    float*                    chances_out,
+    float*                    h_out_f32,
+    double*                   hold_ms_out
+);
+
+/* Cold/warm prefill capturing last-token per-layer `mlp_hc` mixed input (`[num_layers * D]`)
+ * and post-layer 4-stream hidden states (`[num_layers * hc_count * D]`) in FP32. */
+int strata_qwen_flash_gpu_prefill_with_taps(
+    StrataQwenFlashGpuEngine*            eng,
+    const uint32_t*                      token_ids,
+    uint32_t                             num_tokens,
+    const StrataQwenFlashSamplingParams* sampling,
+    uint32_t*                            next_token_out,
+    float*                               last_logits_out,
+    float*                               tap_pre_mlp_out,
+    float*                               tap_post_hc_out
+);
+
+/* Extended tap prefill capturing last-token per-layer 4-stream HC states right after attention
+ * residual writeback (`tap_post_attn_hc_out`: `[num_layers * hc_count * D]` FP32, BEFORE Pre-MLP norm)
+ * and right after MoE combine (`tap_post_moe_hc_out`: `[num_layers * hc_count * D]` FP32),
+ * plus optional Pre-MLP mixed input (`tap_pre_mlp_out`: `[num_layers * D]` FP32). Any tap pointer may be NULL. */
+int strata_qwen_flash_gpu_prefill_with_taps_ex(
+    StrataQwenFlashGpuEngine*            eng,
+    const uint32_t*                      token_ids,
+    uint32_t                             num_tokens,
+    const StrataQwenFlashSamplingParams* sampling,
+    uint32_t*                            next_token_out,
+    float*                               last_logits_out,
+    float*                               tap_pre_mlp_out,
+    float*                               tap_post_attn_hc_out,
+    float*                               tap_post_moe_hc_out
+);
+
+#include "strata_mflashkv.h"
+
+/* Apple Silicon MFlashKV engine creation options (global shared Q8_0 4 KiB pool + MTLIO + cold-session SSD vault). */
+typedef struct StrataQwenFlashMFlashKvOpts {
+    bool        enabled;
+    uint64_t    pool_bytes;     /* 0 => default 4 GiB shared global pool across all layers & slots */
+    const char* storage_dir;    /* NULL => ~/.cache/strata/mflashkv */
+    uint64_t    max_disk_bytes; /* 0 => default 32 GiB cold-session vault */
+} StrataQwenFlashMFlashKvOpts;
+
+StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create_mflashkv(
+    StrataQwenFlashBundle*             bundle,
+    uint32_t                           max_seq_len,
+    uint32_t                           kv_dtype,
+    uint32_t                           ple_mode,
+    const StrataQwenFlashMFlashKvOpts* mflashkv_opts
+);
+
+bool     strata_qwen_flash_gpu_has_mflashkv(const StrataQwenFlashGpuEngine* eng);
+void     strata_qwen_flash_gpu_mflashkv_stats(
+    const StrataQwenFlashGpuEngine* eng,
+    StrataMFlashKvStats*            pool_out,
+    StrataMFlashVaultStats*         vault_out
+);
+bool     strata_qwen_flash_slot_is_mflashkv(const StrataQwenFlashContextSlot* slot);
+void     strata_qwen_flash_slot_set_mflashkv_active(StrataQwenFlashContextSlot* slot, bool active);
+
+/* Persistent Cold-Session SSD Vault helpers (instant lazy on-demand resume across paused sessions). */
+int strata_qwen_flash_slot_save_cold_session(
+    StrataQwenFlashGpuEngine*   eng,
+    StrataQwenFlashContextSlot* slot,
+    uint64_t                    model_fingerprint,
+    bool                        is_alt_wo,
+    const uint64_t*             prefix_keys,
+    uint32_t                    num_keys,
+    uint64_t*                   bytes_written_out
+);
+uint32_t strata_qwen_flash_vault_find_prefix(
+    const StrataQwenFlashGpuEngine* eng,
+    uint64_t                        model_fingerprint,
+    bool                            is_alt_wo,
+    const uint64_t*                 query_keys,
+    uint32_t                        query_len,
+    uint64_t*                       session_id_out
+);
+int strata_qwen_flash_slot_resume_cold_session(
+    StrataQwenFlashGpuEngine*   eng,
+    StrataQwenFlashContextSlot* slot,
+    uint64_t                    session_id,
+    uint32_t*                   seq_pos_out,
+    uint64_t*                   prefix_keys_buf,
+    uint32_t                    max_keys,
+    uint32_t*                   num_keys_out
+);
 
 #ifdef __cplusplus
 } /* extern "C" */

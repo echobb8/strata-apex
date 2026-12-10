@@ -24,6 +24,7 @@
 #include "../../include/strata_inkling2_vision.h"
 #include "../../include/strata_qwen38.h"
 #include "../../include/strata_qwen_flash.h"
+#include "../../include/strata_qwen4_vision.h"
 
 #include <algorithm>
 #include <array>
@@ -136,6 +137,11 @@ int strata_glm53_cmd_run(int argc, char** argv);
 int strata_glm53_cmd_bench(int argc, char** argv);
 int strata_qwen_flash_cmd_run(int argc, char** argv);
 int strata_qwen_flash_cmd_bench(int argc, char** argv);
+int strata_qwen4_cmd_convert(int argc, char** argv);
+int strata_qwen4_cmd_inspect(int argc, char** argv);
+int strata_qwen4_cmd_run(int argc, char** argv);
+int strata_qwen4_cmd_bench(int argc, char** argv);
+int strata_qwen4_cli_unit_tests(void);
 
 int strata_cmd_chat(int argc, char** argv);
 int strata_cmd_chat_flash(int argc, char** argv);
@@ -145,6 +151,7 @@ int strata_cmd_chat_inkling2(int argc, char** argv);
 int strata_chat_repl_unit_tests(void);
 int strata_cmd_serve(int argc, char** argv);
 int strata_openai_server_unit_tests(void);
+int strata_qwen4_vision_server_unit_tests(void);
 int strata_inkling2_cmd_convert_vision(int argc, char** argv);
 int strata_inkling2_cmd_run(int argc, char** argv);
 int strata_inkling2_cli_unit_tests(void);
@@ -2145,15 +2152,121 @@ int main() {
          * [4/4] Peak RSS <= 4.0 GiB, Chat & GLM-5.3 CLI Unit Suite & `bench_data/` (`0` B)
          * -------------------------------------------------------------------- */
         std::printf("[4/4] Auditing Multi-Turn Chat REPL, GLM-5.3 Regime II CLI, Peak Process RSS & Disk Hygiene...\n");
-        const int chat_unit_fails    = strata_chat_repl_unit_tests();
-        const int server_unit_fails  = strata_openai_server_unit_tests();
-        const int ik2_cli_unit_fails = strata_inkling2_cli_unit_tests();
+        const int chat_unit_fails      = strata_chat_repl_unit_tests();
+        const int server_unit_fails    = strata_openai_server_unit_tests();
+        const int qwen4_vis_srv_fails  = strata_qwen4_vision_server_unit_tests();
+        const int ik2_cli_unit_fails   = strata_inkling2_cli_unit_tests();
+        const int qwen4_cli_unit_fails = strata_qwen4_cli_unit_tests();
+
+        /* Qwen4 Vision C/C++ API unit gate: smart_resize banker's rounding, exact 3D M-RoPE positions
+         * (single image 417x293 -> delta=-104, dual image 417x293+640x480 -> delta=-384, cached suffix
+         * base_pos_offset, mismatched pad rejection), base64 decode, and corrupt sidecar rejection. */
+        bool qwen4_vis_api_ok = true;
+        {
+            uint32_t oh = 0U, ow = 0U;
+            if (strata_qwen4_vision_smart_resize(293U, 417U, 32U, 65536U, 16777216U, &oh, &ow) != 0 ||
+                oh != 288U || ow != 416U ||
+                strata_qwen4_vision_smart_resize(480U, 640U, 32U, 65536U, 16777216U, &oh, &ow) != 0 ||
+                oh != 480U || ow != 640U ||
+                strata_qwen4_vision_smart_resize(272U, 336U, 32U, 65536U, 16777216U, &oh, &ow) != 0 ||
+                oh != 256U || ow != 320U ||
+                strata_qwen4_vision_smart_resize(100U, 100U, 32U, 65536U, 16777216U, &oh, &ow) != 0 ||
+                oh != 256U || ow != 256U ||
+                strata_qwen4_vision_smart_resize(0U, 100U, 32U, 65536U, 16777216U, &oh, &ow) == 0 ||
+                strata_qwen4_vision_smart_resize(10U, 2500U, 32U, 65536U, 16777216U, &oh, &ow) == 0) {
+                std::fprintf(stderr, "  [FAIL] qwen4_vis_api: smart_resize verification failed\n");
+                qwen4_vis_api_ok = false;
+            }
+
+            /* Single 417x293 image (`L=154`, 117 pads at 17..133 -> `rope_delta == -104`) */
+            std::vector<uint32_t> ids1(154U, 100U);
+            ids1[16] = STRATA_QWEN4_TOKEN_VISION_START;
+            for (uint32_t i = 17U; i <= 133U; ++i) ids1[i] = STRATA_QWEN4_TOKEN_IMAGE_PAD;
+            ids1[134] = STRATA_QWEN4_TOKEN_VISION_END;
+            const uint32_t grid1[3] = {1U, 18U, 26U};
+            std::vector<uint32_t> pos1(3U * 154U, 0U);
+            int32_t delta1 = 0;
+            if (strata_qwen4_vision_compute_mrope_positions(ids1.data(), 154U, grid1, 1U, 0U, pos1.data(), &delta1) != 0 ||
+                delta1 != -104 ||
+                pos1[16] != 16U || pos1[154U + 16U] != 16U || pos1[308U + 16U] != 16U ||
+                pos1[17] != 17U || pos1[154U + 17U] != 17U || pos1[308U + 17U] != 17U ||
+                pos1[133] != 17U || pos1[154U + 133U] != 25U || pos1[308U + 133U] != 29U ||
+                pos1[134] != 30U || pos1[154U + 134U] != 30U || pos1[308U + 134U] != 30U ||
+                pos1[153] != 49U || pos1[154U + 153U] != 49U || pos1[308U + 153U] != 49U) {
+                std::fprintf(stderr, "  [FAIL] qwen4_vis_api: single-image M-RoPE mismatch (delta=%d)\n", delta1);
+                qwen4_vis_api_ok = false;
+            }
+
+            /* Dual image (`417x293` + `640x480` -> `rope_delta == -384`) */
+            std::vector<uint32_t> ids2(440U, 100U);
+            ids2[16] = STRATA_QWEN4_TOKEN_VISION_START;
+            for (uint32_t i = 17U; i <= 133U; ++i) ids2[i] = STRATA_QWEN4_TOKEN_IMAGE_PAD;
+            ids2[134] = STRATA_QWEN4_TOKEN_VISION_END;
+            ids2[135] = STRATA_QWEN4_TOKEN_VISION_START;
+            for (uint32_t i = 136U; i <= 435U; ++i) ids2[i] = STRATA_QWEN4_TOKEN_IMAGE_PAD;
+            ids2[436] = STRATA_QWEN4_TOKEN_VISION_END;
+            const uint32_t grid2[6] = {1U, 18U, 26U, 1U, 30U, 40U};
+            std::vector<uint32_t> pos2(3U * 440U, 0U);
+            int32_t delta2 = 0;
+            if (strata_qwen4_vision_compute_mrope_positions(ids2.data(), 440U, grid2, 2U, 0U, pos2.data(), &delta2) != 0 ||
+                delta2 != -384 ||
+                pos2[134] != 30U || pos2[135] != 31U ||
+                pos2[136] != 32U || pos2[440U + 136U] != 32U || pos2[880U + 136U] != 32U ||
+                pos2[435] != 32U || pos2[440U + 435U] != 46U || pos2[880U + 435U] != 51U ||
+                pos2[436] != 52U || pos2[440U + 436U] != 52U || pos2[880U + 436U] != 52U) {
+                std::fprintf(stderr, "  [FAIL] qwen4_vis_api: dual-image M-RoPE mismatch (delta=%d)\n", delta2);
+                qwen4_vis_api_ok = false;
+            }
+
+            /* Cached prefix suffix (`base_pos_offset = 50`) + mismatched pad rejection */
+            std::vector<uint32_t> pos1_off(3U * 154U, 0U);
+            int32_t delta1_off = 0;
+            if (strata_qwen4_vision_compute_mrope_positions(ids1.data(), 154U, grid1, 1U, 50U, pos1_off.data(), &delta1_off) != 0 ||
+                delta1_off != -104 || pos1_off[16] != 66U || pos1_off[134] != 80U || pos1_off[153] != 99U) {
+                std::fprintf(stderr, "  [FAIL] qwen4_vis_api: base_pos_offset M-RoPE mismatch (delta=%d)\n", delta1_off);
+                qwen4_vis_api_ok = false;
+            }
+            const uint32_t bad_grid[3] = {1U, 16U, 16U}; /* 64 != 117 pads -> must fail */
+            if (strata_qwen4_vision_compute_mrope_positions(ids1.data(), 154U, bad_grid, 1U, 0U, pos1.data(), &delta1) == 0) {
+                std::fprintf(stderr, "  [FAIL] qwen4_vis_api: mismatched pad count was not rejected\n");
+                qwen4_vis_api_ok = false;
+            }
+
+            /* Base64 data URI decode */
+            const std::string b64 = "data:image/png;base64,V0FUQ0g=";
+            std::vector<uint8_t> raw_b;
+            if (strata_qwen4_vision_decode_base64(b64.c_str(), b64.size(), &raw_b) != 0 ||
+                std::string(raw_b.begin(), raw_b.end()) != "WATCH") {
+                std::fprintf(stderr, "  [FAIL] qwen4_vis_api: base64 decode failed\n");
+                qwen4_vis_api_ok = false;
+            }
+
+            /* Corrupt sidecar rejection */
+            const std::string bad_q4v = bench_root + "/cli_bad_q4v.strata";
+            {
+                std::ofstream bf(bad_q4v, std::ios::binary);
+                const char junk[64] = "NOT_A_VALID_QWEN4_VISION_SIDECAR";
+                bf.write(junk, sizeof(junk));
+            }
+            StrataQwen4VisionBundle* bad_bdl = nullptr;
+            if (strata_qwen4_vision_open(bad_q4v.c_str(), &bad_bdl) == 0 || bad_bdl != nullptr) {
+                if (bad_bdl) strata_qwen4_vision_close(bad_bdl);
+                std::fprintf(stderr, "  [FAIL] qwen4_vis_api: corrupt sidecar accepted\n");
+                qwen4_vis_api_ok = false;
+            }
+            ::unlink(bad_q4v.c_str());
+        }
         const char* help_chat[]       = {"strata_cli", "chat", "--help"};
         const char* help_flash[]      = {"strata_cli", "chat-flash", "--help"};
         const char* help_hf[]         = {"strata_cli", "chat-hf", "--help"};
         const char* help_chat_glm53[] = {"strata_cli", "chat-glm53", "--help"};
         const char* help_chat_ik2[]   = {"strata_cli", "chat-inkling2", "--help"};
         const char* help_serve[]      = {"strata_cli", "serve", "--help"};
+        const char* help_serve_q4[]   = {"strata_cli", "serve-qwen4", "--help"};
+        const char* help_conv_q4[]    = {"strata_cli", "convert-qwen4", "--help"};
+        const char* help_insp_q4[]    = {"strata_cli", "inspect-qwen4", "--help"};
+        const char* help_run_q4[]     = {"strata_cli", "run-qwen4", "--help"};
+        const char* help_bnch_q4[]    = {"strata_cli", "bench-qwen4", "--help"};
         const char* help_run_fl[]      = {"strata_cli", "run-flash", "--help"};
         const char* help_bnch_fl[]     = {"strata_cli", "bench-flash", "--help"};
         const char* help_conv_glm53[]  = {"strata_cli", "convert-glm53", "--help"};
@@ -2174,6 +2287,11 @@ int main() {
             (strata_cmd_chat_glm53(3, const_cast<char**>(help_chat_glm53)) == 0) &&
             (strata_cmd_chat_inkling2(3, const_cast<char**>(help_chat_ik2)) == 0) &&
             (strata_cmd_serve(3, const_cast<char**>(help_serve)) == 0) &&
+            (strata_cmd_serve(3, const_cast<char**>(help_serve_q4)) == 0) &&
+            (strata_qwen4_cmd_convert(3, const_cast<char**>(help_conv_q4)) == 0) &&
+            (strata_qwen4_cmd_inspect(3, const_cast<char**>(help_insp_q4)) == 0) &&
+            (strata_qwen4_cmd_run(3, const_cast<char**>(help_run_q4)) == 0) &&
+            (strata_qwen4_cmd_bench(3, const_cast<char**>(help_bnch_q4)) == 0) &&
             (strata_qwen_flash_cmd_run(3, const_cast<char**>(help_run_fl)) == 0) &&
             (strata_qwen_flash_cmd_bench(3, const_cast<char**>(help_bnch_fl)) == 0) &&
             (strata_glm53_cmd_convert(3, const_cast<char**>(help_conv_glm53)) == 0) &&
@@ -3618,14 +3736,18 @@ int main() {
         }
 
         const bool chat_unit_ok = (chat_unit_fails == 0) && (server_unit_fails == 0) &&
-                                  (ik2_cli_unit_fails == 0) && ik2_v0219_null_ok &&
+                                  (qwen4_vis_srv_fails == 0) && qwen4_vis_api_ok &&
+                                  (ik2_cli_unit_fails == 0) && (qwen4_cli_unit_fails == 0) && ik2_v0219_null_ok &&
                                   chat_help_ok && glm53_layout_ok && glm53_v2_e2e_ok &&
                                   inkling2_turbo_e2e_ok && ik2_sec_ok && compact_abi_ok && loop_sanity_ok && sec_parser_ok;
-        std::printf("  Chat/Serve & Turbo E2E Gate    : %s (chat_fails=%d, serve_fails=%d, ik2_cli_fails=%d, help_rc=%d, glm53_layout=%d, glm53_v2=%d, ik2_turbo=%d, s4_abi=%d, sec=%d)\n",
+        std::printf("  Chat/Serve & Turbo E2E Gate    : %s (chat_fails=%d, serve_fails=%d, q4vis_srv=%d, q4vis_api=%d, ik2_cli_fails=%d, qwen4_cli_fails=%d, help_rc=%d, glm53_layout=%d, glm53_v2=%d, ik2_turbo=%d, s4_abi=%d, sec=%d)\n",
                     chat_unit_ok ? "PASS" : "FAIL",
                     chat_unit_fails,
                     server_unit_fails,
+                    qwen4_vis_srv_fails,
+                    qwen4_vis_api_ok ? 1 : 0,
                     ik2_cli_unit_fails,
+                    qwen4_cli_unit_fails,
                     chat_help_ok ? 0 : 1,
                     glm53_layout_ok ? 1 : 0,
                     glm53_v2_e2e_ok ? 1 : 0,

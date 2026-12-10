@@ -15,7 +15,12 @@
 
 #include "../../include/strata_checkpoint.h"
 #include "../../include/strata_paths.h"
+#include "../../include/strata_qwen_flash.h"
+#include "../../include/strata_qwen4_vision.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -123,6 +128,10 @@ int strata_qwen_flash_cmd_repack(int argc, char** argv);
 int strata_qwen_flash_cmd_inspect(int argc, char** argv);
 int strata_qwen_flash_cmd_run(int argc, char** argv);
 int strata_qwen_flash_cmd_bench(int argc, char** argv);
+int strata_qwen4_cmd_convert(int argc, char** argv);
+int strata_qwen4_cmd_inspect(int argc, char** argv);
+int strata_qwen4_cmd_run(int argc, char** argv);
+int strata_qwen4_cmd_bench(int argc, char** argv);
 
 int strata_glm53_cmd_convert(int argc, char** argv);
 int strata_glm53_cmd_convert_fast(int argc, char** argv);
@@ -220,7 +229,8 @@ static bool is_qwen_flash_hf_source(const std::string& hf_src) {
     if (hf_src.empty() || is_glm53_hf_source(hf_src)) return false;
     if (hf_src.find("Flash") != std::string::npos ||
         hf_src.find("flash") != std::string::npos ||
-        hf_src.find("qwen4_exp") != std::string::npos) {
+        hf_src.find("Qwen4") != std::string::npos ||
+        hf_src.find("qwen4") != std::string::npos) {
         return true;
     }
     std::ifstream ifs(hf_src + "/config.json");
@@ -229,7 +239,10 @@ static bool is_qwen_flash_hf_source(const std::string& hf_src) {
         oss << ifs.rdbuf();
         const std::string cfg = oss.str();
         if (cfg.find("qwen4_exp") != std::string::npos ||
-            cfg.find("Qwen4ExpForConditionalGeneration") != std::string::npos) {
+            cfg.find("Qwen4ExpForConditionalGeneration") != std::string::npos ||
+            cfg.find("qwen4_moe") != std::string::npos ||
+            cfg.find("Qwen4MoeForConditionalGeneration") != std::string::npos ||
+            cfg.find("Qwen4MoeForCausalLM") != std::string::npos) {
             return true;
         }
     }
@@ -251,9 +264,9 @@ static void print_usage(const char* prog) {
         "\n"
         "Quickstart:\n"
         "  %s doctor                                  Check Apple Silicon GPU, UMA budget & installed bundles\n"
-        "  %s pull <inkling-2-mini|qwen3.8-flash-next|glm-5.3-flash> [--bundle-repo <hf-repo>] [--keep-hf]\n"
-        "  %s serve [inkling-2-mini|flash|glm53] [--port 8080] [--max-batch 1..64] [--max-seq-len 65536..1048576]\n"
-        "           [--kv-cache f16|q8] [--int8-prefill] [--no-refusal]\n"
+        "  %s pull <qwen4|inkling-2-mini|qwen3.8-flash-next|glm-5.3-flash> [--bundle-repo <hf-repo>] [--keep-hf]\n"
+        "  %s serve [qwen4|inkling-2-mini|flash|glm53] [--port 8080] [--max-batch 1..64] [--max-seq-len 65536..1048576]\n"
+        "           [--kv-cache q8|f16] [--ple-uma|--ple-nvme] [--vcap|--no-vcap] [--bv|--no-bv] [--int8-prefill]\n"
         "  %s setup-opencode [--port 8080] [--context 432768] [--output 32768] [--dry-run]\n"
         "  %s --version\n"
         "\n"
@@ -267,6 +280,21 @@ static void print_usage(const char* prog) {
         "  %s run-hf        --bundle <dir> [--prompt \"<text>\" | --prompt-file <path>] [--max-tokens 256]\n"
         "                   [--draft-k 0..4] [--greedy | --temp 0.6] [--no-think]\n"
         "  %s bench-hf      --bundle <dir> [--contexts 512,4096,16384,32768] [--gen-tokens 128]\n"
+        "  %s convert-qwen4 [--hf-dir Qwen/Qwen4-35B-A3B] [--bundle ~/.cache/strata/qwen4-35b-a3b-fast]\n"
+        "                   [--quant-cfg bpp|c|q8-moe|q8|v1] [--ple-dtype q4|q8] [--threads N]\n"
+        "  %s convert-qwen4-vision [--hf <hf_dir>] [--out <qwen4_vision.strata> | --bundle <bundle_dir>]\n"
+        "  %s convert-qwen4-dflash2 [--hf-dir ~/.cache/strata/hf-qwen4-35b-a3b-dflash2] [--out ~/.cache/strata/qwen4_dflash2.strata]\n"
+        "  %s convert-qwen4-overlay --patch <patch.safetensors> [--base <bundle_dir>] [--out <qwen4_norefusal.strata>]\n"
+        "  %s inspect-qwen4 [--bundle ~/.cache/strata/qwen4-35b-a3b-fast]\n"
+        "  %s run-qwen4     [--bundle <dir>] [--image <path>]... [--vision <qwen4_vision.strata>]\n"
+        "                   [--prompt \"<text>\" | --prompt-file <path>] [--effort off|low|high|xhigh]\n"
+        "                   [--kv-cache q8|f16] [--ple-uma|--ple-nvme] [--draft-k 0..5] [--vcap] [--bv] [--bitplane-head]\n"
+        "                   [--int8-prefill] [--max-tokens 256] [--max-seq-len 262144..1048576] [--verify-k0] [--verify-ple-nvme]\n"
+        "  %s bench-qwen4   [--bundle <dir>] [--contexts 512,4096,16384,32768,65536,131072,262144] [--gen-tokens 128]\n"
+        "                   [--kv-cache q8|f16] [--ple-uma|--ple-nvme] [--draft-k 3] [--vcap] [--bv] [--bitplane-head]\n"
+        "                   [--int8-prefill] [--niah] [--long-ctx] [--1m] [--verify-k0] [--verify-ple-nvme] [--json <out.json>]\n"
+        "  %s serve-qwen4   [--bundle <dir>] [--port 8080] [--vision [path] | --no-vision] [--effort high] [--kv-cache q8|f16]\n"
+        "                   [--ple-uma|--ple-nvme] [--draft-k 3] [--vcap] [--bv] [--bitplane-head] [--int8-prefill] [--max-batch 1..16] [--max-seq-len 262144..1048576]\n"
         "  %s convert-flash [--hf-dir Qwen/Qwen3.8-Flash-Next] [--bundle ~/.cache/strata-apex/qwen3.8-flash-next]\n"
         "  %s inspect-flash [--bundle ~/.cache/strata-apex/qwen3.8-flash-next]\n"
         "  %s run-flash     [--bundle <dir>] [--prompt \"<text>\" | --prompt-file <path>] [--no-think | --think]\n"
@@ -301,9 +329,12 @@ static void print_usage(const char* prog) {
         "  %s serve-inkling2          [--bundle <dir>] [--port 8080] [--effort medium] [--draft-k 7] [--max-batch 1..64] [--max-seq-len 65536..1048576] [--no-refusal]\n",
         STRATA_APEX_VERSION,
         prog, prog, prog, prog, prog,
-        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
-        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
-        prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog,
+        prog, prog, prog, prog, prog, prog, prog,
+        prog, prog, prog, prog,
+        prog, prog, prog, prog, prog,
+        prog, prog, prog, prog, prog, prog,
+        prog, prog, prog, prog, prog, prog, prog);
 }
 
 static int cmd_synth(int argc, char** argv) {
@@ -723,6 +754,11 @@ static int cmd_doctor() {
 
     struct BundleProbe { const char* label; const char* rel_dir; const char* marker; };
     const BundleProbe probes[] = {
+        {"Qwen4-35B-A3B (fast)",        "qwen4-35b-a3b-fast",            "uma_part0.strata"},
+        {"Qwen4-35B-A3B Vision",        "qwen4-35b-a3b-fast",            "qwen4_vision.strata"},
+        {"Qwen4-35B-A3B",               "qwen4-35b-a3b",                 "uma_part0.strata"},
+        {"Cyber-Frost-35B (fast)",      "cyber-frost-35b-fast",          "uma_part0.strata"},
+        {"Cyber-Frost-35B Vision",      "cyber-frost-35b-fast",          "qwen4_vision.strata"},
         {"Inkling-2-Mini (fast)",       "inkling-2-mini-fast",           "inkling2_uma.strata"},
         {"Inkling-2-Mini (v1)",         "inkling-2-mini",                "inkling2_uma.strata"},
         {"Inkling-2-Mini Vision",       "inkling-2-mini-fast",           "inkling2_vision.strata"},
@@ -781,6 +817,7 @@ static int cmd_pull(int argc, char** argv) {
             "Usage: %s pull <model> [--bundle-repo <hf-repo>] [--hf-repo <hf-repo>] [--no-vision] [--keep-hf]\n"
             "\n"
             "Models:\n"
+            "  qwen4               Qwen4-35B-A3B MoE (~19.8 GiB UMA + ~10.7 GiB GPU/NVMe PLE, 1M ctx)\n"
             "  inkling-2-mini      Inkling-2-Mini 26B Looped (~14.2 GiB fast bundle + 0.6 GiB Vision)\n"
             "  qwen3.8-flash-next  Qwen3.8-Flash-Next 180B MoE (~67.7 GiB UMA + 27.4 GiB NVMe PLE)\n"
             "  glm-5.3-flash       GLM-5.3-Flash 320B MoE (~93.2 GiB RAM-resident E8S-18 fast bundle)\n"
@@ -892,6 +929,15 @@ static int cmd_pull(int argc, char** argv) {
         return 0;
     }
 
+    if (model == "qwen4" || model == "qwen4-35b" || model == "qwen4-35b-a3b") {
+        const std::string repo = hf_repo.empty() ? std::string("Qwen/Qwen4-35B-A3B") : hf_repo;
+        const std::string out  = std::string(strata_apex_cache_root()) + "/qwen4-35b-a3b-fast";
+        std::vector<std::string> a = {argv[0], "convert-qwen4", "--hf-dir", repo, "--bundle", out};
+        std::vector<char*> av;
+        for (auto& s : a) av.push_back(s.data());
+        return strata_qwen4_cmd_convert(static_cast<int>(av.size()), av.data());
+    }
+
     if (model == "qwen3.8-flash-next" || model == "flash" || model == "qwen") {
         const std::string repo = hf_repo.empty() ? std::string("Qwen/Qwen3.8-Flash-Next") : hf_repo;
         const std::string out  = std::string(strata_apex_cache_root()) + "/qwen3.8-flash-next";
@@ -910,7 +956,7 @@ static int cmd_pull(int argc, char** argv) {
         return strata_glm53_cmd_convert_fast(static_cast<int>(av.size()), av.data());
     }
 
-    std::fprintf(stderr, "[strata-apex pull] Unknown model `%s` (use inkling-2-mini, qwen3.8-flash-next, or glm-5.3-flash)\n",
+    std::fprintf(stderr, "[strata-apex pull] Unknown model `%s` (use qwen4, inkling-2-mini, qwen3.8-flash-next, or glm-5.3-flash)\n",
                  model.c_str());
     return 1;
 }
@@ -997,6 +1043,22 @@ static int cmd_setup_opencode(int argc, char** argv) {
                 @"limit": @{@"context": @(ctx), @"output": @(out_tok)},
             };
         };
+        auto make_qwen4_model = [&](NSString* mid, NSString* name, int ctx, int out_tok) -> NSDictionary* {
+            return @{
+                @"id": mid,
+                @"name": name,
+                @"tool_call": @YES,
+                @"reasoning": @YES,
+                @"interleaved": @{@"field": @"reasoning_content"},
+                @"variants": @{
+                    @"off":   @{@"reasoningEffort": @"off"},
+                    @"low":   @{@"reasoningEffort": @"low"},
+                    @"high":  @{@"reasoningEffort": @"high"},
+                    @"xhigh": @{@"reasoningEffort": @"xhigh"},
+                },
+                @"limit": @{@"context": @(ctx), @"output": @(out_tok)},
+            };
+        };
 
         NSString* base_url = [NSString stringWithFormat:@"http://127.0.0.1:%d/v1", port];
         NSString* pid_ns   = [NSString stringWithUTF8String:provider_id.c_str()];
@@ -1005,6 +1067,10 @@ static int cmd_setup_opencode(int argc, char** argv) {
             @"name": @"Strata Apex Local (Apple Silicon Metal 4)",
             @"options": @{@"baseURL": base_url, @"apiKey": @"strata-apex-local"},
             @"models": @{
+                @"qwen4-35b-a3b": make_qwen4_model(@"qwen4-35b-a3b", @"Qwen4-35B-A3B (1M STRATA-APEX)", 1048576, 131072),
+                @"qwen4-35b-a3b-norefusal": make_qwen4_model(@"qwen4-35b-a3b-norefusal", @"Qwen4-35B-A3B No-Refusal (1M STRATA-APEX)", 1048576, 131072),
+                @"cyber-frost-35b": make_qwen4_model(@"cyber-frost-35b", @"Cyber-Frost-35B (1M STRATA-APEX)", 1048576, 131072),
+                @"cyber-frost-35b-norefusal": make_qwen4_model(@"cyber-frost-35b-norefusal", @"Cyber-Frost-35B No-Refusal (1M STRATA-APEX)", 1048576, 131072),
                 @"inkling-2-mini": make_model(@"inkling-2-mini", @"Inkling-2-Mini (26B Looped Strata Apex)", ctx_limit, out_limit),
                 @"inkling-2-mini-norefusal": make_model(@"inkling-2-mini-norefusal", @"Inkling-2-Mini No-Refusal (26B Strata Apex)", ctx_limit, out_limit),
                 @"qwen3.8-flash-next": make_model(@"qwen3.8-flash-next", @"Qwen3.8-Flash-Next (180B Strata Apex)", 262144, 65536),
@@ -1043,6 +1109,566 @@ static int cmd_setup_opencode(int argc, char** argv) {
     return 0;
 }
 
+static std::string cli_default_qwen4_hf_dir() {
+    const char* home = std::getenv("HOME");
+    if (home && home[0] != '\0') {
+        const std::string cands[] = {
+            std::string(home) + "/.cache/strata/qwen4-35b-a3b-hf",
+            std::string(home) + "/.cache/strata-apex/qwen4-35b-a3b-hf",
+        };
+        for (const auto& c : cands) {
+            if (cli_file_exists(c + "/config.json")) return c;
+        }
+    }
+    return strata_apex_bundle_path("qwen4-35b-a3b-hf");
+}
+
+static std::string cli_default_qwen4_bundle_dir() {
+    const std::string pref = strata_apex_bundle_path("qwen4-35b-a3b-fast");
+    if (cli_file_exists(pref + "/uma_part0.strata")) return pref;
+    const char* home = std::getenv("HOME");
+    if (home && home[0] != '\0') {
+        const std::string cands[] = {
+            std::string(home) + "/.cache/strata/qwen4-35b-a3b-fast",
+            std::string(home) + "/.cache/strata-apex/qwen4-35b-a3b-fast",
+            std::string(home) + "/.cache/strata/qwen4-35b-a3b",
+            std::string(home) + "/.cache/strata-apex/qwen4-35b-a3b",
+        };
+        for (const auto& c : cands) {
+            if (cli_file_exists(c + "/uma_part0.strata")) return c;
+        }
+    }
+    return pref;
+}
+
+static int cmd_convert_qwen4_vision(int argc, char** argv) {
+    std::string hf_dir   = cli_default_qwen4_hf_dir();
+    std::string out_path = cli_default_qwen4_bundle_dir() + "/" + STRATA_QWEN4_VISION_FILENAME;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if ((a == "--hf" || a == "--hf-dir" || a == "--repo" || a == "--in") && i + 1 < argc) {
+            hf_dir = argv[++i];
+        } else if ((a == "--out" || a == "--vision-out") && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (a == "--bundle" && i + 1 < argc) {
+            out_path = std::string(argv[++i]) + "/" + STRATA_QWEN4_VISION_FILENAME;
+        } else if (a == "--help" || a == "-h") {
+            std::printf(
+                "Usage: %s convert-qwen4-vision [--hf <hf_dir>] [--out <qwen4_vision.strata> | --bundle <bundle_dir>]\n"
+                "\n"
+                "Converts all 333 `model.visual.*` BF16 tensors from a HuggingFace `Qwen4-35B-A3B` directory\n"
+                "into a standalone 16 KiB page-aligned zero-copy Metal sidecar (`qwen4_vision.strata`, ~858 MiB).\n"
+                "\n"
+                "Options:\n"
+                "  --hf, --hf-dir <dir>     HuggingFace checkpoint directory (default: %s)\n"
+                "  --out <path>             Output `.strata` file path (default: %s)\n"
+                "  --bundle <dir>           Write `<dir>/qwen4_vision.strata` inside an existing Qwen4 bundle\n",
+                argv[0], hf_dir.c_str(), out_path.c_str());
+            return 0;
+        } else {
+            std::fprintf(stderr, "[convert-qwen4-vision] Unknown or incomplete option: %s\n", a.c_str());
+            return 1;
+        }
+    }
+
+    struct stat st{};
+    if (::stat(out_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        out_path += std::string("/") + STRATA_QWEN4_VISION_FILENAME;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    StrataQwen4VisionConvertStats stats{};
+    const int rc = strata_qwen4_vision_convert_hf(hf_dir.c_str(), out_path.c_str(), &stats);
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (rc != 0) {
+        std::fprintf(stderr, "[convert-qwen4-vision] Conversion failed (rc=%d)\n", rc);
+        return 1;
+    }
+
+    std::printf("================================================================================\n");
+    std::printf("  Qwen4-35B-A3B Vision Sidecar Conversion Complete -> %s\n", out_path.c_str());
+    std::printf("================================================================================\n");
+    std::printf("  Source HF Dir  : %s\n", hf_dir.c_str());
+    std::printf("  Tensors/Params : %u/%u slices | %llu params | NaN/Inf=%llu\n",
+                stats.num_written_slices, stats.num_source_tensors,
+                static_cast<unsigned long long>(stats.total_params),
+                static_cast<unsigned long long>(stats.nan_inf_count));
+    std::printf("  Sidecar Size   : %.2f MiB (%.2f s)\n",
+                static_cast<double>(stats.total_file_bytes) / (1024.0 * 1024.0), sec);
+    std::printf("================================================================================\n");
+    return 0;
+}
+
+static int cmd_convert_qwen4_overlay(int argc, char** argv) {
+    std::string base_dir = cli_default_qwen4_bundle_dir();
+    std::string patch_path;
+    std::string out_path;
+    uint32_t    threads = 8U;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if ((a == "--base" || a == "--bundle") && i + 1 < argc) {
+            base_dir = argv[++i];
+        } else if ((a == "--patch" || a == "--in" || a == "--safetensors") && i + 1 < argc) {
+            patch_path = argv[++i];
+        } else if ((a == "--out" || a == "-o") && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (a == "--threads" && i + 1 < argc) {
+            threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--help" || a == "-h") {
+            std::printf(
+                "Usage: %s convert-qwen4-overlay --patch <patch.safetensors> [--base <bundle_dir>] [--out <qwen4_norefusal.strata>] [--threads 8]\n"
+                "\n"
+                "Quantizes modified dense output projections (`linear_attn.out_proj`, `self_attn.o_proj`,\n"
+                "`mlp.shared_expert.down_proj`) into a compact 16 KiB-aligned overlay sidecar (`qwen4_norefusal.strata`).\n",
+                argv[0]);
+            return 0;
+        } else {
+            std::fprintf(stderr, "[convert-qwen4-overlay] Unknown or incomplete option: %s\n", a.c_str());
+            return 1;
+        }
+    }
+
+    if (patch_path.empty()) {
+        std::fprintf(stderr, "[convert-qwen4-overlay] Missing required `--patch <patch.safetensors>`\n");
+        return 1;
+    }
+    if (out_path.empty()) {
+        out_path = base_dir + "/" + STRATA_QWEN_FLASH_OVERLAY_FILENAME;
+    }
+    struct stat st{};
+    if (::stat(out_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        out_path += std::string("/") + STRATA_QWEN_FLASH_OVERLAY_FILENAME;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    uint32_t attn_layers = 0U, shared_layers = 0U;
+    uint64_t bytes_out   = 0ULL;
+    const int rc = strata_qwen_flash_convert_overlay(
+        base_dir.c_str(), patch_path.c_str(), out_path.c_str(), threads,
+        &attn_layers, &shared_layers, &bytes_out);
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (rc != 0) {
+        std::fprintf(stderr, "[convert-qwen4-overlay] Conversion failed (rc=%d)\n", rc);
+        return 1;
+    }
+
+    std::printf("================================================================================\n");
+    std::printf("  Qwen4 Dense Output-Projection Overlay Complete -> %s\n", out_path.c_str());
+    std::printf("================================================================================\n");
+    std::printf("  Base Bundle    : %s\n", base_dir.c_str());
+    std::printf("  Patch Source   : %s\n", patch_path.c_str());
+    std::printf("  Patched Layers : attn/lin=%u | shared_down=%u\n", attn_layers, shared_layers);
+    std::printf("  Overlay Size   : %.2f MiB (%.2f s)\n",
+                static_cast<double>(bytes_out) / (1024.0 * 1024.0), sec);
+    std::printf("================================================================================\n");
+    return 0;
+}
+
+static bool cli_has_flag(int argc, char** argv, const char* flag) {
+    for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], flag) == 0) return true;
+    }
+    return false;
+}
+
+static int cmd_run_qwen4_vision(int argc, char** argv) {
+    std::string              bundle_dir = cli_default_qwen4_bundle_dir();
+    std::string              vision_path;
+    std::vector<std::string> image_paths;
+    std::string              prompt = "Describe this image in detail.";
+    std::string              system_prompt;
+    std::string              effort = "high";
+    bool                     effort_explicit = false;
+    uint32_t                 kv_dtype = STRATA_QWEN_FLASH_KV_DTYPE_Q8_0;
+    uint32_t                 ple_mode = STRATA_QWEN_FLASH_PLE_MODE_AUTO;
+    bool                     use_mflashkv = false;
+    uint32_t                 mflashkv_pool_mb = STRATA_MFLASHKV_DEFAULT_POOL_MIB;
+    std::string              mflashkv_dir;
+    uint32_t                 mflashkv_disk_gb = STRATA_MFLASHKV_DEFAULT_DISK_GIB;
+    uint32_t                 draft_k  = 3U;
+    uint32_t                 max_tokens = 256U;
+    uint32_t                 max_seq_len = 65536U;
+    uint32_t                 vision_max_pixels = 0U;
+    bool                     no_refusal = false;
+    std::string              no_refusal_overlay;
+    bool                     vcap = true;
+    bool                     bv   = true;
+    bool                     bitplane_head = true;
+    bool                     int8_prefill = false;
+    bool                     greedy = false;
+    bool                     temp_set = false;
+    float                    temperature = 1.0f;
+    bool                     top_p_set = false;
+    float                    top_p = 0.95f;
+    bool                     min_p_set = false;
+    float                    min_p = 0.05f;
+    uint32_t                 top_k = 20U;
+    uint64_t                 seed = 42ULL;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if ((a == "--bundle" || a == "-b") && i + 1 < argc) bundle_dir = argv[++i];
+        else if (a == "--image" && i + 1 < argc) image_paths.push_back(argv[++i]);
+        else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
+        else if (a == "--no-refusal" || a == "--norefusal") no_refusal = true;
+        else if ((a == "--no-refusal-overlay" || a == "--no-refusal-bundle") && i + 1 < argc) {
+            no_refusal = true;
+            no_refusal_overlay = argv[++i];
+        }
+        else if (a == "--vision-max-pixels" && i + 1 < argc) {
+            vision_max_pixels = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        else if (a == "--prompt-file" && i + 1 < argc) {
+            std::ifstream pf(argv[++i]);
+            if (!pf) {
+                std::fprintf(stderr, "[run-qwen4] Failed to open --prompt-file `%s`\n", argv[i]);
+                return 1;
+            }
+            std::ostringstream oss;
+            oss << pf.rdbuf();
+            prompt = oss.str();
+        } else if (a == "--system" && i + 1 < argc) system_prompt = argv[++i];
+        else if (a == "--effort" && i + 1 < argc) {
+            effort = argv[++i];
+            effort_explicit = true;
+            if (effort == "none") effort = "off";
+            if (effort == "medium") effort = "high";
+            if (effort == "max") effort = "xhigh";
+        } else if (a == "--no-think" || a == "--nothink") {
+            effort = "off";
+            effort_explicit = true;
+        } else if (a == "--think") {
+            if (!effort_explicit || effort == "off") effort = "high";
+        } else if (a == "--kv-cache" && i + 1 < argc) {
+            const std::string kv = argv[++i];
+            if (kv == "f16" || kv == "fp16") kv_dtype = STRATA_QWEN_FLASH_KV_DTYPE_F16;
+            else if (kv == "q8" || kv == "q8_0") kv_dtype = STRATA_QWEN_FLASH_KV_DTYPE_Q8_0;
+            else { std::fprintf(stderr, "[run-qwen4] Invalid --kv-cache `%s`\n", kv.c_str()); return 1; }
+        } else if (a == "--ple-uma") ple_mode = STRATA_QWEN_FLASH_PLE_MODE_UMA;
+        else if (a == "--ple-nvme") ple_mode = STRATA_QWEN_FLASH_PLE_MODE_NVME;
+        else if (a == "--ple-auto") ple_mode = STRATA_QWEN_FLASH_PLE_MODE_AUTO;
+        else if (a == "--mflashkv") { use_mflashkv = true; kv_dtype = STRATA_QWEN_FLASH_KV_DTYPE_Q8_0; }
+        else if (a == "--mflashkv-pool-mb" && i + 1 < argc) {
+            use_mflashkv     = true;
+            mflashkv_pool_mb = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            kv_dtype         = STRATA_QWEN_FLASH_KV_DTYPE_Q8_0;
+        } else if (a == "--mflashkv-dir" && i + 1 < argc) {
+            use_mflashkv = true;
+            mflashkv_dir = argv[++i];
+            kv_dtype     = STRATA_QWEN_FLASH_KV_DTYPE_Q8_0;
+        } else if (a == "--mflashkv-disk-gb" && i + 1 < argc) {
+            use_mflashkv     = true;
+            mflashkv_disk_gb = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            kv_dtype         = STRATA_QWEN_FLASH_KV_DTYPE_Q8_0;
+        }
+        else if (a == "--draft-k" && i + 1 < argc) draft_k = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (a == "--vcap") vcap = true;
+        else if (a == "--no-vcap") vcap = false;
+        else if (a == "--bv") bv = true;
+        else if (a == "--no-bv") bv = false;
+        else if (a == "--bitplane-head") bitplane_head = true;
+        else if (a == "--no-bitplane-head") bitplane_head = false;
+        else if (a == "--int8-prefill") int8_prefill = true;
+        else if (a == "--fp16-prefill" || a == "--no-int8-prefill") int8_prefill = false;
+        else if (a == "--max-tokens" && i + 1 < argc) max_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (a == "--max-seq-len" && i + 1 < argc) max_seq_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (a == "--greedy") { greedy = true; temperature = 0.0f; temp_set = true; }
+        else if ((a == "--temp" || a == "--temperature") && i + 1 < argc) {
+            temperature = std::strtof(argv[++i], nullptr);
+            greedy = (temperature <= 1e-6f);
+            temp_set = true;
+        } else if (a == "--top-p" && i + 1 < argc) { top_p = std::strtof(argv[++i], nullptr); top_p_set = true; }
+        else if (a == "--min-p" && i + 1 < argc) {
+            char* ep = nullptr;
+            const float v = std::strtof(argv[++i], &ep);
+            if (!ep || *ep != '\0' || std::isnan(v) || v < 0.0f || v > 1.0f) {
+                std::fprintf(stderr, "[run-qwen4] Invalid --min-p (expected 0.0..1.0)\n");
+                return 1;
+            }
+            min_p = v;
+            min_p_set = true;
+        } else if (a == "--top-k" && i + 1 < argc) top_k = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (a == "--seed" && i + 1 < argc) seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
+        else if (a == "--help" || a == "-h") {
+            std::printf(
+                "Usage: %s run-qwen4 [--bundle <dir>] --image <path> [--image <path2>...] [--vision <qwen4_vision.strata>]\n"
+                "                    [--prompt \"<text>\" | --prompt-file <path>] [--system \"<text>\"]\n"
+                "                    [--effort off|low|high|xhigh] [--no-think] [--greedy | --temp <f>] [--top-p <f>] [--top-k <n>] [--min-p 0..1]\n"
+                "                    [--kv-cache q8|f16] [--ple-uma|--ple-nvme] [--draft-k 0..5] [--max-tokens 256]\n",
+                argv[0]);
+            return 0;
+        } else {
+            std::fprintf(stderr, "[run-qwen4] Unknown or incomplete option: %s\n", a.c_str());
+            return 1;
+        }
+    }
+
+    if (effort != "off" && effort != "low" && effort != "high" && effort != "xhigh") {
+        std::fprintf(stderr, "[run-qwen4] Invalid --effort `%s` (expected off, low, high, xhigh)\n", effort.c_str());
+        return 1;
+    }
+    if (!temp_set && !greedy) temperature = (effort == "off") ? 0.7f : 1.0f;
+    if (!top_p_set)           top_p       = (effort == "off") ? 0.80f : 0.95f;
+    if (!min_p_set)           min_p       = greedy ? 0.0f : 0.05f;
+
+    if (vision_path.empty()) {
+        char vis_buf[512] = {};
+        if (strata_qwen4_vision_resolve_path(bundle_dir.c_str(), vis_buf, sizeof(vis_buf)) == 1) {
+            vision_path = vis_buf;
+        } else {
+            std::fprintf(stderr,
+                         "[run-qwen4] Vision sidecar `qwen4_vision.strata` not found in `%s`.\n"
+                         "  Generate it with: strata-apex convert-qwen4-vision --hf <hf_dir> --bundle %s\n",
+                         bundle_dir.c_str(), bundle_dir.c_str());
+            return 1;
+        }
+    }
+
+    StrataQwenFlashBundle bdl{};
+    bdl.part0_fd = -1;
+    bdl.part1_fd = -1;
+    bdl.ple_fd   = -1;
+    if (strata_qwen_flash_load_bundle(bundle_dir.c_str(), 0ULL, &bdl) != 0) {
+        std::fprintf(stderr, "[run-qwen4] Failed to load Qwen4 bundle from `%s`\n", bundle_dir.c_str());
+        return 1;
+    }
+    StrataQwenFlashGpuEngine* eng = nullptr;
+    if (use_mflashkv) {
+        StrataQwenFlashMFlashKvOpts mfo{};
+        mfo.enabled        = true;
+        mfo.pool_bytes     = static_cast<uint64_t>(mflashkv_pool_mb) << 20;
+        mfo.storage_dir    = mflashkv_dir.empty() ? nullptr : mflashkv_dir.c_str();
+        mfo.max_disk_bytes = static_cast<uint64_t>(mflashkv_disk_gb) << 30;
+        eng = strata_qwen_flash_gpu_create_mflashkv(&bdl, max_seq_len, STRATA_QWEN_FLASH_KV_DTYPE_Q8_0, ple_mode, &mfo);
+    } else {
+        eng = strata_qwen_flash_gpu_create_ex(&bdl, max_seq_len, kv_dtype, ple_mode);
+    }
+    if (!eng) {
+        std::fprintf(stderr, "[run-qwen4] Failed to create Qwen4 GPU engine\n");
+        strata_qwen_flash_free_bundle(&bdl);
+        return 1;
+    }
+    strata_qwen_flash_gpu_set_vcap(eng, vcap);
+    strata_qwen_flash_gpu_set_bv(eng, bv);
+    strata_qwen_flash_gpu_set_bitplane_head(eng, bitplane_head);
+    strata_qwen_flash_gpu_set_int8_prefill(eng, int8_prefill);
+    if (no_refusal) {
+        const std::string ov = no_refusal_overlay.empty() ? bundle_dir : no_refusal_overlay;
+        if (strata_qwen_flash_gpu_load_alt_out_overlay(eng, ov.c_str()) != 0) {
+            std::fprintf(stderr, "[run-qwen4] Failed to load no-refusal overlay from `%s`\n", ov.c_str());
+            strata_qwen_flash_gpu_destroy(eng);
+            strata_qwen_flash_free_bundle(&bdl);
+            return 1;
+        }
+        strata_qwen_flash_gpu_set_alt_out(eng, true);
+    }
+
+    StrataQwen4VisionBundle* vbdl = nullptr;
+    if (strata_qwen4_vision_open(vision_path.c_str(), &vbdl) != 0 || !vbdl) {
+        std::fprintf(stderr, "[run-qwen4] Failed to open Qwen4 Vision sidecar `%s`\n", vision_path.c_str());
+        strata_qwen_flash_gpu_destroy(eng);
+        strata_qwen_flash_free_bundle(&bdl);
+        return 1;
+    }
+    StrataQwen4VisionGpuEngine* veng = strata_qwen4_vision_gpu_create(vbdl);
+    if (!veng) {
+        std::fprintf(stderr, "[run-qwen4] Failed to create Qwen4 Vision GPU engine\n");
+        strata_qwen4_vision_close(vbdl);
+        strata_qwen_flash_gpu_destroy(eng);
+        strata_qwen_flash_free_bundle(&bdl);
+        return 1;
+    }
+    if (vision_max_pixels > 0U) {
+        strata_qwen4_vision_gpu_set_max_pixels(veng, vision_max_pixels);
+    }
+
+    std::vector<StrataQwen4VisionEncodedImage> enc_imgs(image_paths.size());
+    double total_vis_ms = 0.0;
+    for (size_t k = 0U; k < image_paths.size(); ++k) {
+        if (strata_qwen4_vision_encode_file(veng, image_paths[k].c_str(), &enc_imgs[k]) != 0) {
+            std::fprintf(stderr, "[run-qwen4] Failed to encode image `%s`\n", image_paths[k].c_str());
+            for (auto& ei : enc_imgs) strata_qwen4_vision_free_encoded(&ei);
+            strata_qwen4_vision_gpu_destroy(veng);
+            strata_qwen4_vision_close(vbdl);
+            strata_qwen_flash_gpu_destroy(eng);
+            strata_qwen_flash_free_bundle(&bdl);
+            return 1;
+        }
+        total_vis_ms += enc_imgs[k].preprocess_ms + enc_imgs[k].gpu_ms;
+        std::printf("[vision #%zu] `%s` (%ux%u -> %ux%u, grid=[%u,%u,%u], N_vis=%u, prep=%.1fms, gpu=%.1fms)\n",
+                    k, image_paths[k].c_str(), enc_imgs[k].orig_w, enc_imgs[k].orig_h,
+                    enc_imgs[k].resized_w, enc_imgs[k].resized_h,
+                    enc_imgs[k].grid_t, enc_imgs[k].grid_h, enc_imgs[k].grid_w,
+                    enc_imgs[k].num_vis_tokens, enc_imgs[k].preprocess_ms, enc_imgs[k].gpu_ms);
+    }
+
+    /* Assemble exact Qwen4 chat prompt tokens (special tags allow_special=true, user/system text allow_special=false) */
+    std::vector<uint32_t> prompt_ids;
+    auto append_enc = [&](const std::string& text, bool allow_special) -> bool {
+        if (text.empty()) return true;
+        const uint32_t cap = static_cast<uint32_t>(std::max<size_t>(text.size() + 128U, 256U));
+        std::vector<uint32_t> tmp(cap, 0U);
+        uint32_t n = 0U;
+        if (strata_qwen_flash_encode_allow_special(
+                bdl.tokenizer, text.c_str(), text.size(), allow_special, tmp.data(), cap, &n) != 0) {
+            return false;
+        }
+        prompt_ids.insert(prompt_ids.end(), tmp.begin(), tmp.begin() + static_cast<ptrdiff_t>(n));
+        return true;
+    };
+
+    bool enc_ok = true;
+    prompt_ids.push_back(STRATA_QWEN_FLASH_TOKEN_IM_START);
+    enc_ok = enc_ok && append_enc("system\nReasoning effort is set to " + effort + ".", false);
+    prompt_ids.push_back(STRATA_QWEN_FLASH_TOKEN_IM_END);
+    enc_ok = enc_ok && append_enc("\n", false);
+    if (!system_prompt.empty()) {
+        prompt_ids.push_back(STRATA_QWEN_FLASH_TOKEN_IM_START);
+        enc_ok = enc_ok && append_enc("system\n" + system_prompt, false);
+        prompt_ids.push_back(STRATA_QWEN_FLASH_TOKEN_IM_END);
+        enc_ok = enc_ok && append_enc("\n", false);
+    }
+    prompt_ids.push_back(STRATA_QWEN_FLASH_TOKEN_IM_START);
+    enc_ok = enc_ok && append_enc("user\n", false);
+
+    std::vector<StrataQwenFlashImageSpan> spans;
+    std::vector<uint32_t>                 img_grid_thw;
+    spans.reserve(enc_imgs.size());
+    img_grid_thw.reserve(enc_imgs.size() * 3U);
+    for (const auto& ei : enc_imgs) {
+        prompt_ids.push_back(STRATA_QWEN_FLASH_TOKEN_VISION_START);
+        StrataQwenFlashImageSpan sp{};
+        sp.token_offset   = static_cast<uint32_t>(prompt_ids.size());
+        sp.num_tokens     = ei.num_vis_tokens;
+        sp.embeddings_f32 = ei.embeddings_f32;
+        sp.pos_ids_3d     = nullptr;
+        spans.push_back(sp);
+        prompt_ids.insert(prompt_ids.end(), ei.num_vis_tokens, STRATA_QWEN_FLASH_TOKEN_IMAGE_PAD);
+        prompt_ids.push_back(STRATA_QWEN_FLASH_TOKEN_VISION_END);
+        img_grid_thw.push_back(ei.grid_t);
+        img_grid_thw.push_back(ei.grid_h);
+        img_grid_thw.push_back(ei.grid_w);
+    }
+    enc_ok = enc_ok && append_enc(prompt, false);
+    prompt_ids.push_back(STRATA_QWEN_FLASH_TOKEN_IM_END);
+    enc_ok = enc_ok && append_enc("\n", false);
+    prompt_ids.push_back(STRATA_QWEN_FLASH_TOKEN_IM_START);
+    enc_ok = enc_ok && append_enc("assistant\n", false);
+    prompt_ids.push_back(STRATA_QWEN_FLASH_TOKEN_THINK_START);
+    if (effort == "off") prompt_ids.push_back(STRATA_QWEN_FLASH_TOKEN_THINK_END);
+
+    std::vector<uint32_t> pos_ids_3d(prompt_ids.size() * 3U, 0U);
+    int32_t rope_delta = 0;
+    const int mrc = enc_ok
+        ? strata_qwen4_vision_compute_mrope_positions(
+              prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()),
+              img_grid_thw.data(), static_cast<uint32_t>(enc_imgs.size()),
+              0U, pos_ids_3d.data(), &rope_delta)
+        : -1;
+    if (!enc_ok || mrc != 0) {
+        std::fprintf(stderr, "[run-qwen4] Failed to tokenize or build M-RoPE positions (enc_ok=%d mrc=%d)\n",
+                     enc_ok ? 1 : 0, mrc);
+        for (auto& ei : enc_imgs) strata_qwen4_vision_free_encoded(&ei);
+        strata_qwen4_vision_gpu_destroy(veng);
+        strata_qwen4_vision_close(vbdl);
+        strata_qwen_flash_gpu_destroy(eng);
+        strata_qwen_flash_free_bundle(&bdl);
+        return 1;
+    }
+
+    StrataQwenFlashSamplingParams samp{};
+    samp.greedy             = greedy;
+    samp.temperature        = temperature;
+    samp.top_p              = top_p;
+    samp.top_k              = top_k;
+    samp.min_p              = greedy ? 0.0f : min_p;
+    samp.rng_seed           = seed;
+    samp.presence_penalty   = (effort == "off") ? 1.5f : 0.0f;
+    samp.repetition_penalty = 1.0f;
+
+    uint32_t next_tok = 0U;
+    const auto t_pp0 = std::chrono::steady_clock::now();
+    const int prc = strata_qwen_flash_gpu_prefill_with_images_mrope(
+        eng, prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()),
+        spans.data(), static_cast<uint32_t>(spans.size()),
+        pos_ids_3d.data(), rope_delta, &samp, &next_tok, nullptr);
+    const double pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pp0).count();
+    if (prc != 0) {
+        std::fprintf(stderr, "[run-qwen4] Prefill failed (rc=%d)\n", prc);
+        for (auto& ei : enc_imgs) strata_qwen4_vision_free_encoded(&ei);
+        strata_qwen4_vision_gpu_destroy(veng);
+        strata_qwen4_vision_close(vbdl);
+        strata_qwen_flash_gpu_destroy(eng);
+        strata_qwen_flash_free_bundle(&bdl);
+        return 1;
+    }
+
+    StrataQwenFlashStreamDecoder sdec{};
+    strata_qwen_flash_stream_decoder_init(&sdec);
+    auto emit_tok = [&](uint32_t tok) {
+        if (tok == STRATA_QWEN_FLASH_TOKEN_THINK_END) {
+            std::printf("\n</think>\n");
+            std::fflush(stdout);
+            return;
+        }
+        char buf[256];
+        size_t len = 0U;
+        if (strata_qwen_flash_stream_decode_step(bdl.tokenizer, &sdec, tok, true, buf, sizeof(buf), &len) == 0 && len > 0U) {
+            std::fwrite(buf, 1U, len, stdout);
+            std::fflush(stdout);
+        }
+    };
+
+    std::printf("[Prompt %zu toks | rope_delta=%d | Vision %.1f ms | Prefill %.1f ms (%.1f tok/s)]\n",
+                prompt_ids.size(), rope_delta, total_vis_ms, pp_ms,
+                (pp_ms > 0.0) ? (1000.0 * static_cast<double>(prompt_ids.size()) / pp_ms) : 0.0);
+    uint32_t gen = 0U;
+    const auto t_dec0 = std::chrono::steady_clock::now();
+    if (!strata_qwen_flash_is_eos_token(&bdl.cfg, next_tok) && max_tokens > 0U) {
+        emit_tok(next_tok);
+        ++gen;
+        uint32_t pending = next_tok;
+        const bool use_mtp = (draft_k > 0U && bdl.cfg.has_mtp && bdl.header1 && bdl.header1->mtp.enabled);
+        const uint32_t eff_k = std::min<uint32_t>(draft_k, STRATA_QWEN_FLASH_MAX_SPEC_DRAFT_K);
+        while (gen < max_tokens) {
+            if (use_mtp) {
+                uint32_t em[STRATA_QWEN_FLASH_MAX_SPEC_DRAFT_K + 2U] = {};
+                uint32_t ne = 0U, na = 0U;
+                if (strata_qwen_flash_gpu_spec_decode_step(eng, pending, eff_k, &samp, em, &ne, &na) != 0 || ne == 0U) {
+                    break;
+                }
+                bool hit_eos = false;
+                for (uint32_t j = 0U; j < ne && gen < max_tokens; ++j) {
+                    if (strata_qwen_flash_is_eos_token(&bdl.cfg, em[j])) { hit_eos = true; break; }
+                    emit_tok(em[j]);
+                    ++gen;
+                    pending = em[j];
+                }
+                if (hit_eos) break;
+            } else {
+                uint32_t nxt = 0U;
+                if (strata_qwen_flash_gpu_decode_step(eng, pending, &samp, &nxt, nullptr) != 0) break;
+                if (strata_qwen_flash_is_eos_token(&bdl.cfg, nxt)) break;
+                emit_tok(nxt);
+                ++gen;
+                pending = nxt;
+            }
+        }
+    }
+    const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
+    std::printf("\n[Decode %u toks in %.1f ms (%.2f tok/s)]\n",
+                gen, dec_ms, (dec_ms > 0.0 && gen > 0U) ? (1000.0 * static_cast<double>(gen) / dec_ms) : 0.0);
+
+    for (auto& ei : enc_imgs) strata_qwen4_vision_free_encoded(&ei);
+    strata_qwen4_vision_gpu_destroy(veng);
+    strata_qwen4_vision_close(vbdl);
+    strata_qwen_flash_gpu_destroy(eng);
+    strata_qwen_flash_free_bundle(&bdl);
+    return 0;
+}
+
 } /* namespace */
 
 int main(int argc, char** argv) {
@@ -1063,6 +1689,15 @@ int main(int argc, char** argv) {
         if (sub == "convert")       return cmd_convert(argc, argv);
         if (sub == "inspect")       return cmd_inspect(argc, argv);
         if (sub == "generate")      return cmd_generate(argc, argv);
+        if (sub == "convert-qwen4") return strata_qwen4_cmd_convert(argc, argv);
+        if (sub == "convert-qwen4-vision") return cmd_convert_qwen4_vision(argc, argv);
+        if (sub == "convert-qwen4-overlay") return cmd_convert_qwen4_overlay(argc, argv);
+        if (sub == "inspect-qwen4") return strata_qwen4_cmd_inspect(argc, argv);
+        if (sub == "run-qwen4") {
+            if (cli_has_flag(argc, argv, "--image")) return cmd_run_qwen4_vision(argc, argv);
+            return strata_qwen4_cmd_run(argc, argv);
+        }
+        if (sub == "bench-qwen4")   return strata_qwen4_cmd_bench(argc, argv);
         if (sub == "convert-flash") return strata_qwen_flash_cmd_convert(argc, argv);
         if (sub == "repack-flash")  return strata_qwen_flash_cmd_repack(argc, argv);
         if (sub == "inspect-flash") return strata_qwen_flash_cmd_inspect(argc, argv);
@@ -1074,7 +1709,7 @@ int main(int argc, char** argv) {
         if (sub == "run-glm53")          return strata_glm53_cmd_run(argc, argv);
         if (sub == "bench-glm53")        return strata_glm53_cmd_bench(argc, argv);
         if (sub == "convert-inkling2")        return strata_inkling2_cmd_convert(argc, argv);
-        if (sub == "convert-dflash2" || sub == "convert-inkling2-dflash2")
+        if (sub == "convert-dflash2" || sub == "convert-inkling2-dflash2" || sub == "convert-qwen4-dflash2")
                                               return strata_inkling2_cmd_convert_dflash2(argc, argv);
         if (sub == "convert-inkling2-vision") return strata_inkling2_cmd_convert_vision(argc, argv);
         if (sub == "repack-inkling2")         return strata_inkling2_cmd_repack(argc, argv);
@@ -1086,7 +1721,7 @@ int main(int argc, char** argv) {
         if (sub == "chat-flash")              return strata_cmd_chat_flash(argc, argv);
         if (sub == "chat-hf")                 return strata_cmd_chat_hf(argc, argv);
         if (sub == "chat-inkling2")           return strata_cmd_chat_inkling2(argc, argv);
-        if (sub == "serve" || sub == "serve-flash" || sub == "serve-glm53" ||
+        if (sub == "serve" || sub == "serve-qwen4" || sub == "serve-flash" || sub == "serve-glm53" ||
             sub == "serve-hf" || sub == "serve-qwen38" ||
             sub == "serve-inkling2" || sub == "serve-inkling") {
             return strata_cmd_serve(argc, argv);

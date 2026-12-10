@@ -4,6 +4,8 @@
 #include <dispatch/dispatch.h>
 
 #include "../../include/strata_qwen_flash.h"
+#include "../../include/strata_dflash2.h"
+#include "../../include/strata_mflashkv.h"
 #include "../../include/strata_embedded_shaders.h"
 #import "../../include/strata_metal_cache.h"
 
@@ -11,6 +13,7 @@
 #include <mach/mach_time.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -22,17 +25,24 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
 
 namespace {
 
-constexpr uint32_t kMaxPrefillChunk = 1024U;
-constexpr uint32_t kMaxSpecBatch     = 8U; // Supports M = 1 .. 8 (chains K=0..6 & width-2 tree M=7)
-constexpr uint32_t kMaxSpecSnapSlots = 6U; // Direct zero-copy ring snapshot slots (0..5)
-constexpr uint32_t kMaxDecodeSplits = 16U;
-constexpr uint32_t kDefaultMtpShortlistV  = 32768U;  // 32K SLC-pinned FR-Spec shortlist (45.0 MiB < 48 MiB SLC!)
+constexpr uint32_t kMaxPrefillChunk     = 2048U; // Qwen4-35B-A3B default 2048 (64 tok/expert); v1 180B uses 1024
+constexpr uint32_t kDefaultChunkV1      = 1024U;
+constexpr uint32_t kWySubPassChunk      = 1024U; // Keep DeltaNet WY intermediates <= 27.3 MiB inside M5 Max 48 MiB SLC!
+constexpr uint32_t kRawKRingLen         = 16U;   // 16-tok circular ring replacing raw_k[max_seq] in Q8_0 KV mode
+constexpr uint32_t kMaxSpecBatch        = 8U;    // Supports M = 1 .. 8 (chains K=0..6 & width-2 tree M=7)
+constexpr uint32_t kMaxSpecSnapSlots    = 6U;    // Direct zero-copy ring snapshot slots (0..5)
+constexpr uint32_t kMaxDecodeSplits     = 16U;
+constexpr uint32_t kMaxSwarmBatch       = STRATA_QWEN_FLASH_MAX_BATCH_SIZE;      // 64 AR
+constexpr uint32_t kMaxSwarmSpecBatch   = STRATA_QWEN_FLASH_MAX_SPEC_BATCH_SIZE; // 16 MTP+VCAP+BV
+constexpr uint32_t kMaxSwarmSpecRows    = 64U;   // M_total = sum(1 + k_s) <= 64
+constexpr uint32_t kDefaultMtpShortlistV  = 32768U;  // 32K SLC-pinned FR-Spec shortlist (37.75-45.0 MiB < 48 MiB SLC!)
 constexpr uint32_t kFrSpecShortlistSize   = 32768U;
 constexpr uint32_t kFrSpecDynSlots        = 1024U;   // Dynamic GPU-patched context slots (prompt + online self-healing!)
 constexpr uint32_t kFrSpecStaticRows      = kFrSpecShortlistSize - kFrSpecDynSlots; // 31,744 immutable rows
@@ -55,6 +65,36 @@ struct SqfEmbedParamsHost {
     uint32_t vocab_size;
     uint32_t hc_tile_count;
 };
+
+struct SqfEmbedSpliceParamsHost {
+    uint32_t num_rows;
+    uint32_t dst_row_start;
+    uint32_t D;
+    uint32_t hc_tile_count;
+};
+
+struct SqfMropeCtx {
+    bool       use_tok_pos3d = false;
+    NSUInteger tok_pos3d_off = 0U;
+    bool       use_blk_pos3d = false;
+    NSUInteger blk_pos3d_off = 0U;
+    int32_t    rope_delta    = 0;
+};
+
+inline void sqf_prune_tail_blk(uint32_t& tail_blk_idx, uint32_t new_pos, uint32_t comp_ratio) {
+    if (tail_blk_idx != 0xFFFFFFFFU && (new_pos / comp_ratio) > tail_blk_idx) {
+        tail_blk_idx = 0xFFFFFFFFU;
+    }
+}
+
+inline void sqf_simplify_tail_blk(uint32_t& tail_blk_idx, const uint32_t p3[3], uint32_t comp_ratio, int32_t rope_delta) {
+    if (tail_blk_idx == 0xFFFFFFFFU) return;
+    const uint32_t base_pos = tail_blk_idx * comp_ratio;
+    const uint32_t r1 = static_cast<uint32_t>(std::max<int32_t>(0, static_cast<int32_t>(base_pos) + rope_delta));
+    if (p3[0] == r1 && p3[1] == r1 && p3[2] == r1) {
+        tail_blk_idx = 0xFFFFFFFFU;
+    }
+}
 
 struct SqfGemvBatchParamsHost {
     uint32_t M;
@@ -134,6 +174,33 @@ struct SqfGroupedNormParamsHost {
     uint32_t pad0;
     uint32_t pad1;
 };
+
+struct SqfHcSteerAddNormParamsHost {
+    uint32_t M_valid;
+    uint32_t M_padded;
+    uint32_t groups;
+    uint32_t group_dim;
+    float    eps;
+    uint32_t write_f32;
+    uint32_t rank;
+    uint32_t mode;
+};
+
+struct SqfHcSteerInplaceParamsHost {
+    uint32_t M_valid;
+    uint32_t groups;
+    uint32_t group_dim;
+    uint32_t rank;
+    uint32_t mode;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+
+static_assert(sizeof(StrataQwenFlashSteerHeader) == 128U,
+              "StrataQwenFlashSteerHeader binary ABI must be exactly 128 bytes");
+static_assert(sizeof(StrataQwenFlashSteerHeader) <= STRATA_QWEN_FLASH_PAGE_BYTES,
+              "StrataQwenFlashSteerHeader must fit inside one 16 KiB page");
 
 struct SqfHcDownActParamsHost {
     uint32_t M_valid;
@@ -365,6 +432,17 @@ struct SqfMoeCombineParamsHost {
     uint32_t hc_count;
 };
 
+struct SqfHcNormInjParamsHost {
+    uint32_t M_valid;
+    uint32_t M_padded;
+    uint32_t D;
+    float    eps;
+    float    inv_hc;
+    uint32_t top_k;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
 struct SqfMtpNormHiddenParamsHost {
     uint32_t M_valid;
     uint32_t rows_padded;
@@ -423,9 +501,10 @@ struct SqfSampleParamsHost {
     uint32_t rng_hi;
     uint32_t use_token_map;
     uint32_t compute_pmax;
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t write_dist;
+    float    min_p;
 };
+static_assert(sizeof(SqfSampleParamsHost) == 48U, "SqfSampleParamsHost must match Metal layout");
 
 struct SqfLogitPenaltyParamsHost {
     uint32_t M;
@@ -444,6 +523,292 @@ struct SqfLogitPenaltyParamsHost {
 };
 static_assert(sizeof(SqfLogitPenaltyParamsHost) == 80U, "SqfLogitPenaltyParamsHost must match Metal layout");
 
+constexpr uint32_t kNvfp4BinStride = 2048U;
+
+// ---- v2 Metal 4.1 Helper POD Structs (100% 1-to-1 with @qwen4-metal #342 manifest) ----
+struct SqfQsaRaggedSlotHost {
+    uint64_t k_q8;
+    uint64_t k_scales;
+    uint64_t v_q8;
+    uint64_t v_scales;
+    uint64_t block_loc;
+    uint32_t kv_stride;
+    uint32_t row_start;
+    uint32_t row_count;
+    uint32_t q_pad_start;
+    uint32_t seq_pos_start;
+    int32_t  rope_delta;
+};
+static_assert(sizeof(SqfQsaRaggedSlotHost) == 64U, "SqfQsaRaggedSlotHost must be 64B");
+
+struct SqfQsaRaggedTileHost {
+    uint32_t stream_idx;
+    uint32_t q_m0_in_stream;
+    uint32_t q_pad_m0;
+    uint32_t pad0;
+};
+static_assert(sizeof(SqfQsaRaggedTileHost) == 16U, "SqfQsaRaggedTileHost must be 16B");
+
+struct SqfIdxRaggedSlotHost {
+    uint64_t block_k_q8;
+    uint64_t block_k_scales;
+    uint32_t max_blocks_stride;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+static_assert(sizeof(SqfIdxRaggedSlotHost) == 32U, "SqfIdxRaggedSlotHost must be 32B");
+
+struct SqfDeltaRaggedSlotHost {
+    uint64_t conv_state;
+    uint64_t rec_state;
+    uint64_t conv_snaps;
+    uint64_t rec_snaps;
+    uint32_t row_start;
+    uint32_t row_count;
+    uint32_t chunk_start;
+    uint32_t num_chunks;
+    uint32_t save_snap_mask;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+static_assert(sizeof(SqfDeltaRaggedSlotHost) == 64U, "SqfDeltaRaggedSlotHost must be 64B");
+
+struct SqfPleRaggedSlotHost {
+    uint64_t ple_state;
+    uint64_t ple_snaps;
+    uint32_t row_start;
+    uint32_t row_count;
+    uint32_t save_snap_mask;
+    uint32_t pad0;
+};
+static_assert(sizeof(SqfPleRaggedSlotHost) == 32U, "SqfPleRaggedSlotHost must be 32B");
+
+struct SqfBpMetaHost {
+    uint32_t cand_count;
+    uint32_t overflow;
+    float    T_raw;
+    float    T_pen;
+    uint32_t ind_stage2[4];
+    uint32_t ind_cand_s1[4];
+    uint32_t ind_cand_s2[4];
+    uint32_t ind_fb_gemv[4];
+    uint32_t ind_fb_pen[4];
+    uint32_t ind_fb_s1[4];
+    uint32_t ind_fb_s2[4];
+};
+static_assert(sizeof(SqfBpMetaHost) == 128U, "SqfBpMetaHost must be 128B");
+
+// Unified Multi-Row Exact Candidate LM Head meta (1-to-1 with `SqfUhMeta` in kernels section 17.1c)
+struct SqfUhMetaHost {
+    uint32_t cand_count[8];
+    uint32_t overflow;
+    uint32_t pad_a[7];
+    float    T[8];
+    uint32_t ind_stage2[4];
+    uint32_t ind_fb[4];
+};
+static_assert(sizeof(SqfUhMetaHost) == 128U, "SqfUhMetaHost must be 128B");
+static_assert(offsetof(SqfUhMetaHost, ind_stage2) == 96U, "SqfUhMetaHost ind_stage2 offset");
+static_assert(offsetof(SqfUhMetaHost, ind_fb) == 112U, "SqfUhMetaHost ind_fb offset");
+constexpr size_t kSqfUhXprepSetBytes = static_cast<size_t>(SQF_UH_MAX_M) * SQF_UH_XP_STRIDE * sizeof(float);
+constexpr size_t kSqfUhStageSetBytes = static_cast<size_t>(SQF_UH_MAX_M) * 1024U * sizeof(float);
+constexpr uint32_t kSqfUhStageStride = 1024U;
+constexpr size_t kSqfUhCandSetBytes  = static_cast<size_t>(SQF_UH_MAX_M) * SQF_UH_MAX_CAND * sizeof(uint32_t);
+
+// ---- Causal DFlash2 Host POD Structs (100% 1-to-1 with `strata_qwen_flash_kernels.metal` section 16) ----
+constexpr uint32_t kSqfDf2IngestChunkMax = 256U;
+constexpr uint32_t kSqfDf2MaxHoldB       = STRATA_DFLASH2_VCAP_MAX_STREAMS; // 16
+constexpr uint32_t kSqfDf2AttnPartRows   = 1024U; // max(M * n_chunks) <= 1024
+
+struct SqfDf2CaptureTapParamsHost {
+    uint32_t M_valid;
+    uint32_t D;
+    uint32_t num_taps;
+    uint32_t tap_idx;
+};
+static_assert(sizeof(SqfDf2CaptureTapParamsHost) == 16U, "SqfDf2CaptureTapParamsHost must be 16B");
+
+struct SqfDf2IngestMetaHost {
+    uint64_t ring_addr;
+    uint32_t src_row;
+    uint32_t pos;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+static_assert(sizeof(SqfDf2IngestMetaHost) == 24U, "SqfDf2IngestMetaHost must be 24B");
+
+struct SqfDf2GatherTapsParamsHost {
+    uint32_t N_valid;
+    uint32_t N_padded;
+    uint32_t cols;
+    uint32_t use_meta;
+    uint32_t row_offset;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+static_assert(sizeof(SqfDf2GatherTapsParamsHost) == 32U, "SqfDf2GatherTapsParamsHost must be 32B");
+
+struct SqfDf2NormParamsHost {
+    uint32_t M_valid;
+    uint32_t M_padded;
+    uint32_t C;
+    uint32_t compact_pred;
+    uint32_t block_len;
+    uint32_t write_f32;
+    float    eps;
+    uint32_t pad0;
+};
+static_assert(sizeof(SqfDf2NormParamsHost) == 32U, "SqfDf2NormParamsHost must be 32B");
+
+struct SqfDf2CtxKvParamsHost {
+    uint64_t single_ring;
+    uint32_t N_valid;
+    uint32_t layer_idx;
+    uint32_t n_kv_heads;
+    uint32_t use_meta;
+    uint32_t pos0;
+    float    eps;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+static_assert(sizeof(SqfDf2CtxKvParamsHost) == 40U, "SqfDf2CtxKvParamsHost must be 40B");
+
+struct SqfDf2ConvParamsHost {
+    uint32_t M_valid;
+    uint32_t M_padded;
+    uint32_t H;
+    uint32_t block_len;
+    uint32_t side;
+    uint32_t add_residual;
+    uint32_t write_f16;
+    uint32_t pad0;
+};
+static_assert(sizeof(SqfDf2ConvParamsHost) == 32U, "SqfDf2ConvParamsHost must be 32B");
+
+struct SqfDf2ConvNormParamsHost {
+    uint32_t M_valid;
+    uint32_t dst_valid;
+    uint32_t dst_padded;
+    uint32_t H;
+    uint32_t block_len;
+    uint32_t side;
+    uint32_t compact_pred;
+    uint32_t write_f32;
+    float    eps;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+static_assert(sizeof(SqfDf2ConvNormParamsHost) == 48U, "SqfDf2ConvNormParamsHost must be 48B");
+
+struct SqfDf2SwigluParamsHost {
+    uint32_t M_valid;
+    uint32_t M_padded;
+    uint32_t inter;
+    uint32_t pad0;
+};
+static_assert(sizeof(SqfDf2SwigluParamsHost) == 16U, "SqfDf2SwigluParamsHost must be 16B");
+
+struct SqfDf2HoldStreamMetaHost {
+    uint64_t ring_addr;
+    uint32_t anchor_pos;
+    uint32_t from_pos;
+    uint32_t ctx_end;
+    uint32_t anchor_id;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+static_assert(sizeof(SqfDf2HoldStreamMetaHost) == 32U, "SqfDf2HoldStreamMetaHost must be 32B");
+
+struct SqfDf2BlockQkParamsHost {
+    uint32_t M_valid;
+    uint32_t block_len;
+    uint32_t n_q_heads;
+    uint32_t n_kv_heads;
+    float    eps;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+static_assert(sizeof(SqfDf2BlockQkParamsHost) == 32U, "SqfDf2BlockQkParamsHost must be 32B");
+
+struct SqfDf2AttnParamsHost {
+    uint32_t B;
+    uint32_t M_valid;
+    uint32_t M_padded;
+    uint32_t block_len;
+    uint32_t layer_idx;
+    uint32_t n_chunks;
+    uint32_t n_q_heads;
+    uint32_t n_kv_heads;
+    uint32_t is_causal;
+    float    scale;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+static_assert(sizeof(SqfDf2AttnParamsHost) == 48U, "SqfDf2AttnParamsHost must be 48B");
+
+struct SqfDf2Top16ParamsHost {
+    uint32_t R;
+    uint32_t cols;
+    uint32_t n_chunks;
+    uint32_t use_token_map;
+};
+static_assert(sizeof(SqfDf2Top16ParamsHost) == 16U, "SqfDf2Top16ParamsHost must be 16B");
+
+struct SqfDf2DraftKeyHost {
+    uint64_t seed;
+    float    inv_t;
+    uint32_t anchor_pos;
+    uint32_t bv_mode;
+    uint32_t pad0;
+};
+static_assert(sizeof(SqfDf2DraftKeyHost) == 24U, "SqfDf2DraftKeyHost must be 24B");
+
+struct SqfDf2WalkOutHost {
+    uint32_t anchor_id;
+    uint32_t draft_ids[7];
+    float    chances[7];
+    uint32_t num_drafts;
+    uint32_t cand_ids[7][16];
+    float    q_rows[7][16];
+};
+static_assert(sizeof(SqfDf2WalkOutHost) == 960U, "SqfDf2WalkOutHost must be 960B");
+
+struct SqfDf2SelectParamsHost {
+    uint32_t B;
+    uint32_t vocab_size;
+    uint32_t num_drafts;
+    uint32_t codebook_is_q8;
+    float    softcap;
+    uint32_t pad0;
+    uint64_t pred_w_off;
+    uint64_t pred_s_off;
+    uint64_t succ_w_off;
+    uint64_t succ_s_off;
+};
+static_assert(sizeof(SqfDf2SelectParamsHost) == 56U, "SqfDf2SelectParamsHost must be 56B");
+
+static inline StrataQwenFlashTensorSlice sqf_df2_slice_as_sqf(const StrataDFlash2TensorSlice& sl) {
+    StrataQwenFlashTensorSlice out{};
+    out.offset     = sl.offset;
+    out.bytes      = sl.bytes;
+    out.elem_count = sl.elem_count;
+    out.shape0     = sl.shape0;
+    out.shape1     = sl.shape1;
+    switch (sl.dtype) {
+        case STRATA_DFLASH2_DTYPE_F32:  out.dtype = STRATA_QWEN_FLASH_DTYPE_F32;  break;
+        case STRATA_DFLASH2_DTYPE_F16:  out.dtype = STRATA_QWEN_FLASH_DTYPE_F16;  break;
+        case STRATA_DFLASH2_DTYPE_Q8_0: out.dtype = STRATA_QWEN_FLASH_DTYPE_Q8_0; break;
+        case STRATA_DFLASH2_DTYPE_Q4_A: out.dtype = STRATA_QWEN_FLASH_DTYPE_Q4_A; break;
+        default:                        out.dtype = STRATA_QWEN_FLASH_DTYPE_NONE; break;
+    }
+    return out;
+}
+
 enum SqfSpecCtlState : uint32_t {
     kSpecActiveProbe   = 0U,
     kSpecCooldownK0    = 1U,
@@ -451,9 +816,10 @@ enum SqfSpecCtlState : uint32_t {
 };
 
 struct SqfSpecCtl {
-    // True concave Qwen3.8-Flash-Next (180B MoE) verify latency curve on M5 Max (M=1..8):
-    // marginal cost per extra token decreases as Top-10/512 routed experts deduplicate across batch!
-    static constexpr double kSeedVerMs[kMaxSpecBatch] = {12.2, 16.2, 19.0, 21.0, 22.6, 24.3, 25.9, 27.4};
+    // Dynamically scaled verify latency curve on M5 Max (M=1..8):
+    // Qwen4-35B-A3B: ~5.5..13.0 ms; Qwen3.8-Flash-Next (180B): ~12.2..27.4 ms.
+    double          seed_ver_ms[kMaxSpecBatch] = {12.2, 16.2, 19.0, 21.0, 22.6, 24.3, 25.9, 27.4};
+    double          seed_draft_ms              = 0.43;
 
     SqfSpecCtlState state = kSpecActiveProbe;
     double          ema_ver_ms[kMaxSpecBatch] = {12.2, 16.2, 19.0, 21.0, 22.6, 24.3, 25.9, 27.4};
@@ -471,14 +837,33 @@ struct SqfSpecCtl {
     uint32_t        obs_steps                 = 0U;
     bool            probe_after_cd            = false;
 
+    void calibrate(uint64_t active_bytes_per_tok, bool is_qwen4) {
+        static constexpr double kQwen4Seed[kMaxSpecBatch] = {5.5, 7.0, 8.3, 9.4, 10.4, 11.3, 12.2, 13.0};
+        static constexpr double kQwen38Seed[kMaxSpecBatch] = {12.2, 16.2, 19.0, 21.0, 22.6, 24.3, 25.9, 27.4};
+        if (is_qwen4) {
+            const double scale = (active_bytes_per_tok > 0ULL)
+                ? std::clamp(static_cast<double>(active_bytes_per_tok) / 2.2256e9, 0.75, 1.45)
+                : 1.0;
+            for (uint32_t i = 0U; i < kMaxSpecBatch; ++i) seed_ver_ms[i] = kQwen4Seed[i] * scale;
+            seed_draft_ms = 0.24;
+        } else {
+            const double scale = (active_bytes_per_tok > 0ULL)
+                ? std::clamp(static_cast<double>(active_bytes_per_tok) / 5.199e9, 0.35, 1.50)
+                : 1.0;
+            for (uint32_t i = 0U; i < kMaxSpecBatch; ++i) seed_ver_ms[i] = kQwen38Seed[i] * scale;
+            seed_draft_ms = 0.43 * std::clamp(scale, 0.50, 1.25);
+        }
+        reset();
+    }
+
     double est_ver_ms(uint32_t k) const {
         if (k >= kMaxSpecBatch) k = kMaxSpecBatch - 1U;
-        return (ver_obs[k] >= 2U) ? ema_ver_ms[k] : (kSeedVerMs[k] * ver_scale);
+        return (ver_obs[k] >= 2U) ? ema_ver_ms[k] : (seed_ver_ms[k] * ver_scale);
     }
 
     void record_ver_ms(uint32_t k, double ms) {
-        if (k >= kMaxSpecBatch || ms <= 1.0 || ms >= 500.0) return;
-        const double ratio = std::clamp(ms / kSeedVerMs[k], 0.65, 3.0);
+        if (k >= kMaxSpecBatch || ms <= 0.5 || ms >= 500.0) return;
+        const double ratio = std::clamp(ms / std::max(0.5, seed_ver_ms[k]), 0.50, 3.0);
         ver_scale = (obs_steps == 0U && ver_obs[k] == 0U) ? ratio : (0.80 * ver_scale + 0.20 * ratio);
         if (ver_obs[k] == 0U) {
             ema_ver_ms[k] = ms;
@@ -491,11 +876,11 @@ struct SqfSpecCtl {
     void reset() {
         state = kSpecActiveProbe;
         for (uint32_t i = 0U; i < kMaxSpecBatch; ++i) {
-            ema_ver_ms[i] = kSeedVerMs[i];
+            ema_ver_ms[i] = seed_ver_ms[i];
             ver_obs[i]    = 0U;
         }
         ver_scale        = 1.0;
-        ema_draft_ms     = 0.43;
+        ema_draft_ms     = seed_draft_ms;
         ema_succ         = 4.20;
         ema_trials       = 6.00;
         ema_geom_p       = 0.70;
@@ -508,6 +893,65 @@ struct SqfSpecCtl {
         probe_after_cd   = false;
     }
 };
+
+// Internal Apple M5 Max VCAP curve for Qwen4-35B-A3B (`M=1: 5.5ms, M=4: 9.4ms, M=8: 13.0ms, M=16: 19.5ms, M=32: 29.0ms, M=48: 38.5ms`).
+// Reuses `strata_dflash2_vcap_plan_round` & Landing tables directly from `src/model/strata_dflash2_bv_vcap.cpp`!
+void strata_qwen4_vcap_init_m5_max(
+    StrataDFlash2VcapPlanner*    planner,
+    const StrataQwenFlashConfig* cfg = nullptr,
+    uint64_t                     active_bytes_per_tok = 0ULL
+) {
+    if (!planner) return;
+    strata_dflash2_vcap_init_m5_max(planner);
+
+    const bool is_qwen4 = (!cfg) || strata_qwen_flash_is_qwen4_moe(cfg);
+    double scale = 1.0;
+    if (is_qwen4) {
+        if (active_bytes_per_tok > 0ULL) {
+            scale = std::clamp(static_cast<double>(active_bytes_per_tok) / 2.2256e9, 0.80, 2.20);
+        }
+    } else {
+        scale = (active_bytes_per_tok > 0ULL)
+            ? std::clamp(static_cast<double>(active_bytes_per_tok) / 2.2256e9, 1.50, 2.60)
+            : (12.2 / 5.5);
+    }
+
+    // Calibrated Apple M5 Max Qwen4-35B-A3B verify_ms[M] curve (normalized to 2.2256 GB/tok active;
+    // measured Q4 fast @ 2.34 GB/tok: M=1 7.65ms, M=2 10.30ms, M=3 11.30ms, M=4 12.00ms, M=5 14.20ms, M=6 15.40ms, M=7 16.00ms).
+    static const struct { uint32_t m; double ms; } kQwen4Anchors[] = {
+        {   1,  7.27 }, {   2,  9.79 }, {   3, 10.74 }, {   4, 11.41 },
+        {   5, 13.50 }, {   6, 14.64 }, {   7, 15.21 }, {   8, 16.64 },
+        {  12, 23.76 }, {  16, 31.08 }, {  24, 44.20 }, {  32, 55.13 },
+        {  40, 63.00 }, {  48, 70.34 }, {  64, 83.65 }, {  96, 112.00 },
+        { 128, 140.00 }
+    };
+    planner->verify_ms[0] = 0.0;
+    const size_t n_anc = sizeof(kQwen4Anchors) / sizeof(kQwen4Anchors[0]);
+    for (uint32_t m = 1U; m <= STRATA_DFLASH2_VCAP_MAX_ROWS; ++m) {
+        size_t hi = 0U;
+        while (hi + 1U < n_anc && kQwen4Anchors[hi].m < m) ++hi;
+        if (kQwen4Anchors[hi].m == m || hi == 0U) {
+            planner->verify_ms[m] = kQwen4Anchors[hi].ms * scale;
+        } else {
+            const auto& a0 = kQwen4Anchors[hi - 1U];
+            const auto& a1 = kQwen4Anchors[hi];
+            const double t = static_cast<double>(m - a0.m) / static_cast<double>(a1.m - a0.m);
+            planner->verify_ms[m] = (a0.ms + t * (a1.ms - a0.ms)) * scale;
+        }
+    }
+
+    // Representative sequential MTP draft cost (32K SLC FR-Spec ~0.24 ms/step solo, scaling gently with B)
+    static const double kMtpHoldBase[STRATA_DFLASH2_VCAP_MAX_STREAMS + 1U] = {
+        0.00, 0.72, 0.86, 0.98, 1.10, 1.22, 1.34, 1.45, 1.56,
+        1.68, 1.80, 1.92, 2.02, 2.12, 2.22, 2.31, 2.40
+    };
+    const double h_scale = is_qwen4 ? 1.0 : std::clamp(scale * 0.75, 1.0, 2.0);
+    for (uint32_t b = 0U; b <= STRATA_DFLASH2_VCAP_MAX_STREAMS; ++b) {
+        planner->hold_ms[b] = kMtpHoldBase[b] * h_scale;
+    }
+    planner->max_total_rows = kMaxSwarmSpecRows;
+    planner->fresh_holds    = false;
+}
 
 std::string sqf_read_text_file(const std::string& path) {
     std::ifstream ifs(path);
@@ -581,11 +1025,12 @@ void sqf_encode_copy_buffer(
 id<MTLResidencySet> sqf_create_residency_set(
     id<MTLDevice> dev,
     id<MTLCommandQueue> queue,
-    NSArray<id<MTLBuffer>>* buffers
+    NSArray<id<MTLBuffer>>* buffers,
+    NSUInteger min_capacity = 1U
 ) {
     if (@available(macOS 15.0, *)) {
         MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
-        desc.initialCapacity = std::max<NSUInteger>(buffers.count, 1U);
+        desc.initialCapacity = std::max<NSUInteger>(buffers.count, std::max<NSUInteger>(min_capacity, 1U));
         NSError* err = nil;
         id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:desc error:&err];
         if (rset && !err) {
@@ -635,7 +1080,251 @@ float sqf_lookup_sparse_prob(
     return 0.0f;
 }
 
+struct SqfRecSnapPtrsHost {
+    uint64_t ptr[6];
+};
+static_assert(sizeof(SqfRecSnapPtrsHost) == 48U, "SqfRecSnapPtrsHost size mismatch");
+
+struct SqfMtl4TimingBox {
+    std::atomic<uint32_t> ready{0U};
+    double                start_s{0.0};
+    double                end_s{0.0};
+    uint32_t              err{0U};
+};
+
 } // namespace
+
+// Native macOS 26+ / Metal 4.1 (`MTL4ComputeCommandEncoder` + `MTL4ArgumentTable`) Adapter
+API_AVAILABLE(macos(26.0))
+@interface SqfMtl4ComputeAdapter : NSObject {
+@public
+    id<MTL4ComputeCommandEncoder> _enc;
+    id<MTL4ArgumentTable>         _arg;
+    uint8_t*                      _bump_cpu;
+    uint64_t                      _bump_gpu;
+    uint32_t                      _bump_base;
+    uint32_t                      _bump_off;
+    uint32_t                      _bump_end;
+    const void*                   _last_pso_ptr;
+    const void*                   _bound_ptr[32];
+    NSUInteger                    _bound_off[32];
+    uint64_t                      _bound_addr[32];
+    uint64_t                      _bound_buf_base[32];
+    const void*                   _addr_key[128];
+    uint64_t                      _addr_val[128];
+    uint32_t                      _need_barrier;
+    uint32_t                      _conc_depth;
+    uint32_t                      _conc_first;
+    Class                         _enc_cls;
+    Class                         _arg_cls;
+    void (*_set_addr_fn)(__unsafe_unretained id, SEL, MTLGPUAddress, NSUInteger);
+    void (*_set_pso_fn)(__unsafe_unretained id, SEL, __unsafe_unretained id<MTLComputePipelineState>);
+    void (*_barrier_fn)(__unsafe_unretained id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
+    void (*_disp_tg_fn)(__unsafe_unretained id, SEL, MTLSize, MTLSize);
+    void (*_disp_ind_fn)(__unsafe_unretained id, SEL, MTLGPUAddress, MTLSize);
+}
+- (void)attachArgTable:(id<MTL4ArgumentTable>)arg bumpCpu:(uint8_t*)cpu bumpGpu:(uint64_t)gpu;
+- (void)beginEncoder:(id<MTL4ComputeCommandEncoder>)enc bumpBase:(uint32_t)base bumpEnd:(uint32_t)end;
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state;
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index;
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope;
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                         threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage;
+- (void)useResources:(const id<MTLResource> _Nonnull [_Nonnull])resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage;
+- (void)memoryBarrierWithResources:(const id<MTLResource> _Nonnull [_Nonnull])resources count:(NSUInteger)count;
+- (void)setBuffers:(const id<MTLBuffer> _Nullable [_Nonnull])buffers
+           offsets:(const NSUInteger[_Nonnull])offsets
+         withRange:(NSRange)range;
+- (void)setLabel:(NSString*)label;
+- (void)endEncoding;
+@end
+
+@implementation SqfMtl4ComputeAdapter
+- (void)attachArgTable:(id<MTL4ArgumentTable>)arg bumpCpu:(uint8_t*)cpu bumpGpu:(uint64_t)gpu {
+    _arg      = arg;
+    _bump_cpu = cpu;
+    _bump_gpu = gpu;
+    _arg_cls  = [arg class];
+    const IMP imp_addr = [static_cast<NSObject*>(_arg) methodForSelector:@selector(setAddress:atIndex:)];
+    _set_addr_fn = reinterpret_cast<void (*)(__unsafe_unretained id, SEL, MTLGPUAddress, NSUInteger)>(imp_addr);
+}
+- (void)beginEncoder:(id<MTL4ComputeCommandEncoder>)enc bumpBase:(uint32_t)base bumpEnd:(uint32_t)end {
+    _enc          = enc;
+    _bump_base    = base;
+    _bump_off     = base;
+    _bump_end     = end;
+    _last_pso_ptr = nullptr;
+    _need_barrier = 0U;
+    _conc_depth   = 0U;
+    _conc_first   = 0U;
+    for (uint32_t i = 0U; i < 32U; ++i) {
+        _bound_ptr[i]      = nullptr;
+        _bound_off[i]      = 0U;
+        _bound_addr[i]     = UINT64_MAX;
+        _bound_buf_base[i] = 0ULL;
+    }
+    std::memset(_addr_key, 0, sizeof(_addr_key));
+    Class cls = [enc class];
+    if (cls != _enc_cls) {
+        _enc_cls = cls;
+        NSObject* eo = static_cast<NSObject*>(enc);
+        _set_pso_fn  = reinterpret_cast<void (*)(__unsafe_unretained id, SEL, __unsafe_unretained id<MTLComputePipelineState>)>(
+            [eo methodForSelector:@selector(setComputePipelineState:)]);
+        _barrier_fn  = reinterpret_cast<void (*)(__unsafe_unretained id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions)>(
+            [eo methodForSelector:@selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:)]);
+        _disp_tg_fn  = reinterpret_cast<void (*)(__unsafe_unretained id, SEL, MTLSize, MTLSize)>(
+            [eo methodForSelector:@selector(dispatchThreadgroups:threadsPerThreadgroup:)]);
+        _disp_ind_fn = reinterpret_cast<void (*)(__unsafe_unretained id, SEL, MTLGPUAddress, MTLSize)>(
+            [eo methodForSelector:@selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:)]);
+    }
+    [_enc setArgumentTable:_arg];
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+    const void* ptr = (__bridge const void*)state;
+    if (ptr != _last_pso_ptr) {
+        _set_pso_fn(_enc, @selector(setComputePipelineState:), state);
+        _last_pso_ptr = ptr;
+    }
+}
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (buffer != nil && index < 32U) {
+        const void* ptr = (__bridge const void*)buffer;
+        if (_bound_ptr[index] == ptr && _bound_off[index] == offset) return;
+        const uint32_t slot = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(ptr) >> 4U) & 127U);
+        uint64_t base;
+        if (_addr_key[slot] == ptr) {
+            base = _addr_val[slot];
+        } else {
+            base = static_cast<uint64_t>([buffer gpuAddress]);
+            _addr_key[slot] = ptr;
+            _addr_val[slot] = base;
+        }
+        const uint64_t addr = base + static_cast<uint64_t>(offset);
+        _bound_ptr[index]      = ptr;
+        _bound_off[index]      = offset;
+        _bound_buf_base[index] = base;
+        if (_bound_addr[index] != addr) {
+            _bound_addr[index] = addr;
+            _set_addr_fn(_arg, @selector(setAddress:atIndex:), addr, index);
+        }
+    }
+}
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index < 32U && _bound_buf_base[index] != 0ULL) {
+        _bound_off[index] = offset;
+        const uint64_t addr = _bound_buf_base[index] + static_cast<uint64_t>(offset);
+        if (_bound_addr[index] != addr) {
+            _bound_addr[index] = addr;
+            _set_addr_fn(_arg, @selector(setAddress:atIndex:), addr, index);
+        }
+    }
+}
+- (void)setBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (!bytes || length == 0U || index >= 32U) return;
+    uint32_t off = (_bump_off + 15U) & ~15U;
+    if (off + static_cast<uint32_t>(length) > _bump_end) off = _bump_base;
+    std::memcpy(_bump_cpu + off, bytes, length);
+    const uint64_t addr = _bump_gpu + static_cast<uint64_t>(off);
+    _bump_off = off + static_cast<uint32_t>(length);
+    _bound_ptr[index]      = nullptr;
+    _bound_off[index]      = 0U;
+    _bound_buf_base[index] = 0ULL;
+    _bound_addr[index]     = addr;
+    _set_addr_fn(_arg, @selector(setAddress:atIndex:), addr, index);
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    [_enc setThreadgroupMemoryLength:length atIndex:index];
+}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    (void)scope;
+    _barrier_fn(_enc, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice);
+    _need_barrier = 0U;
+}
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_need_barrier && (_conc_depth == 0U || _conc_first != 0U)) {
+        _barrier_fn(_enc, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                    MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice);
+    }
+    _conc_first = 0U;
+    _disp_tg_fn(_enc, @selector(dispatchThreadgroups:threadsPerThreadgroup:), threadgroupsPerGrid, threadsPerThreadgroup);
+    _need_barrier = 1U;
+}
+- (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_need_barrier && (_conc_depth == 0U || _conc_first != 0U)) {
+        _barrier_fn(_enc, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                    MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice);
+    }
+    _conc_first = 0U;
+    [_enc dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
+    _need_barrier = 1U;
+}
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                         threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_need_barrier && (_conc_depth == 0U || _conc_first != 0U)) {
+        _barrier_fn(_enc, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                    MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice);
+    }
+    _conc_first = 0U;
+    const void* ptr = (__bridge const void*)indirectBuffer;
+    const uint32_t slot = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(ptr) >> 4U) & 127U);
+    uint64_t base;
+    if (_addr_key[slot] == ptr) {
+        base = _addr_val[slot];
+    } else {
+        base = static_cast<uint64_t>([indirectBuffer gpuAddress]);
+        _addr_key[slot] = ptr;
+        _addr_val[slot] = base;
+    }
+    const MTLGPUAddress addr = base + static_cast<uint64_t>(indirectBufferOffset);
+    _disp_ind_fn(_enc, @selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:), addr, threadsPerThreadgroup);
+    _need_barrier = 1U;
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+    (void)resource;
+    (void)usage;
+}
+- (void)useResources:(const id<MTLResource> _Nonnull [_Nonnull])resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage {
+    (void)resources;
+    (void)count;
+    (void)usage;
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> _Nonnull [_Nonnull])resources count:(NSUInteger)count {
+    (void)resources;
+    (void)count;
+    _barrier_fn(_enc, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice);
+    _need_barrier = 0U;
+}
+- (void)setBuffers:(const id<MTLBuffer> _Nullable [_Nonnull])buffers
+           offsets:(const NSUInteger[_Nonnull])offsets
+         withRange:(NSRange)range {
+    for (NSUInteger i = 0U; i < range.length; ++i) {
+        [self setBuffer:buffers[i] offset:offsets[i] atIndex:(range.location + i)];
+    }
+}
+- (void)setLabel:(NSString*)label {
+    if (_enc != nil) _enc.label = label;
+}
+- (void)endEncoding {
+    if (_enc != nil) {
+        [_enc endEncoding];
+        _enc = nil;
+    }
+}
+@end
 
 struct SqfAneQsaProbe;
 
@@ -644,6 +1333,7 @@ struct StrataQwenFlashGpuEngine {
     id<MTLCommandQueue>         queue;
     id<MTLLibrary>              library;
     id<MTLResidencySet>         residency_set;
+    id<MTLResidencySet>         slots_residency_set;
     bool                        has_nax;
 
     // 49 Metal 4 Compute Pipeline States
@@ -651,11 +1341,15 @@ struct StrataQwenFlashGpuEngine {
     id<MTLComputePipelineState> pso_copy_u32;
     id<MTLComputePipelineState> pso_f32_to_f16_pad;
     id<MTLComputePipelineState> pso_embed_q4;
+    id<MTLComputePipelineState> pso_embed_q8;
+    id<MTLComputePipelineState> pso_embed_splice_to_hc;
     id<MTLComputePipelineState> pso_q4_gemv_m[kMaxSpecBatch];
     id<MTLComputePipelineState> pso_q4_gemv_8lane_m[kMaxSpecBatch];
     id<MTLComputePipelineState> pso_q4_lm_head_shortlist_m[2];
     id<MTLComputePipelineState> pso_q4_gemv_lin_qz_m[kMaxSpecBatch];
     id<MTLComputePipelineState> pso_q4_gemv_attn_qkv_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_q8_gemv_lin_qz_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_q8_gemv_attn_qkv_m[kMaxSpecBatch];
     id<MTLComputePipelineState> pso_f16_gemv_m[kMaxSpecBatch];
     id<MTLComputePipelineState> pso_f16_gemv_row_tg128_m[kMaxSpecBatch];
     id<MTLComputePipelineState> pso_f16_small_n_prefill;
@@ -666,6 +1360,9 @@ struct StrataQwenFlashGpuEngine {
     id<MTLComputePipelineState> pso_q8_gemv_batch;
     id<MTLComputePipelineState> pso_q8_gemv_8lane;
     id<MTLComputePipelineState> pso_q8_hc_down_inj_act_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_q8_hc_down_inj_1sg_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_q8_gemv_dense_16l_h4_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_q8_gemv_dense_4l_h4_m[kMaxSpecBatch];
     id<MTLComputePipelineState> pso_q8_hc_up_blend_m[kMaxSpecBatch];
     id<MTLComputePipelineState> pso_q8_gemm_nax_64x64_k128_sg4;
     id<MTLComputePipelineState> pso_q8_gemm_nax_32x64_k128_sg2;
@@ -673,6 +1370,7 @@ struct StrataQwenFlashGpuEngine {
     id<MTLComputePipelineState> pso_q8_gemm_nax_m16;
     id<MTLComputePipelineState> pso_q8_gemm_nax_m64;
     id<MTLComputePipelineState> pso_q4_shared_gu_silu_m[kMaxSpecBatch];
+    id<MTLComputePipelineState> pso_q8_shared_gu_silu_m[kMaxSpecBatch];
     id<MTLComputePipelineState> pso_q4_shared_gu_silu_nax_m64;
     id<MTLComputePipelineState> pso_q4_shared_gu_silu_nax_m32;
     id<MTLComputePipelineState> pso_q4_gemm_nax_64x64_k128_sg4;
@@ -699,6 +1397,8 @@ struct StrataQwenFlashGpuEngine {
     id<MTLComputePipelineState> pso_hc_blend;
     id<MTLComputePipelineState> pso_hc_residual_add;
     id<MTLComputePipelineState> pso_hc_res_add_rmsnorm;
+    id<MTLComputePipelineState> pso_hc_res_add_steer_rmsnorm = nil;
+    id<MTLComputePipelineState> pso_hc_steer_erasure_inplace = nil;
     id<MTLComputePipelineState> pso_ple_gate_gv;
     id<MTLComputePipelineState> pso_ple_conv1d_add;
     id<MTLComputePipelineState> pso_deltanet_conv1d;
@@ -712,10 +1412,14 @@ struct StrataQwenFlashGpuEngine {
     id<MTLComputePipelineState> pso_deltanet_wy_prep_hv;
     id<MTLComputePipelineState> pso_deltanet_wy_recur;
     id<MTLComputePipelineState> pso_qsa_qkv_prep;
+    id<MTLComputePipelineState> pso_qsa_qkv_prep_mrope;
     id<MTLComputePipelineState> pso_qsa_idx_prep;
     id<MTLComputePipelineState> pso_qsa_idx_prep_prefill;
     id<MTLComputePipelineState> pso_qsa_idx_blocks;
     id<MTLComputePipelineState> pso_qsa_idx_branch_b_blk;
+    id<MTLComputePipelineState> pso_qsa_idx_prep_mrope;
+    id<MTLComputePipelineState> pso_qsa_idx_prep_prefill_mrope;
+    id<MTLComputePipelineState> pso_qsa_idx_blocks_mrope;
     id<MTLComputePipelineState> pso_qsa_idx_score;
     id<MTLComputePipelineState> pso_qsa_idx_score_batch;
     id<MTLComputePipelineState> pso_qsa_idx_score_tiled;
@@ -751,6 +1455,7 @@ struct StrataQwenFlashGpuEngine {
     id<MTLComputePipelineState> pso_moe_prefill_dn_nax_m128;
     id<MTLComputePipelineState> pso_moe_combine;
     id<MTLComputePipelineState> pso_moe_combine_f16;
+    id<MTLComputePipelineState> pso_moe_w2_combine_q8 = nil;
     id<MTLComputePipelineState> pso_mtp_norm_split;
     id<MTLComputePipelineState> pso_mtp_add_bcast;
     id<MTLComputePipelineState> pso_sample_vocab;
@@ -773,11 +1478,304 @@ struct StrataQwenFlashGpuEngine {
     id<MTLComputePipelineState> pso_i8_shared_gu_silu_nax_m64;
     id<MTLComputePipelineState> pso_i8_shared_gu_silu_nax_m32;
 
+    // ---- v2 Metal 4.1 Phase 1-4 Compute Pipeline States (Qwen4-35B-A3B & Swarm) ----
+    // GPU-Resident UMA PLE
+    id<MTLComputePipelineState> pso_ple_hash_gather_q4a;
+    id<MTLComputePipelineState> pso_ple_hash_gather_q8;
+    id<MTLComputePipelineState> pso_ple_prev_rollback;
+    id<MTLComputePipelineState> pso_ple_dilated_conv1d_add_ragged;
+    // Double-Buffered Morton FP16 NAX & Lossless 1-Pass INT8 NAX Dense GEMM
+    id<MTLComputePipelineState> pso_q4a_gemm_nax_db_m128;
+    id<MTLComputePipelineState> pso_q4a_gemm_nax_db_m64;
+    id<MTLComputePipelineState> pso_q8_gemm_nax_db_m128;
+    id<MTLComputePipelineState> pso_q8_gemm_nax_db_m64;
+    id<MTLComputePipelineState> pso_quant_f16_to_i8_k64_xsum;
+    id<MTLComputePipelineState> pso_quant_f16_to_i8_k128;
+    id<MTLComputePipelineState> pso_q4a_gemm_nax_i8_q8m_m128;
+    id<MTLComputePipelineState> pso_q4a_gemm_nax_i8_q8m_m64;
+    id<MTLComputePipelineState> pso_q4a_gemm_nax_i8_q8m_m32;
+    id<MTLComputePipelineState> pso_q8_gemm_nax_i8_fp32_m128;
+    id<MTLComputePipelineState> pso_q8_gemm_nax_i8_fp32_m64;
+    id<MTLComputePipelineState> pso_q8_gemm_nax_i8_fp32_m32;
+    // NVFP4 Routed MoE
+    id<MTLComputePipelineState> pso_moe_decode_w13_nvfp4;
+    id<MTLComputePipelineState> pso_moe_decode_w2_nvfp4;
+    id<MTLComputePipelineState> pso_moe_grouped_w13_nvfp4_b[4]; // max_b in {4, 5, 6, 8}
+    id<MTLComputePipelineState> pso_moe_grouped_w2_nvfp4_b[4];  // max_b in {4, 5, 6, 8}
+    id<MTLComputePipelineState> pso_moe_bin_tokens_quad_nvfp4;
+    id<MTLComputePipelineState> pso_moe_gather_x_i8_k128;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_nvfp4_fp16_m16;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_nvfp4_fp16_m64;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_nvfp4_fp16_m128;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_nvfp4_fp16_m16;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_nvfp4_fp16_m64;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_nvfp4_fp16_m128;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_nvfp4_i8_fq128_m16;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_nvfp4_i8_fq128_m64;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_nvfp4_i8_fq128_m128;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_nvfp4_i8_m16;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_nvfp4_i8_m64;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_nvfp4_i8_m128;
+    // Q8_0 Routed MoE
+    id<MTLComputePipelineState> pso_moe_decode_w13_q8;
+    id<MTLComputePipelineState> pso_moe_decode_w2_q8;
+    id<MTLComputePipelineState> pso_moe_grouped_w13_q8_b[4]; // max_b in {4, 5, 6, 8}
+    id<MTLComputePipelineState> pso_moe_grouped_w2_q8_b[4];  // max_b in {4, 5, 6, 8}
+    id<MTLComputePipelineState> pso_moe_gather_x_i8_k64;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_q8_fp16_m16;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_q8_fp16_m64;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_q8_fp16_m128;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_q8_fp16_m16;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_q8_fp16_m64;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_q8_fp16_m128;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_q8_i8_fq64_m16;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_q8_i8_fq64_m64;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_q8_i8_fq64_m128;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_q8_i8_m16;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_q8_i8_m64;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_q8_i8_m128;
+    // Stage 2: Direct-Register `Reg-NAX` + `ADAPT 1x4/2x2/4x1` (`cap128` LPT, `uint4`) Q8_0 MoE + Dense + Shared + LinAB NAX
+    id<MTLComputePipelineState> pso_moe_bin_tokens_adapt128_q8;
+    id<MTLComputePipelineState> pso_moe_prefill_w13_q8_reg_nax_adapt128;
+    id<MTLComputePipelineState> pso_moe_prefill_w2_q8_reg_nax_adapt128_ctg;
+    id<MTLComputePipelineState> pso_moe_combine_f16_inv;
+    id<MTLComputePipelineState> pso_q8_gemm_reg_nax_m64;
+    id<MTLComputePipelineState> pso_q8_gemm_reg_nax_m128;
+    id<MTLComputePipelineState> pso_q8_shared_gu_silu_reg_nax_m64;
+    id<MTLComputePipelineState> pso_q8_shared_gu_silu_reg_nax_m32;
+    id<MTLComputePipelineState> pso_f16_lin_ab_nax_prefill;
+    // Stage 2 Module 3: Direct-Register `Reg-NAX` Q8_0 HC + Fused 4-Stream RMSNorm+Inject + Fused MoE_Comb+NextNorm+Inj
+    id<MTLComputePipelineState> pso_q8_hc_down_act_reg_nax_m128;
+    id<MTLComputePipelineState> pso_q8_hc_down_act_reg_nax_m64;
+    id<MTLComputePipelineState> pso_q8_hc_down_act_reg_nax_m32;
+    id<MTLComputePipelineState> pso_q8_hc_up_blend_reg_nax_m64;
+    id<MTLComputePipelineState> pso_q8_hc_up_blend_reg_nax_m32;
+    id<MTLComputePipelineState> pso_grouped_rmsnorm_inj_prefill;
+    id<MTLComputePipelineState> pso_hc_res_add_rmsnorm_inj_prefill;
+    id<MTLComputePipelineState> pso_moe_combine_hc_res_rmsnorm_inj_f16_inv;
+    // QSA Q8_0 KV + Q8_0 Indexer + Zero-Bitmap 1M TopK + GQA=8 Split-KV
+    id<MTLComputePipelineState> pso_qsa_kv_write_q8;
+    id<MTLComputePipelineState> pso_qsa_kv_write_q8_mrope;
+    id<MTLComputePipelineState> pso_qsa_idx_build_blocks_q8;
+    id<MTLComputePipelineState> pso_qsa_idx_build_blocks_q8_mrope;
+    id<MTLComputePipelineState> pso_qsa_idx_save_ring;
+    id<MTLComputePipelineState> pso_qsa_idx_score_nax_q8;
+    id<MTLComputePipelineState> pso_qsa_idx_score_decode_q8;
+    id<MTLComputePipelineState> pso_qsa_idx_topk_1m;
+    id<MTLComputePipelineState> pso_qsa_decode_split_gqa8_f16;
+    id<MTLComputePipelineState> pso_qsa_decode_split_gqa8_q8;
+    id<MTLComputePipelineState> pso_qsa_decode_split_gqa8_q8_ragged;
+    id<MTLComputePipelineState> pso_qsa_decode_reduce_ragged;
+    id<MTLComputePipelineState> pso_qsa_dense_prefill_nax_q8;
+    id<MTLComputePipelineState> pso_qsa_sparse_prefill_nax_q8;
+    id<MTLComputePipelineState> pso_qsa_sparse_prefill_nax_q8_gqa8;
+    // Vectorized 2-Tile float4 DeltaNet & Ragged Swarm
+    id<MTLComputePipelineState> pso_deltanet_conv1d_ragged;
+    id<MTLComputePipelineState> pso_deltanet_rec_2tile_f4;
+    id<MTLComputePipelineState> pso_deltanet_rec_2tile_f4_slots;
+    id<MTLComputePipelineState> pso_deltanet_rec_2tile_f4_ragged;
+    id<MTLComputePipelineState> pso_deltanet_wy_qk_ragged;
+    id<MTLComputePipelineState> pso_deltanet_wy_prep_hv_ragged;
+    id<MTLComputePipelineState> pso_deltanet_wy_recur_ragged;
+    // Fused Batched HC & Q8_0 LM Head + 2-Stage Bitplane-Head
+    id<MTLComputePipelineState> pso_hc_res_add_rmsnorm_2d;
+    id<MTLComputePipelineState> pso_q8_hc_up_blend_2d;
+    id<MTLComputePipelineState> pso_q8_lm_head_gemv_batch;
+    id<MTLComputePipelineState> pso_bp_repack_q8_to_hi4;
+    id<MTLComputePipelineState> pso_bp_prep_x;
+    id<MTLComputePipelineState> pso_bp_stage1_hi4;
+    id<MTLComputePipelineState> pso_bp_stage15_seed;
+    id<MTLComputePipelineState> pso_bp_filter_compact;
+    id<MTLComputePipelineState> pso_bp_prep_indirect;
+    id<MTLComputePipelineState> pso_bp_stage2_exact_cand;
+    id<MTLComputePipelineState> pso_bp_cand_sample_greedy;
+    id<MTLComputePipelineState> pso_bp_cand_sample_stoch_s1;
+    id<MTLComputePipelineState> pso_bp_cand_sample_stoch_s2;
+    id<MTLComputePipelineState> pso_q8_lm_head_gemv_batch8 = nil;
+    id<MTLComputePipelineState> pso_uh_prep_x              = nil;
+    id<MTLComputePipelineState> pso_uh_stage1_hi4_m[kMaxSpecBatch] = {};
+    id<MTLComputePipelineState> pso_uh_seed                = nil;
+    id<MTLComputePipelineState> pso_uh_filter              = nil;
+    id<MTLComputePipelineState> pso_uh_prep_indirect       = nil;
+    id<MTLComputePipelineState> pso_uh_stage2              = nil;
+    id<MTLComputePipelineState> pso_h256_wbar              = nil;
+    id<MTLComputePipelineState> pso_h256_wbq               = nil;
+    id<MTLComputePipelineState> pso_h256_build             = nil;
+    id<MTLComputePipelineState> pso_h256_prep              = nil;
+    id<MTLComputePipelineState> pso_h256_s1_simt_m[3]      = {};
+    id<MTLComputePipelineState> pso_h256_s1_nax            = nil;
+    // Exact Block Verification Law Export
+    id<MTLComputePipelineState> pso_bv_export_sparse_rows;
+    id<MTLComputePipelineState> pso_bv_export_full_rows;
+    // Causal DFlash2 Sidecar Kernels (`RadixArk/Qwen4-35B-A3B-Dflash2`)
+    id<MTLComputePipelineState> pso_df2_capture_tap_f16   = nil;
+    id<MTLComputePipelineState> pso_df2_taps_gather_f16   = nil;
+    id<MTLComputePipelineState> pso_df2_rmsnorm           = nil;
+    id<MTLComputePipelineState> pso_df2_ctx_kv_scatter    = nil;
+    id<MTLComputePipelineState> pso_df2_grouped_conv      = nil;
+    id<MTLComputePipelineState> pso_df2_conv_res_rmsnorm  = nil;
+    id<MTLComputePipelineState> pso_df2_q8_gemv_1r_h4_m[kMaxSpecBatch] = {};
+    id<MTLComputePipelineState> pso_df2_q8_qkv_1r_h4_m[kMaxSpecBatch]  = {};
+    id<MTLComputePipelineState> pso_df2_q8_gu_swiglu_1r_h4_m[kMaxSpecBatch] = {};
+    id<MTLComputePipelineState> pso_df2_swiglu            = nil;
+    id<MTLComputePipelineState> pso_df2_block_qk_prep     = nil;
+    id<MTLComputePipelineState> pso_df2_attn_part_sh      = nil;
+    id<MTLComputePipelineState> pso_df2_attn_merge        = nil;
+    id<MTLComputePipelineState> pso_df2_top16_part_radix  = nil;
+    id<MTLComputePipelineState> pso_df2_top64_from_parts  = nil;
+    id<MTLComputePipelineState> pso_df2_rescore_cand_q8   = nil;
+    id<MTLComputePipelineState> pso_repack_q8_to_q4a      = nil;
+    id<MTLComputePipelineState> pso_df2_top16_merge       = nil;
+    id<MTLComputePipelineState> pso_df2_select            = nil;
+
     // Bundle & Headers
     StrataQwenFlashBundle*      bundle;
     StrataQwenFlashPart0Header  hdr0;
     StrataQwenFlashPart1Header  hdr1;
     StrataQwenFlashConfig       cfg;
+    uint32_t                    format_version         = STRATA_QWEN_FLASH_FORMAT_VERSION_V1;
+    uint32_t                    kv_dtype               = STRATA_QWEN_FLASH_KV_DTYPE_F16;
+    uint32_t                    ple_mode               = STRATA_QWEN_FLASH_PLE_MODE_NVME;
+    uint32_t                    prefill_chunk_cap      = kDefaultChunkV1;
+    uint32_t                    idx_score_max_rows     = kDefaultChunkV1;
+    uint32_t                    raw_k_ring_len         = 0U; // 0 => linear max_seq_alloc (v1), 16 => circular ring (v2 Q8_0)
+    bool                        bitplane_head_enabled  = false;
+    bool                        bp_ready               = false;
+    bool                        uh_target_enabled      = false; // Unified exact candidate head on M=2..8 verify
+    bool                        h256_ready             = false; // `H256 + 4D-SignSym` 3.00-bpw index built
+    bool                        uh_env_allowed         = true;  // `STRATA_UH_HEAD=0` kill-switch
+    bool                        lm_gemv8_enabled       = true;  // 8-token/TG Q8_0 LM head GEMV for M >= 5
+    bool                        moe_fused_dn_enabled   = true;  // Fused Q8_0 MoE down + combine + HC residual (M <= 8)
+    bool                        vcap_enabled           = true;
+    bool                        bv_enabled             = true;
+    bool                        v2_kernels_ready       = false;
+    size_t                      slot_mem_bytes         = 0U;
+
+    // Hardware MTLSharedEvent Spin-Fence (~5 us wake, Phase 2 coherency invariant)
+    id<MTLSharedEvent>          mtl_shared_event       = nil;
+    uint64_t                    spin_fence_seq         = 0ULL;
+    bool                        spin_fence_disabled    = false;
+    id<MTLCommandBuffer>        prev_spin_cb           = nil;
+    id<MTLCommandBuffer>        prev_spin_first        = nil;
+    double                      ema_k0_gpu_ms          = 0.0;
+    id<MTLCommandBuffer>        prev_ver_cb            = nil;
+    id<MTLCommandBuffer>        prev_ver_first         = nil;
+    uint32_t                    prev_ver_M             = 0U;
+    uint32_t                    prev_ver_seq_pos       = 0U;
+    id<MTLCommandBuffer>        prev_draft_cb          = nil;
+    uint32_t                    prev_draft_B           = 0U;
+    uint32_t                    prev_draft_steps       = 0U; // block_len (DFlash2) or max_k (sequential MTP)
+    bool                        prev_draft_is_batch    = false;
+    bool                        prev_draft_is_df2      = false;
+    id<MTLCommandBuffer>        prev_batch_ver_cb      = nil;
+    uint32_t                    prev_batch_ver_M       = 0U;
+    uint32_t                    prev_batch_ver_seq_pos = 0U;
+
+    // Stage 3: Native Metal 4 (`MTL4CommandQueue` + `MTL4ArgumentTable` + 4-Slot Ring + 2-CB Early Split)
+    bool                        mtl4_ready             = false;
+    bool                        mtl4_enabled           = true;
+    bool                        mtl4_split_2cb         = true;
+    bool                        mtl4_split_active      = false;
+    bool                        mtl4_in_flight         = false;
+    uint32_t                    mtl4_cb_slot           = 0U;
+    uint64_t                    mtl4_last_seq          = 0ULL;
+    uint64_t                    mtl4_pending_fix_seq   = 0ULL;
+    uint64_t                    mtl4_slot_seq[4]       = {0ULL, 0ULL, 0ULL, 0ULL};
+    id                          mtl4_queue             = nil;
+    id                          mtl4_alloc[4]          = {nil, nil, nil, nil}; // [0:ver0, 1:ver1, 2:fix, 3:hold]
+    id                          mtl4_cb[4]             = {nil, nil, nil, nil};
+    id                          mtl4_arg               = nil;
+    id                          mtl4_adapter           = nil;
+    id<MTLBuffer>               b_mtl4_bump            = nil;
+    bool                        zero_copy_rec_enabled  = true;
+    bool                        mtl4_conc_enabled      = true;
+    bool                        fast_hc_dec_enabled    = true;
+    bool                        fast_q8_gemv_enabled   = true;
+    bool                        df2_h256_head_enabled  = true;
+    bool                        df2_fuse_enabled       = true;
+    int                         df2_q4_repack_mode     = 0;     // 0=off(Q8), 1=MLP Q4_A, 2=All-7 Q4_A (A/B evaluated)
+    bool                        df2_q4_mlp_ready       = false;
+    bool                        df2_q4_attn_ready      = false;
+    id<MTLBuffer>               b_df2_q4               = nil;
+    StrataQwenFlashQuantMatrix  df2_q4_q[STRATA_DFLASH2_MAX_LAYERS]    = {};
+    StrataQwenFlashQuantMatrix  df2_q4_k[STRATA_DFLASH2_MAX_LAYERS]    = {};
+    StrataQwenFlashQuantMatrix  df2_q4_v[STRATA_DFLASH2_MAX_LAYERS]    = {};
+    StrataQwenFlashQuantMatrix  df2_q4_o[STRATA_DFLASH2_MAX_LAYERS]    = {};
+    StrataQwenFlashQuantMatrix  df2_q4_gate[STRATA_DFLASH2_MAX_LAYERS] = {};
+    StrataQwenFlashQuantMatrix  df2_q4_up[STRATA_DFLASH2_MAX_LAYERS]   = {};
+    StrataQwenFlashQuantMatrix  df2_q4_down[STRATA_DFLASH2_MAX_LAYERS] = {};
+    bool                        sam_enabled            = true;
+    uint32_t                    sam_min_len            = 8U;
+    // Non-blocking hardware GPU timing boxes for VCAP & ema_k0_gpu_ms under MTL4
+    std::shared_ptr<SqfMtl4TimingBox> mtl4_cb0_box;
+    std::shared_ptr<SqfMtl4TimingBox> mtl4_prev_hold_box;
+    uint32_t                    mtl4_prev_hold_B       = 0U;
+    uint32_t                    mtl4_prev_hold_blk     = 0U;
+    bool                        mtl4_prev_hold_batch   = false;
+    std::shared_ptr<SqfMtl4TimingBox> mtl4_prev_ver_box0;
+    std::shared_ptr<SqfMtl4TimingBox> mtl4_prev_ver_box1;
+    uint32_t                    mtl4_prev_ver_M        = 0U;
+    uint32_t                    mtl4_prev_ver_pos      = 0U;
+    bool                        mtl4_prev_ver_batch    = false;
+    bool                        mtl4_prev_ver_k0_ema   = false;
+
+    // Dual-Mode Zero-Copy GPU-Resident UMA PLE
+    id<MTLBuffer>               b_ple_table            = nil;
+    id<MTLBuffer>               b_ple_meta             = nil;
+    SqfPleGpuMeta               ple_gpu_meta{};
+    uint64_t                    ple_uma_mapped_bytes   = 0ULL;
+    bool                        ple_uma_owned          = false;
+    int                         ple_uma_fd             = -1;
+    void*                       ple_uma_mmap           = nullptr;
+    size_t                      ple_uma_mmap_bytes     = 0U;
+    id<MTLBuffer>               b_ple_prev             = nil; // Shared [2] uint32_t on bound slot
+    id<MTLBuffer>               b_ple_prev_snaps       = nil; // Shared [kMaxSpecSnapSlots * 2] uint32_t on bound slot
+
+    // Shared-Cost Context-Bucketed VCAP Depth Controllers (4 persistent context buckets + after_full + stale-plausible probes)
+    StrataDFlash2VcapCtxBank    vcap_solo_bank{};
+    StrataDFlash2VcapCtxBank    vcap_batch_bank{};
+
+    // Causal DFlash2 Speculative Sidecar (`RadixArk/Qwen4-35B-A3B-Dflash2`, zero-copy UMA)
+    StrataDFlash2Sidecar        dflash2_sidecar{};
+    bool                        dflash2_enabled        = false;
+    bool                        df2_capture_active     = false;
+    id<MTLBuffer>               b_dflash2              = nil;
+    uint64_t                    dflash2_mapped_bytes   = 0ULL;
+    uint32_t                    dflash2_capture_layers[STRATA_DFLASH2_MAX_TAPS] = {};
+    id<MTLBuffer>               b_df2_inv_freq         = nil;
+    id<MTLBuffer>               b_df2_taps_chunk       = nil; // Private [prefill_chunk_cap, num_taps * D] half
+    id<MTLBuffer>               b_df2_taps_f16         = nil; // Private [256, num_taps * D] half
+    id<MTLBuffer>               b_df2_c1_f32           = nil; // Private [256, D] float
+    id<MTLBuffer>               b_df2_ctx_f16          = nil; // Private [256, D] half
+    id<MTLBuffer>               b_df2_x_f32            = nil; // Private [128, D] float
+    id<MTLBuffer>               b_df2_h_f16            = nil; // Private [128, D] half
+    id<MTLBuffer>               b_df2_h_f32            = nil; // Private [128, D] float
+    id<MTLBuffer>               b_df2_hconv_f16        = nil; // Private [128, D] half
+    id<MTLBuffer>               b_df2_dyn_f32          = nil; // Private [128, 4 * (D / 16)] float
+    id<MTLBuffer>               b_df2_q_raw            = nil; // Private [128, n_q * 128] float
+    id<MTLBuffer>               b_df2_k_raw            = nil; // Private [256, n_kv * 128] float
+    id<MTLBuffer>               b_df2_v_raw            = nil; // Private [256, n_kv * 128] float
+    id<MTLBuffer>               b_df2_q_f32            = nil; // Private [128, n_q * 128] float
+    id<MTLBuffer>               b_df2_kb_f16           = nil; // Private [128, n_kv * 128] half
+    id<MTLBuffer>               b_df2_vb_f16           = nil; // Private [128, n_kv * 128] half
+    id<MTLBuffer>               b_df2_part_m           = nil; // Private [kSqfDf2AttnPartRows, n_q] float
+    id<MTLBuffer>               b_df2_part_l           = nil; // Private [kSqfDf2AttnPartRows, n_q] float
+    id<MTLBuffer>               b_df2_part_o           = nil; // Private [kSqfDf2AttnPartRows, n_q, 128] float
+    id<MTLBuffer>               b_df2_att_f16          = nil; // Private [128, n_q * 128] half
+    id<MTLBuffer>               b_df2_proj_f32         = nil; // Private [128, D] float
+    id<MTLBuffer>               b_df2_gate_f32         = nil; // Private [128, I] float
+    id<MTLBuffer>               b_df2_up_f32           = nil; // Private [128, I] float
+    id<MTLBuffer>               b_df2_act_f16          = nil; // Private [128, I] half
+    id<MTLBuffer>               b_df2_sel_g            = nil; // Private [128, 256] float
+    id<MTLBuffer>               b_df2_draft_logits     = nil; // Private [max(112*32768, 8*V)] float
+    id<MTLBuffer>               b_df2_top16_pv         = nil; // Private [112, 64, 16] float
+    id<MTLBuffer>               b_df2_top16_pi         = nil; // Private [112, 64, 16] uint32
+    id<MTLBuffer>               b_df2_cand             = nil; // Private [112, 32] uint32
+    id<MTLBuffer>               b_df2_tok_ids          = nil; // Shared  [128] uint32
+    id<MTLBuffer>               b_df2_ingest_meta      = nil; // Shared  [256] SqfDf2IngestMetaHost
+    id<MTLBuffer>               b_df2_hold_streams     = nil; // Shared  [16] SqfDf2HoldStreamMetaHost
+    id<MTLBuffer>               b_df2_draft_keys       = nil; // Shared  [16] SqfDf2DraftKeyHost
+    id<MTLBuffer>               b_df2_walk             = nil; // Shared  [16] SqfDf2WalkOutHost
 
     // Sequence &PLE/MTP Tracking
     uint32_t                    max_seq_len;
@@ -785,6 +1783,11 @@ struct StrataQwenFlashGpuEngine {
     uint32_t                    max_blocks_alloc;
     uint32_t                    seq_pos;
     uint32_t                    mtp_seq_pos;
+    int32_t                     rope_delta            = 0;
+    uint32_t                    tail_blk_idx          = 0xFFFFFFFFU;
+    uint32_t                    tail_blk_pos3d[3]     = {0U, 0U, 0U};
+    uint32_t                    mtp_tail_blk_idx      = 0xFFFFFFFFU;
+    uint32_t                    mtp_tail_blk_pos3d[3] = {0U, 0U, 0U};
     uint32_t                    ple_prev_tokens[2];
     uint64_t                    sample_step;
     bool                        spec_tree_enabled;
@@ -817,22 +1820,119 @@ struct StrataQwenFlashGpuEngine {
     id<MTLBuffer>               b_part0;
     id<MTLBuffer>               b_part1;
 
-    // Persistent States (DeltaNet + PLE + 12-Layer & 1-MTP KV + QSA Indexer + MTP HC)
+    // Compact No-Refusal Sidecar (`qwen4_norefusal.strata`: v1 weight overlay OR v2 runtime steer) + Tap Buffers
+    id<MTLBuffer>               b_alt_out = nil;
+    uint64_t                    alt_out_bytes = 0ULL;
+    uint64_t                    alt_attn_mask = 0ULL;
+    uint64_t                    alt_shared_mask = 0ULL;
+    StrataQwenFlashQuantMatrix  alt_attn_qmat[STRATA_QWEN_FLASH_MAX_LAYERS]{};
+    StrataQwenFlashTensorSlice  alt_shared_slice[STRATA_QWEN_FLASH_MAX_LAYERS]{};
+    bool                        alt_steer_loaded = false;
+    uint32_t                    alt_steer_rank = 0U;
+    uint32_t                    alt_steer_mode = 0U;
+    uint32_t                    alt_steer_hook_flags = 0U;
+    uint64_t                    alt_steer_pre_mask = 0ULL;
+    uint64_t                    alt_steer_post_mask = 0ULL;
+    uint64_t                    alt_steer_pre_basis_off = 0ULL;
+    uint64_t                    alt_steer_pre_params_off = 0ULL;
+    uint64_t                    alt_steer_post_basis_off = 0ULL;
+    uint64_t                    alt_steer_post_params_off = 0ULL;
+    bool                        alt_out_active = false;
+    bool                        tap_capture_active = false;
+    bool                        tap_want_pre_mlp = false;
+    bool                        tap_want_post_attn_hc = false;
+    bool                        tap_want_post_hc = false;
+    uint32_t                    tap_tok_idx = 0U;
+    id<MTLBuffer>               b_tap_pre_mlp = nil;
+    id<MTLBuffer>               b_tap_post_attn_hc = nil;
+    id<MTLBuffer>               b_tap_post_hc = nil;
+
+    // Persistent States (DeltaNet + PLE + QSA KV + QSA Indexer + MTP HC)
     id<MTLBuffer>               b_conv_state;
     id<MTLBuffer>               b_rec_state;
     id<MTLBuffer>               b_ple_conv_state;
     id<MTLBuffer>               b_k_cache;
     id<MTLBuffer>               b_v_cache;
+    id<MTLBuffer>               b_k_scales             = nil; // Q8_0 per-head KV scales `[full_slots, n_kv, max_seq_alloc]` half
+    id<MTLBuffer>               b_v_scales             = nil;
     id<MTLBuffer>               b_idx_raw_k;
     id<MTLBuffer>               b_idx_block_k;
+    id<MTLBuffer>               b_idx_block_k_scales   = nil; // Q8_0 indexer block_k scales `[full_slots, max_blocks_alloc]` half
     id<MTLBuffer>               b_mtp_hc_prev;
+    uint64_t                    kv_scale_layer_stride      = 0ULL;
+    uint64_t                    idx_blk_scale_layer_stride = 0ULL;
+
+    // v2 Scratch: 16-tok raw_k chunk buffer, UMA PLE prev_out tmp, 1-pass INT8 quant & NVFP4 MoE INT8 scratch
+    id<MTLBuffer>               b_idx_raw_k_chunk      = nil; // Private [prefill_chunk_cap, idx_hd] half
+    id<MTLBuffer>               b_idx_blk_branch_b_sc  = nil; // Private 256B half scale for Q8 branch_b
+    id<MTLBuffer>               b_ple_prev_tmp         = nil; // Shared [kMaxSwarmBatch * 2] uint32_t (non-aliasing prev_out!)
+    id<MTLBuffer>               b_ple_snap_idx_tmp     = nil; // Shared [kMaxSwarmBatch] uint32_t for sqf_ple_prev_rollback
+    id<MTLBuffer>               b_x_i8                 = nil; // Private [prefill_chunk_cap * max(D, hc_dim, o_in)] int8
+    id<MTLBuffer>               b_x_sc                 = nil; // Private [prefill_chunk_cap * max_k/64] float
+    id<MTLBuffer>               b_x_sum_f16            = nil; // Private [prefill_chunk_cap * align64(max_k/64)] half
+    id<MTLBuffer>               b_moe_x_sc             = nil; // Private [(prefill_chunk_cap * top_k + 128) * (D/128)] float
+    id<MTLBuffer>               b_moe_mid_i8           = nil; // Private [(prefill_chunk_cap * top_k + 128) * moe_dff] int8
+    id<MTLBuffer>               b_moe_mid_sc           = nil; // Private [(prefill_chunk_cap * top_k + 128) * (moe_dff/128)] float
+    // Contiguous DeltaNet rollback snapshot scratch for vectorized `sqf_deltanet_rec_2tile_f4` (allocated when needed)
+    id<MTLBuffer>               b_rec_snaps_contig     = nil; // Private [num_lin * kMaxSpecSnapSlots * rec_layer_stride] or aliased
+
+    // 2-Stage Bitplane Exact Q8_0 LM Head buffers (allocated iff lm_head is Q8_0)
+    id<MTLBuffer>               b_bp_hi4               = nil; // Private [V, D/2]
+    id<MTLBuffer>               b_bp_rnorm4            = nil; // Private [V, 4] half
+    id<MTLBuffer>               b_bp_xprep             = nil; // Private 256B float
+    id<MTLBuffer>               b_bp_ub                = nil; // Private [V] float
+    id<MTLBuffer>               b_bp_stage_v           = nil; // Private [512 * 64] float
+    id<MTLBuffer>               b_bp_stage_i           = nil; // Private [512 * 64] uint32
+    id<MTLBuffer>               b_bp_cand_ids          = nil; // Private [V] uint32
+    id<MTLBuffer>               b_bp_cand_logits       = nil; // Private [V] float
+    id<MTLBuffer>               b_bp_meta              = nil; // Shared 256B SqfBpMetaHost
+    id<MTLBuffer>               b_uh_xprep             = nil; // Private [8, 256] float
+    id<MTLBuffer>               b_uh_stage_v           = nil; // Private [8, 512] float
+    id<MTLBuffer>               b_uh_stage_i           = nil; // Private [8, 512] uint32
+    id<MTLBuffer>               b_uh_cand_ids          = nil; // Private [8, SQF_UH_MAX_CAND] uint32
+    id<MTLBuffer>               b_uh_meta              = nil; // Shared 128B SqfUhMetaHost
+    id<MTLBuffer>               b_h256_pack            = nil; // Private [V/32, D/64, 48] uint4 (3.00 b/w)
+    id<MTLBuffer>               b_h256_rowsc           = nil; // Private [V_pad32] half
+    id<MTLBuffer>               b_h256_rnorm4          = nil; // Private [V_pad32] half4
+    id<MTLBuffer>               b_h256_wbar            = nil; // Private [D] float
+    id<MTLBuffer>               b_h256_wbq             = nil; // Private [8] float (4 quarter norms + total)
+    id<MTLBuffer>               b_h256_xh              = nil; // Private [2 sets][8, D] half rotated x
+
+    // Exact BV & Swarm Continuous Batching workspaces (small shared always + lazy large logits for B > 8)
+    id<MTLBuffer>               b_bv_laws              = nil; // Shared [kMaxSwarmSpecRows * STRATA_DFLASH2_BV_LAW_WORDS] u32
+    id<MTLBuffer>               b_bv_full_reqs         = nil; // Shared [kMaxSwarmSpecRows] SqfBvFullRowReq
+    id<MTLBuffer>               b_bv_row_params        = nil; // Shared [kMaxSwarmSpecRows] float4
+    id<MTLBuffer>               b_ragged_descs         = nil; // Shared [4096] SqfRaggedTokenDesc
+    id<MTLBuffer>               b_qsa_ragged_slots     = nil; // Shared [kMaxSwarmBatch] SqfQsaRaggedSlotHost
+    id<MTLBuffer>               b_qsa_ragged_tiles     = nil; // Shared [512] SqfQsaRaggedTileHost
+    id<MTLBuffer>               b_idx_ragged_slots     = nil; // Shared [kMaxSwarmBatch] SqfIdxRaggedSlotHost
+    id<MTLBuffer>               b_delta_ragged_slots   = nil; // Shared [kMaxSwarmBatch] SqfDeltaRaggedSlotHost
+    id<MTLBuffer>               b_delta_chunk_map      = nil; // Shared [256] uint32_t[2]
+    id<MTLBuffer>               b_ple_ragged_slots     = nil; // Shared [kMaxSwarmBatch] SqfPleRaggedSlotHost
+    id<MTLBuffer>               b_batch_ple_prev       = nil; // Shared [kMaxSwarmBatch * 2] uint32_t
+    id<MTLBuffer>               b_batch_ple_prev_snaps = nil; // Shared [kMaxSwarmSpecBatch * 8 * 2] uint32_t
+    id<MTLBuffer>               b_batch_next_tokens    = nil; // Shared [kMaxSwarmBatch] uint32_t
+    // 3D Interleaved M-RoPE + Vision Embedding Splice Staging Buffers
+    id<MTLBuffer>               b_pos_ids_3d           = nil; // Shared [kMaxPrefillChunk + 4] uint4 (T, H, W, 0)
+    id<MTLBuffer>               b_blk_pos_ids_3d       = nil; // Shared [2 * (kMaxPrefillChunk + 8)] uint4
+    id<MTLBuffer>               b_vis_emb_stage        = nil; // Lazy shared [vis_stage_cap, D] float
+    uint32_t                    vis_stage_cap          = 0U;
+    id<MTLBuffer>               b_batch_logits         = nil; // Lazy shared [batch_ws_cap, V] float
+    id<MTLBuffer>               b_batch_sample_v       = nil; // Lazy private [batch_ws_cap, 64, 64] float
+    id<MTLBuffer>               b_batch_sample_i       = nil; // Lazy private [batch_ws_cap, 64, 64] uint32
+    id<MTLBuffer>               b_batch_sample_lse     = nil; // Lazy private [batch_ws_cap, 64] float
+    uint32_t                    batch_ws_cap           = 0U;
+    id<MTLBuffer>               b_batch_conv_snaps     = nil; // Lazy private [num_lin, batch_snaps_cap, 3, conv_dim] half
+    id<MTLBuffer>               b_batch_rec_snaps      = nil; // Lazy private [num_lin, batch_snaps_cap, n_v, 128, 128] float
+    id<MTLBuffer>               b_batch_ple_snaps      = nil; // Lazy private [batch_snaps_cap, ple_slen, hc_dim] float
+    id<MTLBuffer>               b_batch_mtp_hc         = nil; // Lazy private [kMaxSwarmSpecBatch, hc_dim] float
+    uint32_t                    batch_snaps_cap        = 0U;
 
     // Speculative Rollback Zero-Copy Ring Snapshot Slots (`kMaxSpecSnapSlots = 6` boundary states)
-    // Each slot carries its own `MTLResidencySet` so O(1) pointer swaps work safely across ALL context slots!
+    // All ring & per-slot state/KV allocations live in the single shared `slots_residency_set` so O(1) swaps work safely up to `--max-batch 64`!
     id<MTLBuffer>               b_rec_slots[kMaxSpecSnapSlots];
     id<MTLBuffer>               b_conv_slots[kMaxSpecSnapSlots];
     id<MTLBuffer>               b_ple_conv_slots[kMaxSpecSnapSlots];
-    id<MTLResidencySet>         ring_rec_rsets[kMaxSpecSnapSlots];
 
     // Private GPU Scratch Activations (`kMaxPrefillChunk = 256`, `0` runtime allocations!)
     id<MTLBuffer>               b_hc;
@@ -914,7 +2014,10 @@ struct StrataQwenFlashGpuEngine {
     uint32_t                    pen_window_start  = 0U;
     uint32_t                    pen_window_end    = 0U;
 
-    // ---- Step 4: O(1) Context-Slot Binding (Tier 1) + Global-pos Paged QSA KV (Tier 2) ----
+    // ---- Step 4: O(1) Context-Slot Binding (Tier 1) + Global-pos Paged QSA KV (Tier 2) + Apple Silicon MFlashKV ----
+    StrataMFlashKvPool*         mflashkv_pool     = nullptr;
+    StrataMFlashSessionVault*   mflashkv_vault    = nullptr;
+    bool                        mflashkv_enabled  = false;
     StrataQwenFlashContextSlot* default_slot      = nullptr; // Wraps the engine-created linear KV/state buffers
     StrataQwenFlashContextSlot* bound_slot        = nullptr; // Never NULL after create
     id<MTLBuffer>               b_block_loc;                  // Bound slot block table (4 KiB dummy when unpaged)
@@ -939,6 +2042,11 @@ struct StrataQwenFlashGpuEngine {
     bool                        ngram_draft_enabled    = true;
     // Upgrade 5-Rec Controls & Telemetry (`MTLBinaryArchive` cache, 32K SLC FR-Spec, 3-State SpecCtl, INT8 Prefill)
     bool                        int8_prefill_enabled   = false;
+    bool                        q8_moe_regnax_enabled  = true;
+    bool                        q8_moe_regnax_i8       = true;
+    bool                        q8_dense_regnax_enabled = true;
+    bool                        fused_hc_prefill_enabled = true;
+    bool                        q8_hc_regnax_enabled     = false;
     bool                        adaptive_k_enabled     = true;
     bool                        frspec_enabled         = true;
     bool                        frspec_widened         = false;
@@ -954,6 +2062,7 @@ struct StrataQwenFlashGpuEngine {
     uint32_t                    prof_decode_step_cnt   = 0U;
     uint32_t                    prof_prefill_chunk_cnt = 0U;
     double                      prof_ms[12]            = {};
+    bool                        last_ver_used_2tile_f4 = false;
 };
 
 /* ============================================================================
@@ -1062,27 +2171,67 @@ struct StrataQwenFlashContextSlot {
     id<MTLBuffer>       b_conv_state;
     id<MTLBuffer>       b_rec_state;
     id<MTLBuffer>       b_ple_conv_state;
-    id<MTLResidencySet> rec_rset;       // Paired residency set for `{b_conv_state, b_rec_state, b_ple_conv_state}` (travels on O(1) swap!)
     id<MTLBuffer>       b_k_cache;
     id<MTLBuffer>       b_v_cache;
+    id<MTLBuffer>       b_k_scales          = nil; // Q8_0 KV per-head scales `[n_layers, n_kv, kv_stride]` half
+    id<MTLBuffer>       b_v_scales          = nil;
     id<MTLBuffer>       b_mtp_k_cache;  // Optional unpaged 1-layer MTP KV cache in paged mode (0 CB splits in cb_draft + unlocks MTP KV-Sync!)
     id<MTLBuffer>       b_mtp_v_cache;
+    id<MTLBuffer>       b_mtp_k_scales      = nil;
+    id<MTLBuffer>       b_mtp_v_scales      = nil;
     id<MTLBuffer>       b_idx_raw_k;
     id<MTLBuffer>       b_idx_block_k;
+    id<MTLBuffer>       b_idx_block_k_scales= nil; // Q8_0 indexer block_k scales `[n_layers, max_blocks]` half
     id<MTLBuffer>       b_mtp_hc_prev;
     id<MTLBuffer>       b_block_loc;
-    id<MTLResidencySet> rset;
+    id<MTLBuffer>       b_ple_prev          = nil; // Shared [2] uint32_t `{prev2, prev1}` for GPU UMA PLE
+    id<MTLBuffer>       b_ple_prev_snaps    = nil; // Shared [8 * 2] uint32_t for speculative rollback
 
-    uint32_t seq_pos            = 0U;
-    uint32_t mtp_seq_pos        = 0U;
-    uint32_t ple_prev_tokens[2] = {0U, 0U};
+    uint32_t kv_dtype              = STRATA_QWEN_FLASH_KV_DTYPE_F16;
+    uint32_t seq_pos               = 0U;
+    uint32_t mtp_seq_pos           = 0U;
+    int32_t  rope_delta            = 0;
+    uint32_t tail_blk_idx          = 0xFFFFFFFFU;
+    uint32_t tail_blk_pos3d[3]     = {0U, 0U, 0U};
+    uint32_t mtp_tail_blk_idx      = 0xFFFFFFFFU;
+    uint32_t mtp_tail_blk_pos3d[3] = {0U, 0U, 0U};
+    uint32_t ple_prev_tokens[2]    = {0U, 0U};
     uint64_t sample_step        = 0ULL;
+    bool     mtp_synced         = false;
 
-    uint32_t kv_stride_tokens = 0U;
-    uint64_t kv_layer_stride  = 0ULL;
+    // Per-slot completion penalty history & VCAP/BV nonces for independent Swarm streams
+    std::vector<uint32_t> pen_hist;
+    id<MTLBuffer>         b_pen_ids         = nil; // Lazy shared [V] uint32_t (Swarm per-stream penalties)
+    id<MTLBuffer>         b_pen_counts      = nil; // Lazy shared [V] uint16_t
+    std::vector<uint32_t> pen_pos;
+    uint32_t              pen_num_ids       = 0U;
+    uint32_t              pen_window_start  = 0U;
+    uint32_t              pen_window_end    = 0U;
+    double                mtp_accept_ema    = 0.72;
+    double                mtp_depth_ema[STRATA_DFLASH2_MAX_DRAFT_K] = {0.80, 0.56, 0.34, 0.20, 0.14, 0.10, 0.08};
+    uint64_t              bv_hold_nonce     = 0ULL;
+    uint64_t              bv_verify_nonce   = 0ULL;
+    uint32_t              vcap_skip_cd      = 0U;
+    uint32_t              vcap_skip_backoff = 4U;
+    double                vcap_gain_ema     = 1.35;
+    StrataDFlash2SlotAccept vcap_accept{};
+
+    // Per-slot Causal DFlash2 SWA-2048 Context KV Ring (`10.0 MiB` FP16 when `eng->dflash2_enabled`)
+    id<MTLBuffer>         b_df2_kv_ring     = nil;
+    uint64_t              df2_ring_bytes    = 0ULL;
+    uint32_t              df2_from_pos      = 0U;
+    uint32_t              df2_end_pos       = 0U;
+    uint64_t              df2_hold_nonce    = 0ULL;
+    uint64_t              df2_verify_nonce  = 0ULL;
+
+    uint32_t kv_stride_tokens       = 0U;
+    uint64_t kv_layer_stride        = 0ULL;
+    uint64_t kv_scale_layer_stride  = 0ULL;
 
     bool     paged        = false;
+    bool     mflashkv     = false;
     bool     mtp_unpaged  = false;
+    StrataMFlashKvSlot* mf_slot = nullptr;
     uint32_t pool_blocks  = 0U;
     uint32_t pool_tokens  = 0U;
     uint32_t n_layers     = 0U; // Total full slots (main + MTP)
@@ -1115,6 +2264,216 @@ struct StrataQwenFlashContextSlot {
     std::vector<uint32_t>          ngram_hist;
     std::vector<uint32_t>          ngram_ht;
     uint32_t                       ngram_cooldown     = 0U;
+    /* Stage 3: Super-L2 O(1) Incremental Suffix Automaton (`<= 2.5 MiB`, 262K vocab support) */
+    struct SamState {
+        int32_t  link      = -1;
+        int32_t  len       = 0;
+        uint32_t last_pos  = 0xFFFFFFFFU;
+        uint32_t prev_pos  = 0xFFFFFFFFU;
+        uint32_t head_edge = 0xFFFFFFFFU;
+        uint32_t occ       = 0U;
+    };
+    struct SamEdge {
+        uint32_t tok;
+        uint32_t to;
+        uint32_t next_edge;
+    };
+    struct SamMatch {
+        uint32_t match_len = 0U;
+        uint32_t end_pos   = 0xFFFFFFFFU;
+        uint32_t avail     = 0U;
+        uint32_t occ       = 0U;
+    };
+    struct SamAutomaton {
+        static constexpr uint32_t kMaxTokens = 16384U;
+        static constexpr uint32_t kMaxStates = 32766U;
+        static constexpr uint32_t kMaxTokId  = (1U << 18U); // 262,144 > 248,320 Qwen4 vocab
+        uint32_t              base_offset = 0U;
+        uint32_t              last_state  = 0U;
+        uint32_t              num_toks    = 0U;
+        uint32_t              ht_mask     = 0U;
+        uint32_t              ht_count    = 0U;
+        std::vector<SamState> states;
+        std::vector<SamEdge>  edges;
+        std::vector<uint64_t> edge_ht;
+
+        static inline uint32_t hash_key(uint32_t st, uint32_t tok) {
+            uint64_t h = (static_cast<uint64_t>(st) * 0x9E3779B97F4A7C15ULL) ^
+                         (static_cast<uint64_t>(tok) * 0xBF58476D1CE4E5B9ULL);
+            h ^= (h >> 33ULL);
+            h *= 0xFF51AFD7ED558CCDULL;
+            return static_cast<uint32_t>(h >> 32ULL);
+        }
+        inline void clear() {
+            base_offset = 0U; last_state = 0U; num_toks = 0U; ht_mask = 0U; ht_count = 0U;
+            states.clear(); edges.clear(); edge_ht.clear();
+        }
+        inline void ensure_init() {
+            if (!states.empty()) return;
+            states.reserve(2048U);
+            edges.reserve(3072U);
+            states.push_back(SamState{-1, 0, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0U});
+            edge_ht.assign(2048U, 0ULL);
+            ht_mask = 2047U; ht_count = 0U; last_state = 0U;
+        }
+        inline void rehash(uint32_t new_cap) {
+            std::vector<uint64_t> nht(new_cap, 0ULL);
+            const uint32_t nmask = new_cap - 1U;
+            for (uint64_t e : edge_ht) {
+                if (e == 0ULL) continue;
+                const uint32_t st  = static_cast<uint32_t>(e >> 33ULL);
+                const uint32_t tok = static_cast<uint32_t>((e >> 15ULL) & 0x3FFFFULL);
+                uint32_t idx = hash_key(st, tok) & nmask;
+                while (nht[idx] != 0ULL) idx = (idx + 1U) & nmask;
+                nht[idx] = e;
+            }
+            edge_ht.swap(nht);
+            ht_mask = nmask;
+        }
+        inline uint32_t find_edge(uint32_t st, uint32_t tok) const {
+            if (edge_ht.empty() || tok >= kMaxTokId) return 0U;
+            const uint64_t key = (static_cast<uint64_t>(st) << 33ULL) | (static_cast<uint64_t>(tok) << 15ULL);
+            uint32_t idx = hash_key(st, tok) & ht_mask;
+            for (;;) {
+                const uint64_t e = edge_ht[idx];
+                if (e == 0ULL) return 0U;
+                if ((e & ~0x7FFFULL) == key) return static_cast<uint32_t>(e & 0x7FFFULL);
+                idx = (idx + 1U) & ht_mask;
+            }
+        }
+        inline void set_edge(uint32_t st, uint32_t tok, uint32_t to, bool update_existing_list) {
+            if (tok >= kMaxTokId || st >= kMaxStates || to == 0U || to >= kMaxStates) return;
+            if ((ht_count + 1U) * 2U >= static_cast<uint32_t>(edge_ht.size()) && edge_ht.size() < 131072U) {
+                rehash(static_cast<uint32_t>(edge_ht.size()) * 2U);
+            }
+            const uint64_t key = (static_cast<uint64_t>(st) << 33ULL) | (static_cast<uint64_t>(tok) << 15ULL);
+            uint32_t idx = hash_key(st, tok) & ht_mask;
+            for (;;) {
+                const uint64_t e = edge_ht[idx];
+                if (e == 0ULL) {
+                    edge_ht[idx] = key | static_cast<uint64_t>(to);
+                    ++ht_count;
+                    const uint32_t ei = static_cast<uint32_t>(edges.size());
+                    edges.push_back(SamEdge{tok, to, states[st].head_edge});
+                    states[st].head_edge = ei;
+                    return;
+                }
+                if ((e & ~0x7FFFULL) == key) {
+                    edge_ht[idx] = key | static_cast<uint64_t>(to);
+                    if (update_existing_list) {
+                        for (uint32_t ei = states[st].head_edge; ei != 0xFFFFFFFFU; ei = edges[ei].next_edge) {
+                            if (edges[ei].tok == tok) { edges[ei].to = to; break; }
+                        }
+                    }
+                    return;
+                }
+                idx = (idx + 1U) & ht_mask;
+            }
+        }
+        inline void extend_raw(uint32_t tok, uint32_t global_pos) {
+            ensure_init();
+            if (tok >= kMaxTokId) { last_state = 0U; ++num_toks; return; }
+            const uint32_t cur = static_cast<uint32_t>(states.size());
+            states.push_back(SamState{0, states[last_state].len + 1, global_pos, 0xFFFFFFFFU, 0xFFFFFFFFU, 1U});
+            int32_t p = static_cast<int32_t>(last_state);
+            while (p != -1 && find_edge(static_cast<uint32_t>(p), tok) == 0U) {
+                set_edge(static_cast<uint32_t>(p), tok, cur, false);
+                p = states[static_cast<uint32_t>(p)].link;
+            }
+            if (p == -1) {
+                states[cur].link = 0;
+            } else {
+                const uint32_t q = find_edge(static_cast<uint32_t>(p), tok);
+                if (states[static_cast<uint32_t>(p)].len + 1 == states[q].len) {
+                    states[cur].link = static_cast<int32_t>(q);
+                } else {
+                    const uint32_t clone = static_cast<uint32_t>(states.size());
+                    const SamState q_copy = states[q];
+                    states.push_back(SamState{
+                        q_copy.link, states[static_cast<uint32_t>(p)].len + 1,
+                        q_copy.last_pos, q_copy.prev_pos, 0xFFFFFFFFU, q_copy.occ
+                    });
+                    for (uint32_t ei = q_copy.head_edge; ei != 0xFFFFFFFFU; ei = edges[ei].next_edge) {
+                        const SamEdge ev = edges[ei];
+                        set_edge(clone, ev.tok, ev.to, false);
+                    }
+                    while (p != -1 && find_edge(static_cast<uint32_t>(p), tok) == q) {
+                        set_edge(static_cast<uint32_t>(p), tok, clone, true);
+                        p = states[static_cast<uint32_t>(p)].link;
+                    }
+                    states[q].link   = static_cast<int32_t>(clone);
+                    states[cur].link = static_cast<int32_t>(clone);
+                }
+            }
+            last_state = cur;
+            ++num_toks;
+            int32_t v = states[cur].link;
+            for (uint32_t hops = 0U; v > 0 && hops < 32U; ++hops) {
+                SamState& sv = states[static_cast<uint32_t>(v)];
+                if (sv.last_pos != global_pos) {
+                    sv.prev_pos = sv.last_pos;
+                    sv.last_pos = global_pos;
+                    sv.occ     += 1U;
+                }
+                v = sv.link;
+            }
+        }
+        inline void rebuild_tail(const uint32_t* hist, uint32_t hist_len, uint32_t keep_max) {
+            clear();
+            if (!hist || hist_len == 0U) return;
+            const uint32_t start = (hist_len > keep_max) ? (hist_len - keep_max) : 0U;
+            base_offset = start;
+            ensure_init();
+            for (uint32_t i = start; i < hist_len; ++i) extend_raw(hist[i], i);
+        }
+        inline void extend_checked(const uint32_t* hist, uint32_t global_pos) {
+            if (num_toks >= kMaxTokens || states.size() + 2U >= kMaxStates ||
+                edges.size() + 128U >= 65536U || ht_count + 128U >= 65536U) {
+                rebuild_tail(hist, global_pos + 1U, kMaxTokens / 2U);
+                return;
+            }
+            extend_raw(hist[global_pos], global_pos);
+        }
+        inline SamMatch query_suffix(const uint32_t* hist, uint32_t sz, uint32_t pending_tok) const {
+            SamMatch out{};
+            if (!hist || sz < 3U || states.empty() || edge_ht.empty() || pending_tok >= kMaxTokId) return out;
+            const uint32_t win   = (sz > 64U) ? 64U : sz;
+            const uint32_t start = sz - win;
+            uint32_t v = 0U, l = 0U;
+            for (uint32_t i = start; i <= sz; ++i) {
+                const uint32_t ch = (i < sz) ? hist[i] : pending_tok;
+                while (v != 0U && find_edge(v, ch) == 0U) {
+                    v = static_cast<uint32_t>(states[v].link);
+                    l = static_cast<uint32_t>(states[v].len);
+                }
+                const uint32_t nxt = find_edge(v, ch);
+                if (nxt != 0U) { v = nxt; ++l; } else { v = 0U; l = 0U; }
+            }
+            uint32_t cur_v = v, cur_l = l;
+            while (cur_v > 0U && cur_l >= 3U) {
+                uint32_t ep = states[cur_v].last_pos;
+                if (ep == 0xFFFFFFFFU || ep + 1U >= sz) ep = states[cur_v].prev_pos;
+                if (ep != 0xFFFFFFFFU && ep + 1U < sz && hist[ep] == pending_tok) {
+                    const uint32_t check_n = std::min<uint32_t>(cur_l - 1U, std::min<uint32_t>(ep, sz));
+                    uint32_t real_l = 1U;
+                    while (real_l <= check_n && hist[ep - real_l] == hist[sz - real_l]) ++real_l;
+                    if (real_l >= 3U) {
+                        out.match_len = real_l;
+                        out.end_pos   = ep;
+                        out.avail     = sz - 1U - ep;
+                        out.occ       = states[cur_v].occ;
+                        return out;
+                    }
+                }
+                const int32_t lk = states[cur_v].link;
+                if (lk <= 0) break;
+                cur_v = static_cast<uint32_t>(lk);
+                cur_l = static_cast<uint32_t>(states[cur_v].len);
+            }
+            return out;
+        }
+    };
+    SamAutomaton                   sam;
 };
 
 namespace {
@@ -1136,6 +2495,7 @@ inline void sqf_ngram_reset(StrataQwenFlashContextSlot* s) {
     if (!s->ngram_ht.empty()) {
         std::fill(s->ngram_ht.begin(), s->ngram_ht.end(), 0xFFFFFFFFU);
     }
+    s->sam.clear();
     s->ngram_cooldown = 0U;
 }
 
@@ -1153,6 +2513,9 @@ inline void sqf_ngram_append(StrataQwenFlashContextSlot* s, const uint32_t* toks
         const uint32_t bucket = sqf_ngram5_hash(h[i - 4U], h[i - 3U], h[i - 2U], h[i - 1U], h[i]);
         s->ngram_ht[bucket]   = static_cast<uint32_t>(i);
     }
+    for (size_t j = base; j < end; ++j) {
+        s->sam.extend_checked(h, static_cast<uint32_t>(j));
+    }
 }
 
 inline void sqf_ngram_rewind(StrataQwenFlashContextSlot* s, uint32_t new_len) {
@@ -1169,7 +2532,32 @@ inline void sqf_ngram_rewind(StrataQwenFlashContextSlot* s, uint32_t new_len) {
             s->ngram_ht[bucket]   = static_cast<uint32_t>(i);
         }
     }
+    s->sam.rebuild_tail(s->ngram_hist.data(), static_cast<uint32_t>(s->ngram_hist.size()),
+                        StrataQwenFlashContextSlot::SamAutomaton::kMaxTokens);
     s->ngram_cooldown = 0U;
+}
+
+inline uint32_t sqf_sam_propose(
+    const StrataQwenFlashContextSlot* s,
+    uint32_t                          pending_tok,
+    uint32_t                          max_k,
+    uint32_t                          min_len,
+    uint32_t*                         out_drafts
+) {
+    if (!s || !out_drafts || max_k == 0U) return 0U;
+    const uint32_t sz = static_cast<uint32_t>(s->ngram_hist.size());
+    if (sz < 3U) return 0U;
+    const auto m = s->sam.query_suffix(s->ngram_hist.data(), sz, pending_tok);
+    if (m.match_len < std::max<uint32_t>(3U, min_len) || m.avail == 0U || m.end_pos == 0xFFFFFFFFU) return 0U;
+    if (s->ngram_cooldown > 0U && m.match_len < 10U) return 0U;
+    const uint32_t min_k = std::min<uint32_t>(max_k, 3U);
+    if (m.avail < min_k) return 0U;
+    const uint32_t eff_k = std::min<uint32_t>(max_k, m.avail);
+    const uint32_t* h = s->ngram_hist.data();
+    for (uint32_t k = 0U; k < eff_k; ++k) {
+        out_drafts[k] = h[static_cast<size_t>(m.end_pos) + 1U + k];
+    }
+    return eff_k;
 }
 
 inline uint32_t sqf_ngram_propose(
@@ -1885,6 +3273,11 @@ void sqf_paged_join_probe(StrataQwenFlashContextSlot* s) {
 void sqf_paged_reset_tables(StrataQwenFlashContextSlot* s) {
     if (!s->paged) return;
     sqf_paged_join_probe(s);
+    if (s->mflashkv && s->mf_slot) {
+        strata_mflashkv_slot_reset(s->mf_slot);
+        s->x_valid = false;
+        return;
+    }
     const uint32_t pl = s->paged_layers;
     for (uint32_t ls = 0U; ls < pl; ++ls) {
         SqfPagedLayerState& L = s->layers[ls];
@@ -1911,6 +3304,11 @@ void sqf_paged_reset_tables(StrataQwenFlashContextSlot* s) {
 void sqf_paged_on_rewind(StrataQwenFlashContextSlot* s, uint32_t seq_pos, uint32_t mtp_seq_pos) {
     if (!s->paged) return;
     sqf_paged_join_probe(s);
+    if (s->mflashkv && s->mf_slot) {
+        strata_mflashkv_slot_rewind(s->mf_slot, seq_pos);
+        s->x_valid = false;
+        return;
+    }
     SqfPagedCounters c;
     const uint32_t pl = s->paged_layers;
     for (uint32_t ls = 0U; ls < pl; ++ls) {
@@ -1950,6 +3348,10 @@ bool sqf_paged_layer_needs_sync(const StrataQwenFlashGpuEngine* eng, uint32_t ls
     if (tree_mode != 0U) return true;
     if (ls >= s->paged_layers || s->max_blocks == 0U) return true;
     if (s->probe_pending && ls < eng->cfg.num_full_attn_layers) return true;
+    if (s->mflashkv && s->mf_slot && eng->mflashkv_pool) {
+        return !strata_mflashkv_layer_fast_resident_ok(
+            eng->mflashkv_pool, &s->mf_slot, &pos_start, &M, 1U, ls);
+    }
     const SqfPagedLayerState& L = s->layers[ls];
     if (L.paged_count > 0U) return true;
     const uint32_t b0 = pos_start / comp_ratio;
@@ -1967,6 +3369,12 @@ void sqf_paged_alloc_range(StrataQwenFlashGpuEngine* eng, uint32_t ls, uint32_t 
     StrataQwenFlashContextSlot* s = eng->bound_slot;
     if (s->max_blocks == 0U) return;
     if (ls < eng->cfg.num_full_attn_layers) sqf_paged_join_probe(s);
+    if (s->mflashkv && s->mf_slot && eng->mflashkv_pool) {
+        if (strata_mflashkv_alloc_write_ranges(eng->mflashkv_pool, &s->mf_slot, &pos_start, &M, 1U, ls) != 0) {
+            eng->paged_error = true;
+        }
+        return;
+    }
     SqfPagedLayerState& L = s->layers[ls];
     const uint32_t b0 = pos_start / STRATA_QWEN_FLASH_KV_BLOCK_TOKENS;
     const uint32_t b1 = std::min<uint32_t>(s->max_blocks - 1U, (pos_start + M - 1U) / STRATA_QWEN_FLASH_KV_BLOCK_TOKENS);
@@ -2013,6 +3421,7 @@ void sqf_paged_alloc_range(StrataQwenFlashGpuEngine* eng, uint32_t ls, uint32_t 
 /* Dense NAX tiles slice 32 contiguous KV rows: valid iff every live block is identity-mapped. */
 bool sqf_paged_identity_ok(StrataQwenFlashGpuEngine* eng, uint32_t ls, uint32_t total_kv) {
     StrataQwenFlashContextSlot* s = eng->bound_slot;
+    if (s->mflashkv) return false; /* Global MFlashKV pool frames are dynamic across layers/slots -> use NAX sparse/paged kernel */
     const uint32_t nb  = (total_kv + STRATA_QWEN_FLASH_KV_BLOCK_TOKENS - 1U) / STRATA_QWEN_FLASH_KV_BLOCK_TOKENS;
     const uint32_t* loc = sqf_loc_row(s, ls);
     const uint32_t tiles_end = std::min<uint32_t>(s->pool_blocks, ((nb + 7U) / 8U) * 8U);
@@ -2023,9 +3432,36 @@ bool sqf_paged_identity_ok(StrataQwenFlashGpuEngine* eng, uint32_t ls, uint32_t 
     return true;
 }
 
+static inline id<MTLComputeCommandEncoder> sqf_mtl4_begin_slot(
+    StrataQwenFlashGpuEngine* eng,
+    uint32_t                  slot,
+    bool                      drain_m3,
+    bool                      allow_split_2cb
+);
+static inline bool sqf_mtl4_commit_and_wait(
+    StrataQwenFlashGpuEngine*         eng,
+    double                            max_spin_ms,
+    double                            pre_sleep_ms,
+    std::shared_ptr<SqfMtl4TimingBox>* out_box
+);
+
 void sqf_paged_commit_wait(StrataQwenFlashGpuEngine* eng,
                            id<MTLComputeCommandEncoder> __strong& enc,
                            id<MTLCommandBuffer> __strong& cb) {
+    if (eng->mtl4_in_flight) {
+        const uint32_t slot = eng->mtl4_cb_slot;
+        if (!sqf_mtl4_commit_and_wait(eng, 4.0, 0.0, nullptr)) {
+            std::fprintf(stderr, "[strata_qwen_flash_gpu] paged sync-point MTL4 command buffer error\n");
+            eng->paged_error = true;
+        }
+        id<MTLComputeCommandEncoder> e4 = sqf_mtl4_begin_slot(eng, slot, /*drain_m3=*/false, /*allow_split_2cb=*/false);
+        if (e4 != nil) {
+            enc = e4;
+        } else {
+            eng->paged_error = true;
+        }
+        return;
+    }
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -2042,6 +3478,24 @@ void sqf_paged_commit_wait(StrataQwenFlashGpuEngine* eng,
 void sqf_paged_make_group_resident(StrataQwenFlashGpuEngine* eng, uint32_t ls, uint32_t newest_blk,
                                    const SqfMGroup& g, const SqfMGroup* next_g) {
     StrataQwenFlashContextSlot* s = eng->bound_slot;
+    if (s->mflashkv && s->mf_slot && eng->mflashkv_pool) {
+        uint32_t u_len = 0U;
+        float*   u_ptr = strata_mflashkv_slot_layer_importance(s->mf_slot, ls, &u_len);
+        if (next_g && u_ptr) {
+            for (uint32_t b : next_g->need) if (b < u_len) u_ptr[b] += 1000.0f;
+        }
+        StrataMFlashBlockReq req{
+            s->mf_slot, ls, g.need.data(), static_cast<uint32_t>(g.need.size()),
+            newest_blk, false, true, false, s->step_epoch
+        };
+        if (strata_mflashkv_ensure_batch(eng->mflashkv_pool, &req, 1U) != 0) {
+            eng->paged_error = true;
+        }
+        if (next_g && u_ptr) {
+            for (uint32_t b : next_g->need) if (b < u_len) u_ptr[b] -= 1000.0f;
+        }
+        return;
+    }
     SqfPagedLayerState& L = s->layers[ls];
     const uint32_t pin_ep = sqf_next_pin_epoch(L);
     for (uint32_t b : g.need) L.pin_epoch[b] = pin_ep;
@@ -2076,6 +3530,105 @@ void sqf_paged_sync_point(StrataQwenFlashGpuEngine* eng,
         s->x_valid = true;
     }
     s->stats.paged_sync_points += 1ULL;
+
+    if (s->mflashkv && s->mf_slot && eng->mflashkv_pool) {
+        const uint32_t newest_blk = (pos_start + M - 1U) / comp_ratio;
+        const uint32_t* sel = static_cast<const uint32_t*>([eng->b_idx_sel_blocks contents]);
+        uint32_t u_len = 0U;
+        float*   u_ptr = strata_mflashkv_slot_layer_importance(s->mf_slot, ls, &u_len);
+        {
+            const uint32_t q_last = pos_start + M - 1U;
+            const uint32_t nc     = (q_last + 1U) / comp_ratio;
+            if (nc > block_topk && u_ptr) {
+                const float* sc = static_cast<const float*>([eng->b_idx_scores contents]) +
+                                  static_cast<size_t>(M - 1U) * eng->max_blocks_alloc;
+                const uint32_t lim = std::min<uint32_t>(nc, u_len);
+                for (uint32_t b = 0U; b < lim; ++b) u_ptr[b] = 0.98f * u_ptr[b] + sc[b];
+                if (ls < eng->cfg.num_full_attn_layers) {
+                    const uint32_t* last_sel = sel + static_cast<size_t>(M - 1U) * block_topk;
+                    float min_sc = (last_sel[0] < nc) ? sc[last_sel[0]] : 0.0f;
+                    for (uint32_t i = 1U; i < block_topk; ++i) {
+                        const uint32_t b = last_sel[i];
+                        if (b < nc && sc[b] < min_sc) min_sc = sc[b];
+                    }
+                    strata_mflashkv_slot_set_thresh(s->mf_slot, ls, min_sc, true);
+                }
+            }
+        }
+
+        const uint32_t pool_tot = strata_mflashkv_pool_total_blocks(eng->mflashkv_pool);
+        const uint32_t grp_cap  = std::max<uint32_t>(1U, pool_tot);
+        const uint32_t b0 = pos_start / comp_ratio;
+        std::vector<uint32_t> write_blks;
+        for (uint32_t b = b0; b <= newest_blk && b < s->max_blocks; ++b) write_blks.push_back(b);
+
+        std::vector<SqfMGroup>& groups = s->scratch_mgroups;
+        size_t n_groups = 0U;
+        std::vector<uint8_t> in_grp(s->max_blocks, 0U);
+        auto open_mf_group = [&](uint32_t beg) -> SqfMGroup& {
+            if (n_groups >= groups.size()) groups.emplace_back();
+            SqfMGroup& g = groups[n_groups++];
+            g.beg = beg;
+            g.end = beg;
+            g.need.clear();
+            std::fill(in_grp.begin(), in_grp.end(), 0U);
+            for (uint32_t b : write_blks) {
+                in_grp[b] = 1U;
+                g.need.push_back(b);
+            }
+            return g;
+        };
+
+        open_mf_group(0U);
+        std::vector<uint32_t>& mine = s->scratch_mine;
+        for (uint32_t m = 0U; m < M; ++m) {
+            const uint32_t q_pos = pos_start + m;
+            const uint32_t nc    = (q_pos + 1U) / comp_ratio;
+            mine.clear();
+            if (nc > block_topk) {
+                const uint32_t* row = sel + static_cast<size_t>(m) * block_topk;
+                for (uint32_t i = 0U; i < block_topk; ++i) mine.push_back(row[i]);
+            } else {
+                for (uint32_t b = 0U; b < nc; ++b) mine.push_back(b);
+            }
+            uint32_t fresh = 0U;
+            for (uint32_t b : mine) if (b < s->max_blocks && !in_grp[b]) ++fresh;
+            if (groups[n_groups - 1U].need.size() + fresh > grp_cap && m > groups[n_groups - 1U].beg) {
+                groups[n_groups - 1U].end = m;
+                open_mf_group(m);
+            }
+            SqfMGroup& cur_g = groups[n_groups - 1U];
+            for (uint32_t b : mine) {
+                if (b < s->max_blocks && !in_grp[b]) {
+                    in_grp[b] = 1U;
+                    cur_g.need.push_back(b);
+                }
+            }
+        }
+        groups[n_groups - 1U].end = M;
+
+        if (n_groups > 1U && u_ptr) {
+            for (uint32_t b : groups[1].need) if (b < u_len) u_ptr[b] += 1000.0f;
+        }
+        StrataMFlashBlockReq reqs[2] = {
+            StrataMFlashBlockReq{
+                s->mf_slot, ls, groups[0].need.data(), static_cast<uint32_t>(groups[0].need.size()),
+                newest_blk, false, true, false, s->step_epoch
+            },
+            StrataMFlashBlockReq{
+                s->mf_slot, ls, write_blks.data(), static_cast<uint32_t>(write_blks.size()),
+                newest_blk, true, false, false, s->step_epoch
+            }
+        };
+        if (strata_mflashkv_ensure_batch(eng->mflashkv_pool, reqs, write_blks.empty() ? 1U : 2U) != 0) {
+            eng->paged_error = true;
+        }
+        if (n_groups > 1U && u_ptr) {
+            for (uint32_t b : groups[1].need) if (b < u_len) u_ptr[b] -= 1000.0f;
+        }
+        *num_groups_out = n_groups;
+        return;
+    }
 
     SqfPagedLayerState& L = s->layers[ls];
     const uint32_t newest_blk = (pos_start + M - 1U) / comp_ratio;
@@ -2232,12 +3785,13 @@ void sqf_ane_probe_execute(StrataQwenFlashGpuEngine* eng, StrataQwenFlashContext
         }
     }
 
-    /* q_layernorm (+1.0 folded) + NeoX RoPE_64 at the TRUE global q_pos (matches `sqf_qsa_indexer_prep`) */
-    const uint32_t half_rot = std::min<uint32_t>(pr->rot_dim / 2U, 32U);
+    /* q_layernorm (+1.0 folded) + NeoX RoPE_64 at the TRUE M-RoPE adjusted `q_pos + rope_delta` */
+    const uint32_t half_rot   = std::min<uint32_t>(pr->rot_dim / 2U, 32U);
+    const uint32_t q_rope_pos = static_cast<uint32_t>(std::max<int32_t>(0, static_cast<int32_t>(q_pos) + s->rope_delta));
     float cs_tab[32];
     float sn_tab[32];
     for (uint32_t i = 0U; i < half_rot; ++i) {
-        const float ang = static_cast<float>(q_pos) * pr->inv_freq[i];
+        const float ang = static_cast<float>(q_rope_pos) * pr->inv_freq[i];
         cs_tab[i] = std::cos(ang);
         sn_tab[i] = std::sin(ang);
     }
@@ -2259,11 +3813,71 @@ void sqf_ane_probe_execute(StrataQwenFlashGpuEngine* eng, StrataQwenFlashContext
 
     const uint64_t t_ane_done = mach_absolute_time();
 
-    /* Score paged blocks per layer in parallel (each layer owns disjoint pool rows / tables / ane_stage) and prefetch */
+    /* Score paged blocks per layer in parallel and prefetch */
     const uint32_t nc        = (q_pos + 1U) / STRATA_QWEN_FLASH_KV_BLOCK_TOKENS;
     const uint32_t n_lyr     = std::min<uint32_t>(pr->n_layers, s->paged_layers);
     const uint8_t* bk_base   = static_cast<const uint8_t*>([s->b_idx_block_k contents]);
     const float    inv_sqrt  = 1.0f / std::sqrt(static_cast<float>(pr->head_dim));
+    if (s->mflashkv && s->mf_slot && eng->mflashkv_pool && s->b_idx_block_k_scales) {
+        const uint8_t* sc_base = static_cast<const uint8_t*>([s->b_idx_block_k_scales contents]);
+        const uint32_t* loc_all = static_cast<const uint32_t*>([s->b_block_loc contents]);
+        std::vector<std::vector<uint32_t>> mf_cands(n_lyr);
+        std::vector<std::vector<uint32_t>>* mc_ptr = &mf_cands;
+        dispatch_apply(n_lyr, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t li) {
+            const uint32_t ls = static_cast<uint32_t>(li);
+            float thr_raw = 0.0f;
+            if (!strata_mflashkv_slot_get_thresh(s->mf_slot, ls, &thr_raw) ||
+                strata_mflashkv_slot_layer_paged_count(s->mf_slot, ls) == 0U) return;
+            const int8_t* bk_q8 = reinterpret_cast<const int8_t*>(
+                bk_base + static_cast<size_t>(ls) * eng->idx_blk_layer_stride);
+            const __fp16* bk_sc = reinterpret_cast<const __fp16*>(
+                sc_base + static_cast<size_t>(ls) * eng->idx_blk_scale_layer_stride);
+            const uint32_t* loc = loc_all + static_cast<size_t>(ls) * s->max_blocks;
+            const float* qh     = &pr->q_hat[static_cast<size_t>(ls) * q_rows];
+            const float thr     = thr_raw * kAnePrefetchMargin;
+            std::vector<std::pair<float, uint32_t>> scored;
+            scored.reserve(64U);
+            for (uint32_t b = 0U; b < nc && b < s->max_blocks; ++b) {
+                if ((loc[b] & STRATA_QWEN_FLASH_KV_LOC_UMA_BIT) != 0U) continue;
+                const int8_t* row = bk_q8 + static_cast<size_t>(b) * pr->head_dim;
+                const float   bsc = static_cast<float>(bk_sc[b]);
+                float tot = 0.0f;
+                for (uint32_t h = 0U; h < pr->n_heads; ++h) {
+                    const float* q = qh + static_cast<size_t>(h) * pr->head_dim;
+                    float d = 0.0f;
+                    for (uint32_t k = 0U; k < pr->head_dim; ++k) d += q[k] * static_cast<float>(row[k]);
+                    tot += std::max(0.0f, d * bsc);
+                }
+                tot *= inv_sqrt;
+                if (tot >= thr) scored.emplace_back(tot, b);
+            }
+            if (scored.empty()) return;
+            std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b2) { return a.first > b2.first; });
+            if (scored.size() > kAneMaxPrefetchPerLyr) scored.resize(kAneMaxPrefetchPerLyr);
+            auto& dst = (*mc_ptr)[ls];
+            dst.reserve(scored.size());
+            for (const auto& pc : scored) dst.push_back(pc.second);
+        });
+        const uint32_t newest = (nc > 0U) ? (nc - 1U) : 0U;
+        std::vector<StrataMFlashBlockReq> pf_reqs;
+        pf_reqs.reserve(n_lyr);
+        for (uint32_t ls = 0U; ls < n_lyr; ++ls) {
+            if (!mf_cands[ls].empty()) {
+                pf_reqs.push_back(StrataMFlashBlockReq{
+                    s->mf_slot, ls, mf_cands[ls].data(), static_cast<uint32_t>(mf_cands[ls].size()),
+                    newest, false, false, true, s->step_epoch
+                });
+            }
+        }
+        if (!pf_reqs.empty()) {
+            (void)strata_mflashkv_ensure_batch(
+                eng->mflashkv_pool, pf_reqs.data(), static_cast<uint32_t>(pf_reqs.size()));
+        }
+        s->probe_out_counters = SqfPagedCounters{};
+        s->probe_out_on_ane   = on_ane;
+        s->probe_out_us       = sqf_ticks_ms(t_ane_done - t0) * 1000.0;
+        return;
+    }
     const size_t   blk_bytes = sqf_paged_block_bytes(s);
     if (s->scratch_ane_lc.size() < n_lyr) s->scratch_ane_lc.resize(n_lyr);
     for (uint32_t li = 0U; li < n_lyr; ++li) s->scratch_ane_lc[li] = SqfPagedCounters{};
@@ -2334,9 +3948,13 @@ void sqf_paged_step_begin(StrataQwenFlashGpuEngine* eng, uint32_t q_pos_last) {
     const uint32_t nc   = (q_pos_last + 1U) / STRATA_QWEN_FLASH_KV_BLOCK_TOKENS;
     if (!eng->ane || eng->ane->bundles.empty() || !s->x_valid || nc <= topk) return;
     bool any_paged = false;
-    const uint32_t n_probe_lyrs = std::min<uint32_t>(eng->ane->n_layers, s->paged_layers);
-    for (uint32_t l = 0U; l < n_probe_lyrs; ++l) {
-        if (s->layers[l].paged_count > 0U) { any_paged = true; break; }
+    if (s->mflashkv && s->mf_slot) {
+        any_paged = (strata_mflashkv_slot_total_paged_count(s->mf_slot) > 0U);
+    } else {
+        const uint32_t n_probe_lyrs = std::min<uint32_t>(eng->ane->n_layers, s->paged_layers);
+        for (uint32_t l = 0U; l < n_probe_lyrs; ++l) {
+            if (s->layers[l].paged_count > 0U) { any_paged = true; break; }
+        }
     }
     if (!any_paged) return;
     SqfAneQsaProbe* pr = eng->ane;
@@ -2369,10 +3987,411 @@ inline const StrataQwenFlashLayerDesc& sqf_layer_desc(const StrataQwenFlashGpuEn
     return eng->hdr1.layers[l - eng->cfg.split_layer_idx];
 }
 
-// Parallel lock-free 16-bank NVMe `F_NOCACHE` `pread` + `mlock` LFU PLE lookup
-// Executes on CPU concurrently while GPU runs `Embed + Layer 0`!
+// Hardware `MTLSharedEvent` Spin-Fence (`~5 us` wake vs `~300 us` `waitUntilCompleted`, Phase 2 coherency invariant!)
+inline void sqf_vcap_init_banks(StrataQwenFlashGpuEngine* eng) {
+    if (!eng) return;
+    StrataDFlash2VcapPlanner base{};
+    strata_qwen4_vcap_init_m5_max(&base, &eng->cfg, eng->hdr0.active_bytes_per_tok);
+    const bool     is_df2 = eng->dflash2_enabled;
+    const uint32_t mode   = is_df2
+        ? STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK
+        : STRATA_DFLASH2_DRAFT_COST_SEQUENTIAL_MTP;
+    if (is_df2) {
+        // Calibrated M5 Max causal DFlash2 Hold curve (`243.85 MiB` active Q8_0 + full 248K LM head: ~1.55 ms @ block=4, ~2.15 ms @ block=8)
+        static const double kDf2HoldBase[STRATA_DFLASH2_VCAP_MAX_STREAMS + 1U] = {
+            0.00, 2.15, 2.50, 2.85, 3.20, 3.55, 3.90, 4.25, 4.60,
+            4.95, 5.30, 5.65, 6.00, 6.35, 6.70, 7.05, 7.40
+        };
+        for (uint32_t b = 0U; b <= STRATA_DFLASH2_VCAP_MAX_STREAMS; ++b) {
+            base.hold_ms[b] = kDf2HoldBase[b];
+        }
+        base.fresh_holds = true;
+    }
+    // Quant-profile VCAP curve (vcap-q8): Qwen4 Q8_0 MoE bundles get the measured Q8_0 verify/hold anchors
+    // (`STRATA_VCAP_Q8_CURVE=0` -> legacy byte-scaled curve); `STRATA_VCAP_ANCHORS="9.6,12.2,..."` re-anchors M=1..n.
+    const bool vcap_moe_q8 = strata_qwen_flash_is_qwen4_moe(&eng->cfg) &&
+                             eng->hdr0.moe_expert_dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0;
+    const uint32_t vcap_prof = strata_dflash2_vcap_resolve_profile(vcap_moe_q8, std::getenv("STRATA_VCAP_Q8_CURVE"));
+    strata_dflash2_vcap_apply_profile(&base, vcap_prof, is_df2, eng->hdr0.active_bytes_per_tok);
+    strata_dflash2_vcap_apply_anchor_override(&base, std::getenv("STRATA_VCAP_ANCHORS"));
+    strata_dflash2_vcap_bank_init(&eng->vcap_solo_bank,  &base, mode, is_df2);
+    strata_dflash2_vcap_bank_init(&eng->vcap_batch_bank, &base, mode, is_df2);
+    eng->vcap_solo_bank.rollback_ms[0]  = 0.18;
+    eng->vcap_batch_bank.rollback_ms[0] = 0.35;
+}
+
+inline void sqf_update_k0_ema_safe(StrataQwenFlashGpuEngine* eng, double gms) {
+    if (!eng || !std::isfinite(gms) || gms <= 0.5 || gms >= 200.0) return;
+    if (eng->ema_k0_gpu_ms > 0.0) {
+        const double max_ok = std::max(eng->ema_k0_gpu_ms * 2.5, eng->ema_k0_gpu_ms + 15.0);
+        if (gms > max_ok) return;
+        eng->ema_k0_gpu_ms = 0.75 * eng->ema_k0_gpu_ms + 0.25 * gms;
+    } else {
+        eng->ema_k0_gpu_ms = gms;
+    }
+}
+
+void sqf_mtl4_flush_timings(StrataQwenFlashGpuEngine* eng);
+
+void sqf_flush_deferred_vcap_timings(StrataQwenFlashGpuEngine* eng, bool wait_if_needed) {
+    if (!eng) return;
+    sqf_mtl4_flush_timings(eng);
+    if (eng->prev_draft_cb) {
+        id<MTLCommandBuffer> dcb   = eng->prev_draft_cb;
+        const uint32_t       db    = eng->prev_draft_B;
+        const uint32_t       steps = eng->prev_draft_steps;
+        const bool           bat   = eng->prev_draft_is_batch;
+        const bool           df2   = eng->prev_draft_is_df2;
+        eng->prev_draft_cb       = nil;
+        eng->prev_draft_B        = 0U;
+        eng->prev_draft_steps    = 0U;
+        eng->prev_draft_is_batch = false;
+        eng->prev_draft_is_df2   = false;
+        if (wait_if_needed && [dcb status] != MTLCommandBufferStatusCompleted &&
+            [dcb status] != MTLCommandBufferStatusError) {
+            [dcb waitUntilCompleted];
+        }
+        if (eng->vcap_enabled && [dcb status] == MTLCommandBufferStatusCompleted && db > 0U && steps > 0U) {
+            const double dms = ([dcb GPUEndTime] - [dcb GPUStartTime]) * 1000.0;
+            if (dms > 0.05) {
+                StrataDFlash2VcapCtxBank* bk = bat ? &eng->vcap_batch_bank : &eng->vcap_solo_bank;
+                if (df2) strata_dflash2_vcap_bank_observe_hold_blk(bk, db, steps, dms);
+                else     strata_dflash2_vcap_bank_observe_draft_seq(bk, db, steps, dms);
+            }
+        }
+    }
+    if (eng->prev_ver_cb) {
+        id<MTLCommandBuffer> vcb  = eng->prev_ver_cb;
+        id<MTLCommandBuffer> vcf  = eng->prev_ver_first ? eng->prev_ver_first : vcb;
+        const uint32_t       vm   = eng->prev_ver_M;
+        const uint32_t       vpos = eng->prev_ver_seq_pos;
+        eng->prev_ver_cb      = nil;
+        eng->prev_ver_first   = nil;
+        eng->prev_ver_M       = 0U;
+        eng->prev_ver_seq_pos = 0U;
+        if (wait_if_needed && [vcb status] != MTLCommandBufferStatusCompleted &&
+            [vcb status] != MTLCommandBufferStatusError) {
+            [vcb waitUntilCompleted];
+        }
+        if (eng->vcap_enabled && [vcb status] == MTLCommandBufferStatusCompleted &&
+            [vcf status] == MTLCommandBufferStatusCompleted && vm > 0U) {
+            const double vms = ([vcb GPUEndTime] - [vcf GPUStartTime]) * 1000.0;
+            if (vms > 0.5) strata_dflash2_vcap_bank_observe_verify(&eng->vcap_solo_bank, vpos, vm, vms);
+        }
+    }
+    if (eng->prev_batch_ver_cb) {
+        id<MTLCommandBuffer> bcb  = eng->prev_batch_ver_cb;
+        const uint32_t       bm   = eng->prev_batch_ver_M;
+        const uint32_t       bpos = eng->prev_batch_ver_seq_pos;
+        eng->prev_batch_ver_cb      = nil;
+        eng->prev_batch_ver_M       = 0U;
+        eng->prev_batch_ver_seq_pos = 0U;
+        if (wait_if_needed && [bcb status] != MTLCommandBufferStatusCompleted &&
+            [bcb status] != MTLCommandBufferStatusError) {
+            [bcb waitUntilCompleted];
+        }
+        if (eng->vcap_enabled && [bcb status] == MTLCommandBufferStatusCompleted && bm > 0U) {
+            const double bms = ([bcb GPUEndTime] - [bcb GPUStartTime]) * 1000.0;
+            if (bms > 0.2) strata_dflash2_vcap_bank_observe_verify(&eng->vcap_batch_bank, bpos, bm, bms);
+        }
+    }
+}
+
+uint64_t sqf_encode_spin_fence(
+    id<MTLCommandBuffer>         cb,
+    id<MTLComputeCommandEncoder> prev_enc,
+    StrataQwenFlashGpuEngine*    eng
+) {
+    if (prev_enc) [prev_enc endEncoding];
+    if (!eng || !cb || eng->spin_fence_disabled || !eng->mtl_shared_event) {
+        return 0ULL;
+    }
+    const uint64_t seq = ++eng->spin_fence_seq;
+    // Metal guarantees `encodeSignalEvent:` flushes all prior GPU writes in `cb`
+    // across all `MTLStorageModeShared` buffers to CPU-coherent SLC/RAM BEFORE
+    // `[mtl_shared_event signaledValue]` advances to `seq`!
+    [cb encodeSignalEvent:eng->mtl_shared_event value:seq];
+    return seq;
+}
+
+static inline void sqf_precise_sleep_ms(
+    double             ms,
+    id<MTLSharedEvent> ev = nil,
+    uint64_t           target_seq = 0ULL
+) {
+    if (ms <= 0.15) return;
+    static mach_timebase_info_data_t tb{0U, 0U};
+    if (tb.denom == 0U) mach_timebase_info(&tb);
+    const uint64_t start  = mach_absolute_time();
+    const uint64_t tot_ns = static_cast<uint64_t>(std::min(ms, 25.0) * 1e6);
+    const uint64_t end_tk = start + (tot_ns * static_cast<uint64_t>(tb.denom)) / static_cast<uint64_t>(tb.numer);
+    const uint64_t max_ch = (2000000ULL * static_cast<uint64_t>(tb.denom)) / static_cast<uint64_t>(tb.numer);
+    while (true) {
+        if (ev && target_seq != 0ULL && [ev signaledValue] >= target_seq) return;
+        const uint64_t now = mach_absolute_time();
+        if (now >= end_tk) return;
+        const uint64_t rem = end_tk - now;
+        mach_wait_until(now + ((rem > max_ch) ? max_ch : rem));
+    }
+}
+
+bool sqf_wait_spin_fence(
+    StrataQwenFlashGpuEngine* eng,
+    id<MTLCommandBuffer>      cb,
+    uint64_t                  target_seq,
+    double                    max_spin_ms,
+    double                    pre_sleep_ms = 0.0,
+    id<MTLCommandBuffer>      cb_first = nil,
+    bool                      update_k0_ema = false
+) {
+    if (!eng || !cb) return false;
+    if (eng->prev_spin_cb) {
+        id<MTLCommandBuffer> prev   = eng->prev_spin_cb;
+        id<MTLCommandBuffer> pfirst = eng->prev_spin_first ? eng->prev_spin_first : prev;
+        eng->prev_spin_cb    = nil;
+        eng->prev_spin_first = nil;
+        if ([prev status] == MTLCommandBufferStatusError) {
+            NSError* err = [prev error];
+            std::fprintf(stderr, "[strata_qwen_flash_gpu] Deferred spin-fence command buffer error: %s\n",
+                         err ? [[err localizedDescription] UTF8String] : "unknown");
+            [cb waitUntilCompleted];
+            return false;
+        }
+        if (update_k0_ema &&
+            [prev status] == MTLCommandBufferStatusCompleted &&
+            [pfirst status] == MTLCommandBufferStatusCompleted) {
+            const double gms = ([prev GPUEndTime] - [pfirst GPUStartTime]) * 1000.0;
+            sqf_update_k0_ema_safe(eng, gms);
+        }
+    }
+    if (target_seq == 0ULL || eng->spin_fence_disabled || !eng->mtl_shared_event || max_spin_ms <= 0.0) {
+        [cb waitUntilCompleted];
+        if (update_k0_ema && [cb status] == MTLCommandBufferStatusCompleted) {
+            id<MTLCommandBuffer> cf = cb_first ? cb_first : cb;
+            const double gms = ([cb GPUEndTime] - [cf GPUStartTime]) * 1000.0;
+            sqf_update_k0_ema_safe(eng, gms);
+        }
+        return ([cb status] != MTLCommandBufferStatusError);
+    }
+
+    id<MTLSharedEvent> ev = eng->mtl_shared_event;
+    if (pre_sleep_ms > 0.35) {
+        sqf_precise_sleep_ms(pre_sleep_ms, ev, target_seq);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t cap_ns = static_cast<int64_t>(std::min(max_spin_ms, 2.5) * 1e6);
+    bool signaled = false;
+    for (uint32_t iter = 0U; ; ++iter) {
+        if ([ev signaledValue] >= target_seq) {
+            signaled = true;
+            break;
+        }
+        if ((iter & 63U) == 63U) {
+            if ([cb status] == MTLCommandBufferStatusError) {
+                return false;
+            }
+            const int64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (elapsed_ns >= cap_ns) break;
+        }
+#if defined(__aarch64__)
+        __builtin_arm_yield();
+#endif
+    }
+    if (signaled) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if ([cb status] == MTLCommandBufferStatusError) return false;
+        eng->prev_spin_cb    = cb;
+        eng->prev_spin_first = cb_first;
+        return true;
+    }
+    [cb waitUntilCompleted];
+    if (update_k0_ema && [cb status] == MTLCommandBufferStatusCompleted) {
+        id<MTLCommandBuffer> cf = cb_first ? cb_first : cb;
+        const double gms = ([cb GPUEndTime] - [cf GPUStartTime]) * 1000.0;
+        sqf_update_k0_ema_safe(eng, gms);
+    }
+    return ([cb status] != MTLCommandBufferStatusError);
+}
+
+static inline bool sqf_mtl4_wait_event(
+    id<MTLSharedEvent> ev,
+    uint64_t           seq,
+    double             max_spin_ms,
+    double             pre_sleep_ms
+) {
+    if (!ev || seq == 0ULL) return true;
+    if ([ev signaledValue] >= seq) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return true;
+    }
+    if (pre_sleep_ms > 0.35) {
+        sqf_precise_sleep_ms(pre_sleep_ms, ev, seq);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t spin_cap_ns = static_cast<int64_t>(std::max(0.5, std::min(max_spin_ms, 2.5)) * 1e6);
+    bool signaled = false;
+    for (uint32_t iter = 0U; ; ++iter) {
+        if ([ev signaledValue] >= seq) {
+            signaled = true;
+            break;
+        }
+        if ((iter & 63U) == 63U) {
+            const int64_t el = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (el >= spin_cap_ns) break;
+        }
+#if defined(__aarch64__)
+        __builtin_arm_yield();
+#endif
+    }
+    if (!signaled) {
+        for (uint32_t w = 0U; w < 40000U; ++w) {
+            if ([ev signaledValue] >= seq) {
+                signaled = true;
+                break;
+            }
+            sqf_precise_sleep_ms(0.5, ev, seq);
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return signaled;
+}
+
+void sqf_mtl4_flush_timings(StrataQwenFlashGpuEngine* eng) {
+    if (!eng) return;
+    if (eng->mtl4_prev_hold_box && eng->mtl4_prev_hold_box->ready.load(std::memory_order_acquire) != 0U) {
+        auto box = std::move(eng->mtl4_prev_hold_box);
+        const uint32_t hb   = eng->mtl4_prev_hold_B;
+        const uint32_t hblk = eng->mtl4_prev_hold_blk;
+        const bool     hbat = eng->mtl4_prev_hold_batch;
+        eng->mtl4_prev_hold_B     = 0U;
+        eng->mtl4_prev_hold_blk   = 0U;
+        eng->mtl4_prev_hold_batch = false;
+        if (eng->vcap_enabled && box->err == 0U && box->end_s > box->start_s && hb > 0U && hblk > 0U) {
+            const double dms = (box->end_s - box->start_s) * 1000.0;
+            if (dms > 0.05) {
+                StrataDFlash2VcapCtxBank* bk = hbat ? &eng->vcap_batch_bank : &eng->vcap_solo_bank;
+                strata_dflash2_vcap_bank_observe_hold_blk(bk, hb, hblk, dms);
+            }
+        }
+    }
+    if (eng->mtl4_prev_ver_box1 && eng->mtl4_prev_ver_box1->ready.load(std::memory_order_acquire) != 0U) {
+        const bool b0_ok = (!eng->mtl4_prev_ver_box0) ||
+                           (eng->mtl4_prev_ver_box0->ready.load(std::memory_order_acquire) != 0U);
+        if (b0_ok) {
+            auto b0 = std::move(eng->mtl4_prev_ver_box0);
+            auto b1 = std::move(eng->mtl4_prev_ver_box1);
+            const uint32_t vm     = eng->mtl4_prev_ver_M;
+            const uint32_t vpos   = eng->mtl4_prev_ver_pos;
+            const bool     vbat   = eng->mtl4_prev_ver_batch;
+            const bool     vk0    = eng->mtl4_prev_ver_k0_ema;
+            eng->mtl4_prev_ver_M      = 0U;
+            eng->mtl4_prev_ver_pos    = 0U;
+            eng->mtl4_prev_ver_batch  = false;
+            eng->mtl4_prev_ver_k0_ema = false;
+            const double st = b0 ? b0->start_s : b1->start_s;
+            const double en = b1->end_s;
+            if (b1->err == 0U && (!b0 || b0->err == 0U) && en > st) {
+                const double vms = (en - st) * 1000.0;
+                if (vk0) sqf_update_k0_ema_safe(eng, vms);
+                if (eng->vcap_enabled && vm > 0U && vms > (vbat ? 0.2 : 0.5)) {
+                    StrataDFlash2VcapCtxBank* bk = vbat ? &eng->vcap_batch_bank : &eng->vcap_solo_bank;
+                    strata_dflash2_vcap_bank_observe_verify(bk, vpos, vm, vms);
+                }
+            }
+        }
+    }
+}
+
+static inline bool sqf_mtl4_can_use(const StrataQwenFlashGpuEngine* eng) {
+    return eng && eng->mtl4_enabled && eng->mtl4_ready &&
+           !eng->prof_active && !eng->spin_fence_disabled &&
+           eng->mtl_shared_event != nil;
+}
+
+static inline void sqf_mtl4_conc_begin(StrataQwenFlashGpuEngine* eng) {
+    if (@available(macOS 26.0, *)) {
+        if (eng && eng->mtl4_in_flight && eng->mtl4_adapter != nil) {
+            SqfMtl4ComputeAdapter* ad = static_cast<SqfMtl4ComputeAdapter*>(eng->mtl4_adapter);
+            ++ad->_conc_depth;
+            if (ad->_conc_depth == 1U) ad->_conc_first = 1U;
+        }
+    }
+}
+
+static inline void sqf_mtl4_conc_end(StrataQwenFlashGpuEngine* eng) {
+    if (@available(macOS 26.0, *)) {
+        if (eng && eng->mtl4_in_flight && eng->mtl4_adapter != nil) {
+            SqfMtl4ComputeAdapter* ad = static_cast<SqfMtl4ComputeAdapter*>(eng->mtl4_adapter);
+            if (ad->_conc_depth > 0U) {
+                --ad->_conc_depth;
+                if (ad->_conc_depth == 0U) ad->_need_barrier = 1U;
+            }
+        }
+    }
+}
+
+static inline void sqf_mtl4_conc_begin_opt(StrataQwenFlashGpuEngine* eng) {
+    if (eng && eng->mtl4_in_flight && eng->mtl4_conc_enabled) sqf_mtl4_conc_begin(eng);
+}
+
+static inline void sqf_mtl4_conc_bar_opt(StrataQwenFlashGpuEngine* eng, id<MTLComputeCommandEncoder> enc) {
+    if (eng && eng->mtl4_in_flight && eng->mtl4_conc_enabled) {
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+}
+
+static inline void sqf_mtl4_conc_end_opt(StrataQwenFlashGpuEngine* eng) {
+    if (eng && eng->mtl4_in_flight && eng->mtl4_conc_enabled) sqf_mtl4_conc_end(eng);
+}
+
+static inline void sqf_switch_to_concurrent(
+    StrataQwenFlashGpuEngine*             eng,
+    id<MTLComputeCommandEncoder> __strong& enc,
+    id<MTLCommandBuffer>                  cb
+) {
+    if (eng && eng->mtl4_in_flight) {
+        sqf_mtl4_conc_begin(eng);
+    } else if (cb != nil) {
+        if (enc != nil) [enc endEncoding];
+        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    }
+}
+
+static inline void sqf_switch_to_serial(
+    StrataQwenFlashGpuEngine*             eng,
+    id<MTLComputeCommandEncoder> __strong& enc,
+    id<MTLCommandBuffer>                  cb
+) {
+    if (eng && eng->mtl4_in_flight) {
+        sqf_mtl4_conc_end(eng);
+    } else if (cb != nil) {
+        if (enc != nil) [enc endEncoding];
+        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+    }
+}
+
 bool sqf_drain_pending_fix(StrataQwenFlashGpuEngine* eng) {
-    if (!eng || !eng->pending_fix_cb) return true;
+    if (!eng) return true;
+    bool ok = true;
+    if (eng->mtl4_last_seq != 0ULL && eng->mtl_shared_event != nil) {
+        const uint64_t seq = eng->mtl4_last_seq;
+        if ([eng->mtl_shared_event signaledValue] < seq) {
+            if (!sqf_mtl4_wait_event(eng->mtl_shared_event, seq, 4.0, 0.0)) ok = false;
+        }
+        eng->mtl4_pending_fix_seq = 0ULL;
+    }
+    if (eng->prev_spin_cb) {
+        id<MTLCommandBuffer> scb = eng->prev_spin_cb;
+        eng->prev_spin_cb    = nil;
+        eng->prev_spin_first = nil;
+        [scb waitUntilCompleted];
+        if ([scb status] == MTLCommandBufferStatusError) ok = false;
+    }
+    sqf_flush_deferred_vcap_timings(eng, /*wait_if_needed=*/true);
+    if (!eng->pending_fix_cb) return ok;
     id<MTLCommandBuffer> cb = eng->pending_fix_cb;
     eng->pending_fix_cb = nil;
     [cb waitUntilCompleted];
@@ -2382,7 +4401,432 @@ bool sqf_drain_pending_fix(StrataQwenFlashGpuEngine* eng) {
                      err ? [[err localizedDescription] UTF8String] : "unknown");
         return false;
     }
+    return ok;
+}
+
+static inline id<MTLComputeCommandEncoder> sqf_mtl4_begin_slot(
+    StrataQwenFlashGpuEngine* eng,
+    uint32_t                  slot,
+    bool                      drain_m3 = true,
+    bool                      allow_split_2cb = false
+) {
+    if (!sqf_mtl4_can_use(eng) || slot >= 4U) return nil;
+    if (drain_m3 && (eng->prev_spin_cb != nil || eng->pending_fix_cb != nil)) {
+        if (!sqf_drain_pending_fix(eng)) return nil;
+    }
+    sqf_mtl4_flush_timings(eng);
+    if (@available(macOS 26.0, *)) {
+        if (eng->mtl4_slot_seq[slot] != 0ULL) {
+            if (!sqf_mtl4_wait_event(eng->mtl_shared_event, eng->mtl4_slot_seq[slot], 4.0, 0.0)) return nil;
+        }
+        id<MTL4CommandAllocator> alloc = eng->mtl4_alloc[slot];
+        id<MTL4CommandBuffer>    cb    = eng->mtl4_cb[slot];
+        SqfMtl4ComputeAdapter*   ad    = static_cast<SqfMtl4ComputeAdapter*>(eng->mtl4_adapter);
+        if (!alloc || !cb || !ad) return nil;
+        [alloc reset];
+        [cb beginCommandBufferWithAllocator:alloc];
+        id<MTL4ComputeCommandEncoder> e4 = [cb computeCommandEncoder];
+        if (!e4) return nil;
+        const uint32_t b_base = slot * (512U * 1024U);
+        [ad beginEncoder:e4 bumpBase:b_base bumpEnd:(b_base + 512U * 1024U)];
+        eng->mtl4_cb0_box.reset();
+        eng->mtl4_split_active = (slot == 0U) && allow_split_2cb && eng->mtl4_split_2cb;
+        eng->mtl4_in_flight    = true;
+        eng->mtl4_cb_slot      = slot;
+        return reinterpret_cast<id<MTLComputeCommandEncoder>>(ad);
+    }
+    return nil;
+}
+
+static inline void sqf_mtl4_split_commit_cb0(
+    StrataQwenFlashGpuEngine* eng,
+    bool                      capture_timing = false
+) {
+    if (!eng || !eng->mtl4_in_flight || eng->mtl4_cb_slot != 0U) return;
+    if (@available(macOS 26.0, *)) {
+        if (eng->mtl4_slot_seq[1] != 0ULL) {
+            (void)sqf_mtl4_wait_event(eng->mtl_shared_event, eng->mtl4_slot_seq[1], 4.0, 0.0);
+        }
+        id<MTL4CommandQueue>     q4     = eng->mtl4_queue;
+        id<MTL4CommandBuffer>    cb0    = eng->mtl4_cb[0];
+        id<MTL4CommandAllocator> alloc1 = eng->mtl4_alloc[1];
+        id<MTL4CommandBuffer>    cb1    = eng->mtl4_cb[1];
+        SqfMtl4ComputeAdapter*   ad     = static_cast<SqfMtl4ComputeAdapter*>(eng->mtl4_adapter);
+        if (ad->_enc != nil) {
+            [ad->_enc barrierAfterStages:MTLStageDispatch
+                       beforeQueueStages:MTLStageDispatch
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+        }
+        [ad endEncoding];
+        [cb0 endCommandBuffer];
+        id<MTL4CommandBuffer> cbs[1] = { cb0 };
+        if (capture_timing) {
+            auto box0 = std::make_shared<SqfMtl4TimingBox>();
+            eng->mtl4_cb0_box = box0;
+            MTL4CommitOptions* opts0 = [[MTL4CommitOptions alloc] init];
+            [opts0 addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                box0->start_s = fb.GPUStartTime;
+                box0->end_s   = fb.GPUEndTime;
+                box0->err     = (fb.error != nil) ? 1U : 0U;
+                box0->ready.store(1U, std::memory_order_release);
+            }];
+            [q4 commit:cbs count:1 options:opts0];
+        } else {
+            [q4 commit:cbs count:1];
+        }
+
+        [alloc1 reset];
+        [cb1 beginCommandBufferWithAllocator:alloc1];
+        id<MTL4ComputeCommandEncoder> e4_1 = [cb1 computeCommandEncoder];
+        [ad beginEncoder:e4_1 bumpBase:(512U * 1024U) bumpEnd:(1024U * 1024U)];
+        eng->mtl4_cb_slot = 1U;
+    }
+}
+
+static inline uint64_t sqf_mtl4_commit_async(
+    StrataQwenFlashGpuEngine*         eng,
+    std::shared_ptr<SqfMtl4TimingBox>* out_box = nullptr
+) {
+    if (!eng || !eng->mtl4_in_flight) return 0ULL;
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue>   q4     = eng->mtl4_queue;
+        const uint32_t         slot   = eng->mtl4_cb_slot;
+        id<MTL4CommandBuffer>  cb_cur = eng->mtl4_cb[slot];
+        SqfMtl4ComputeAdapter* ad     = static_cast<SqfMtl4ComputeAdapter*>(eng->mtl4_adapter);
+        if (ad->_enc != nil) {
+            [ad->_enc barrierAfterStages:MTLStageDispatch
+                       beforeQueueStages:MTLStageDispatch
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+        }
+        [ad endEncoding];
+        [cb_cur endCommandBuffer];
+        eng->mtl4_in_flight = false;
+
+        id<MTL4CommandBuffer> cbs[1] = { cb_cur };
+        if (out_box != nullptr) {
+            auto box = std::make_shared<SqfMtl4TimingBox>();
+            *out_box = box;
+            MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
+            [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                box->start_s = fb.GPUStartTime;
+                box->end_s   = fb.GPUEndTime;
+                box->err     = (fb.error != nil) ? 1U : 0U;
+                box->ready.store(1U, std::memory_order_release);
+            }];
+            [q4 commit:cbs count:1 options:opts];
+        } else {
+            [q4 commit:cbs count:1];
+        }
+        const uint64_t seq = ++eng->spin_fence_seq;
+        [q4 signalEvent:eng->mtl_shared_event value:seq];
+        eng->mtl4_last_seq       = seq;
+        eng->mtl4_slot_seq[slot] = seq;
+        if (slot == 1U && eng->mtl4_split_active) {
+            eng->mtl4_slot_seq[0] = seq;
+        }
+        eng->mtl4_split_active = false;
+        return seq;
+    }
+    return 0ULL;
+}
+
+static inline bool sqf_mtl4_commit_and_wait(
+    StrataQwenFlashGpuEngine*         eng,
+    double                            max_spin_ms,
+    double                            pre_sleep_ms,
+    std::shared_ptr<SqfMtl4TimingBox>* out_box = nullptr
+) {
+    const uint64_t seq = sqf_mtl4_commit_async(eng, out_box);
+    if (seq == 0ULL) return false;
+    const bool ok = sqf_mtl4_wait_event(eng->mtl_shared_event, seq, max_spin_ms, pre_sleep_ms);
+    if (ok && eng->mtl4_pending_fix_seq <= seq) {
+        eng->mtl4_pending_fix_seq = 0ULL;
+    }
+    return ok;
+}
+
+inline bool sqf_use_ple_uma(const StrataQwenFlashGpuEngine* eng) {
+    if (!eng || !eng->cfg.has_ple) return false;
+    if (eng->ple_mode != STRATA_QWEN_FLASH_PLE_MODE_UMA) return false;
+    if (!eng->b_ple_table || !eng->b_ple_meta || !eng->b_ple_prev || !eng->b_ple_prev_tmp) return false;
+    const uint32_t rdt = eng->bundle ? sqf_ple_effective_row_dtype(&eng->bundle->ple_header)
+                                     : STRATA_QWEN_FLASH_DTYPE_Q4_A;
+    id<MTLComputePipelineState> pso = (rdt == STRATA_QWEN_FLASH_DTYPE_Q8_0)
+        ? eng->pso_ple_hash_gather_q8 : eng->pso_ple_hash_gather_q4a;
+    return (pso != nil) && (eng->pso_ple_prev_rollback != nil);
+}
+
+inline void sqf_sync_ple_prev_to_gpu(StrataQwenFlashGpuEngine* eng) {
+    if (!eng || !eng->b_ple_prev) return;
+    uint32_t* p = reinterpret_cast<uint32_t*>([eng->b_ple_prev contents]);
+    p[0] = eng->ple_prev_tokens[0];
+    p[1] = eng->ple_prev_tokens[1];
+}
+
+inline void sqf_sync_ple_prev_from_gpu(StrataQwenFlashGpuEngine* eng) {
+    if (!eng || !eng->b_ple_prev) return;
+    const uint32_t* p = reinterpret_cast<const uint32_t*>([eng->b_ple_prev contents]);
+    eng->ple_prev_tokens[0] = p[0];
+    eng->ple_prev_tokens[1] = p[1];
+    if (eng->bound_slot) {
+        eng->bound_slot->ple_prev_tokens[0] = p[0];
+        eng->bound_slot->ple_prev_tokens[1] = p[1];
+    }
+}
+
+void sqf_encode_ple_prev_commit_or_rollback(
+    id<MTLComputeCommandEncoder> enc,
+    StrataQwenFlashGpuEngine*    eng,
+    id<MTLBuffer>                src_buf,
+    id<MTLBuffer>                dst_buf,
+    const uint32_t*              snap_idx_host,
+    uint32_t                     num_streams,
+    uint32_t                     snap_stride
+) {
+    if (!eng || !eng->pso_ple_prev_rollback || !snap_idx_host || num_streams == 0U) return;
+    uint32_t p2[2] = {num_streams, snap_stride};
+    [enc setComputePipelineState:eng->pso_ple_prev_rollback];
+    [enc setBuffer:src_buf offset:0 atIndex:0];
+    [enc setBuffer:dst_buf offset:0 atIndex:1];
+    [enc setBytes:snap_idx_host length:static_cast<NSUInteger>(num_streams) * sizeof(uint32_t) atIndex:2];
+    [enc setBytes:p2 length:sizeof(p2) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake((num_streams + 63U) / 64U, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
+void sqf_encode_ple_uma_gather(
+    id<MTLComputeCommandEncoder> enc,
+    StrataQwenFlashGpuEngine*    eng,
+    id<MTLBuffer>                tok_ids_buf,
+    NSUInteger                   tok_ids_off,
+    id<MTLBuffer>                ragged_buf,
+    id<MTLBuffer>                prev_in_buf,
+    id<MTLBuffer>                prev_out_buf,
+    id<MTLBuffer>                prev_snaps_buf,
+    uint32_t                     M_total,
+    uint32_t                     num_streams,
+    bool                         is_ragged,
+    uint32_t                     save_snap_mask,
+    uint32_t                     tree_mode,
+    bool                         update_prev
+) {
+    const uint32_t rdt = eng->bundle ? sqf_ple_effective_row_dtype(&eng->bundle->ple_header)
+                                     : STRATA_QWEN_FLASH_DTYPE_Q4_A;
+    id<MTLComputePipelineState> pso = (rdt == STRATA_QWEN_FLASH_DTYPE_Q8_0)
+        ? eng->pso_ple_hash_gather_q8 : eng->pso_ple_hash_gather_q4a;
+    SqfPleGpuGatherParams gp{};
+    gp.M_total        = M_total;
+    gp.num_streams    = num_streams;
+    gp.is_ragged      = is_ragged ? 1U : 0U;
+    gp.save_snap_mask = save_snap_mask;
+    gp.tree_mode      = tree_mode;
+    gp.out_dtype      = 0U; // Direct FP16 into `b_ple_emb_f16` (skips F32->F16 cast!)
+    gp.update_prev    = update_prev ? 1U : 0U;
+    gp.pad0           = 0U;
+
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:eng->b_ple_table offset:0 atIndex:0];
+    [enc setBuffer:tok_ids_buf offset:tok_ids_off atIndex:1];
+    [enc setBuffer:(ragged_buf ? ragged_buf : tok_ids_buf) offset:0 atIndex:2];
+    [enc setBuffer:prev_in_buf offset:0 atIndex:3];
+    [enc setBuffer:prev_out_buf offset:0 atIndex:4];
+    [enc setBuffer:(prev_snaps_buf ? prev_snaps_buf : prev_out_buf) offset:0 atIndex:5];
+    [enc setBuffer:eng->b_ple_emb_f16 offset:0 atIndex:6];
+    [enc setBuffer:eng->b_ple_emb_f32 offset:0 atIndex:7];
+    [enc setBuffer:eng->b_ple_meta offset:0 atIndex:8];
+    [enc setBytes:&gp length:sizeof(gp) atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(eng->ple_gpu_meta.ngram_heads, M_total, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+    if (update_prev) {
+        uint32_t zeros[kMaxSwarmBatch] = {};
+        sqf_encode_ple_prev_commit_or_rollback(
+            enc, eng, prev_out_buf, prev_in_buf, zeros,
+            std::min<uint32_t>(num_streams, kMaxSwarmBatch), 1U);
+    }
+}
+
+// Quantize a single `Q8_0` `lm_head` row into `Q4_A` inside the 32K SLC-pinned FR-Spec shortlist buffer!
+inline void sqf_frspec_pack_q8_row_to_q4(
+    const StrataQwenFlashGpuEngine* eng,
+    uint32_t                        dst_row,
+    uint32_t                        src_row
+) {
+    if (!eng || !eng->bundle || !eng->bundle->part1_base || !eng->b_frspec_lm_head) return;
+    const uint32_t cols    = eng->frspec_lm_head_desc.cols;
+    const uint32_t n_grp   = cols / 64U;
+    const uint32_t n_u32   = cols / 8U;
+    const int8_t*  src_w   = reinterpret_cast<const int8_t*>(
+        eng->bundle->part1_base + eng->hdr1.lm_head.weight_off + static_cast<uint64_t>(src_row) * cols);
+    const uint16_t* src_s  = reinterpret_cast<const uint16_t*>(
+        eng->bundle->part1_base + eng->hdr1.lm_head.scales_off + static_cast<uint64_t>(src_row) * n_grp * sizeof(uint16_t));
+
+    uint8_t*  dst_base = reinterpret_cast<uint8_t*>([eng->b_frspec_lm_head contents]);
+    uint32_t* dst_w    = reinterpret_cast<uint32_t*>(
+        dst_base + eng->frspec_lm_head_desc.weight_off + static_cast<uint64_t>(dst_row) * n_u32 * sizeof(uint32_t));
+    uint16_t* dst_s    = reinterpret_cast<uint16_t*>(
+        dst_base + eng->frspec_lm_head_desc.scales_off + static_cast<uint64_t>(dst_row) * n_grp * sizeof(uint16_t));
+    uint16_t* dst_b    = reinterpret_cast<uint16_t*>(
+        dst_base + eng->frspec_lm_head_desc.biases_off + static_cast<uint64_t>(dst_row) * n_grp * sizeof(uint16_t));
+
+    for (uint32_t g = 0U; g < n_grp; ++g) {
+        const float sc8 = sqf_f16_to_f32(src_s[g]);
+        const int8_t* qw = src_w + g * 64U;
+        float vals[64];
+        float lo = 1e30f;
+        float hi = -1e30f;
+        for (uint32_t i = 0U; i < 64U; ++i) {
+            const float v = static_cast<float>(qw[i]) * sc8;
+            vals[i] = v;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        const float sc4    = (hi > lo) ? ((hi - lo) * (1.0f / 15.0f)) : 0.0f;
+        const float inv_sc = (sc4 > 1e-12f) ? (1.0f / sc4) : 0.0f;
+        dst_s[g] = sqf_f32_to_f16(sc4);
+        dst_b[g] = sqf_f32_to_f16(lo);
+        for (uint32_t u = 0U; u < 8U; ++u) {
+            uint32_t word = 0U;
+            for (uint32_t j = 0U; j < 8U; ++j) {
+                const float qf = (vals[u * 8U + j] - lo) * inv_sc;
+                const int   qi = std::clamp<int>(static_cast<int>(std::lrintf(qf)), 0, 15);
+                word |= (static_cast<uint32_t>(qi) << (4U * j));
+            }
+            dst_w[g * 8U + u] = word;
+        }
+    }
+}
+
+void sqf_frspec_pack_q8_to_q4_all(StrataQwenFlashGpuEngine* eng) {
+    if (!eng || !eng->b_frspec_lm_head || !eng->b_frspec_ids || eng->frspec_shortlist_size == 0U) return;
+    const uint32_t* ids = reinterpret_cast<const uint32_t*>([eng->b_frspec_ids contents]);
+    const uint32_t  n   = eng->frspec_shortlist_size;
+    dispatch_queue_t q  = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_apply(n, q, ^(size_t r) {
+        sqf_frspec_pack_q8_row_to_q4(eng, static_cast<uint32_t>(r), ids[r]);
+    });
+}
+
+bool sqf_ensure_batch_workspaces(StrataQwenFlashGpuEngine* eng, uint32_t req_rows) {
+    if (!eng || req_rows <= kMaxSpecBatch) return true;
+    if (eng->batch_ws_cap >= req_rows && eng->b_batch_logits && eng->b_batch_sample_v &&
+        eng->b_batch_sample_i && eng->b_batch_sample_lse) {
+        return true;
+    }
+    const uint32_t new_cap = std::max<uint32_t>(req_rows, kMaxSwarmBatch);
+    const uint32_t V       = eng->cfg.vocab_size;
+    id<MTLDevice>  dev     = eng->device;
+    id<MTLBuffer>  bl = sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(new_cap) * V * sizeof(float));
+    id<MTLBuffer>  sv = sqf_alloc_private_aligned(dev, static_cast<size_t>(new_cap) * 64ULL * 64ULL * sizeof(float));
+    id<MTLBuffer>  si = sqf_alloc_private_aligned(dev, static_cast<size_t>(new_cap) * 64ULL * 64ULL * sizeof(uint32_t));
+    id<MTLBuffer>  sl = sqf_alloc_private_aligned(dev, static_cast<size_t>(new_cap) * 64ULL * sizeof(float));
+    if (!bl || !sv || !si || !sl) return false;
+    if (@available(macOS 15.0, *)) {
+        if (eng->residency_set) {
+            if (eng->b_batch_logits)     [eng->residency_set removeAllocation:eng->b_batch_logits];
+            if (eng->b_batch_sample_v)   [eng->residency_set removeAllocation:eng->b_batch_sample_v];
+            if (eng->b_batch_sample_i)   [eng->residency_set removeAllocation:eng->b_batch_sample_i];
+            if (eng->b_batch_sample_lse) [eng->residency_set removeAllocation:eng->b_batch_sample_lse];
+            [eng->residency_set addAllocation:bl];
+            [eng->residency_set addAllocation:sv];
+            [eng->residency_set addAllocation:si];
+            [eng->residency_set addAllocation:sl];
+            [eng->residency_set commit];
+        }
+    }
+    eng->b_batch_logits     = bl;
+    eng->b_batch_sample_v   = sv;
+    eng->b_batch_sample_i   = si;
+    eng->b_batch_sample_lse = sl;
+    eng->batch_ws_cap       = new_cap;
     return true;
+}
+
+bool sqf_ensure_batch_spec_snaps(StrataQwenFlashGpuEngine* eng, uint32_t req_snaps) {
+    if (!eng) return false;
+    const uint32_t need = std::max<uint32_t>(req_snaps, 1U);
+    if (eng->batch_snaps_cap >= need && eng->b_batch_conv_snaps && eng->b_batch_rec_snaps &&
+        eng->b_batch_ple_snaps && eng->b_batch_mtp_hc) {
+        return true;
+    }
+    const uint32_t new_cap  = ((std::max<uint32_t>(need, 16U) + 15U) / 16U) * 16U;
+    const uint32_t num_lin  = std::max<uint32_t>(1U, eng->cfg.num_linear_layers);
+    const uint32_t hc_dim   = eng->cfg.hc_count * eng->cfg.hidden_size;
+    const size_t   conv_sz  = static_cast<size_t>(num_lin) * new_cap * eng->conv_layer_stride;
+    const size_t   rec_sz   = static_cast<size_t>(num_lin) * new_cap * eng->rec_layer_stride;
+    const size_t   ple_sz   = static_cast<size_t>(new_cap) * std::max<uint64_t>(4096ULL, eng->ple_state_bytes);
+    const size_t   mtp_sz   = static_cast<size_t>(kMaxSwarmSpecBatch) * hc_dim * sizeof(float);
+    id<MTLDevice>  dev      = eng->device;
+    id<MTLBuffer>  bc       = sqf_alloc_private_aligned(dev, conv_sz);
+    id<MTLBuffer>  br       = sqf_alloc_private_aligned(dev, rec_sz);
+    id<MTLBuffer>  bp       = sqf_alloc_private_aligned(dev, ple_sz);
+    id<MTLBuffer>  bm       = eng->b_batch_mtp_hc ? eng->b_batch_mtp_hc : sqf_alloc_private_aligned(dev, mtp_sz);
+    if (!bc || !br || !bp || !bm) return false;
+    if (@available(macOS 15.0, *)) {
+        if (eng->residency_set) {
+            if (eng->b_batch_conv_snaps) [eng->residency_set removeAllocation:eng->b_batch_conv_snaps];
+            if (eng->b_batch_rec_snaps)  [eng->residency_set removeAllocation:eng->b_batch_rec_snaps];
+            if (eng->b_batch_ple_snaps)  [eng->residency_set removeAllocation:eng->b_batch_ple_snaps];
+            [eng->residency_set addAllocation:bc];
+            [eng->residency_set addAllocation:br];
+            [eng->residency_set addAllocation:bp];
+            if (!eng->b_batch_mtp_hc) [eng->residency_set addAllocation:bm];
+            [eng->residency_set commit];
+        }
+    }
+    eng->b_batch_conv_snaps = bc;
+    eng->b_batch_rec_snaps  = br;
+    eng->b_batch_ple_snaps  = bp;
+    eng->b_batch_mtp_hc     = bm;
+    eng->batch_snaps_cap    = new_cap;
+    return true;
+}
+
+bool sqf_ensure_vis_emb_stage(StrataQwenFlashGpuEngine* eng, uint32_t req_rows) {
+    if (!eng || req_rows == 0U) return true;
+    if (eng->vis_stage_cap >= req_rows && eng->b_vis_emb_stage != nil) return true;
+    const uint32_t new_cap = std::max<uint32_t>(req_rows, 256U);
+    const size_t   bytes   = static_cast<size_t>(new_cap) * eng->cfg.hidden_size * sizeof(float);
+    id<MTLBuffer>  buf     = sqf_alloc_shared_prefaulted(eng->device, bytes);
+    if (!buf) return false;
+    if (@available(macOS 15.0, *)) {
+        if (eng->residency_set) {
+            if (eng->b_vis_emb_stage) [eng->residency_set removeAllocation:eng->b_vis_emb_stage];
+            [eng->residency_set addAllocation:buf];
+            [eng->residency_set commit];
+        }
+    }
+    eng->b_vis_emb_stage = buf;
+    eng->vis_stage_cap   = new_cap;
+    return true;
+}
+
+inline float sqf_sanitize_min_p(float min_p) {
+    if (!(min_p > 0.0f) || std::isnan(min_p)) return 0.0f;
+    return std::min<float>(min_p, 1.0f);
+}
+
+inline bool sqf_bv_is_full_vocab(const StrataQwenFlashSamplingParams* sp) {
+    if (!sp || sp->greedy || sp->temperature <= 0.0f) return false;
+    const bool has_top_k = (sp->top_k > 0U && sp->top_k <= 64U);
+    const bool has_top_p = (sp->top_p > 0.0f && sp->top_p < 1.0f);
+    const bool has_min_p = (sqf_sanitize_min_p(sp->min_p) > 0.0f);
+    return (!has_top_k) && (!has_top_p) && (!has_min_p);
+}
+
+inline uint32_t sqf_bv_effective_sparse_topk(const StrataQwenFlashSamplingParams* sp) {
+    if (!sp) return 20U;
+    if (sp->top_k > 0U && sp->top_k <= 64U) return sp->top_k;
+    return 64U;
+}
+
+inline uint64_t sqf_query_host_memsize() {
+    uint64_t memsize = 0ULL;
+    size_t   len     = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
+        return memsize;
+    }
+    return 0ULL;
 }
 
 bool sqf_ple_all_cached(
@@ -2627,6 +5071,80 @@ inline uint64_t sqf_align_256(uint64_t x) {
     return (x + 255ULL) & ~255ULL;
 }
 
+inline void sqf_encode_zero_buffer_off(
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLComputePipelineState>  pso_zero,
+    id<MTLBuffer>                buf,
+    NSUInteger                   byte_off,
+    size_t                       byte_len
+) {
+    const uint32_t count_u4 = static_cast<uint32_t>((byte_len + 15ULL) / 16ULL);
+    if (count_u4 == 0U || !buf || !pso_zero) return;
+    [enc setComputePipelineState:pso_zero];
+    [enc setBuffer:buf offset:byte_off atIndex:0];
+    [enc setBytes:&count_u4 length:sizeof(uint32_t) atIndex:1];
+    const uint32_t tg = 256U;
+    [enc dispatchThreadgroups:MTLSizeMake((count_u4 + tg - 1U) / tg, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+}
+
+inline bool sqf_can_use_q4_i8_1pass(
+    const StrataQwenFlashGpuEngine*   eng,
+    const StrataQwenFlashQuantMatrix& mat,
+    uint32_t                          M_valid,
+    uint32_t                          M_padded,
+    bool                              force_gemv
+) {
+    if (!eng || !eng->int8_prefill_enabled || force_gemv || !eng->has_nax) return false;
+    if (M_valid < 64U || (M_padded % 32U) != 0U) return false;
+    if ((mat.cols % 64U) != 0U || (mat.rows_padded % 64U) != 0U) return false;
+    // Skip INT8 quant overhead when K <= 512 or N < 512 (e.g. `shared_down_proj [2048, 512]`: FP16 DB NAX is faster!)
+    if (mat.cols < 1024U || mat.rows_logical < 512U) return false;
+    return eng->pso_quant_f16_to_i8_k64_xsum != nil &&
+           eng->pso_q4a_gemm_nax_i8_q8m_m32 != nil &&
+           eng->pso_q4a_gemm_nax_i8_q8m_m64 != nil &&
+           eng->pso_q4a_gemm_nax_i8_q8m_m128 != nil &&
+           eng->b_x_i8 != nil && eng->b_x_sc != nil && eng->b_x_sum_f16 != nil;
+}
+
+inline bool sqf_can_use_q8_i8_1pass(
+    const StrataQwenFlashGpuEngine* eng,
+    uint32_t                        rows,
+    uint32_t                        cols,
+    uint32_t                        M_valid,
+    uint32_t                        M_padded,
+    bool                            force_gemv
+) {
+    if (!eng || !eng->int8_prefill_enabled || force_gemv || !eng->has_nax) return false;
+    if (M_valid < 64U || (M_padded % 32U) != 0U) return false;
+    if ((cols % 64U) != 0U || rows < 512U || cols < 512U) return false;
+    return eng->pso_quant_f16_to_i8_k64_xsum != nil &&
+           eng->pso_q8_gemm_nax_i8_fp32_m32 != nil &&
+           eng->pso_q8_gemm_nax_i8_fp32_m64 != nil &&
+           eng->pso_q8_gemm_nax_i8_fp32_m128 != nil &&
+           eng->b_x_i8 != nil && eng->b_x_sc != nil && eng->b_x_sum_f16 != nil;
+}
+
+void sqf_encode_quant_x_i8_k64(
+    id<MTLComputeCommandEncoder> enc,
+    StrataQwenFlashGpuEngine*    eng,
+    id<MTLBuffer>                x_in_f16,
+    NSUInteger                   x_off,
+    uint32_t                     M_valid,
+    uint32_t                     M_padded,
+    uint32_t                     K
+) {
+    SqfI8QuantParamsHost qp{M_valid, M_padded, 0U, 0U, K, 0U, 0U, 0U};
+    [enc setComputePipelineState:eng->pso_quant_f16_to_i8_k64_xsum];
+    [enc setBuffer:x_in_f16 offset:x_off atIndex:0];
+    [enc setBuffer:eng->b_x_i8 offset:0 atIndex:1];
+    [enc setBuffer:eng->b_x_sc offset:0 atIndex:2];
+    [enc setBuffer:eng->b_x_sum_f16 offset:0 atIndex:3];
+    [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(K / 64U, (M_padded + 15U) / 16U, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
 inline bool sqf_can_use_q4_i8(
     const StrataQwenFlashGpuEngine*   eng,
     const StrataQwenFlashQuantMatrix& mat,
@@ -2637,9 +5155,13 @@ inline bool sqf_can_use_q4_i8(
     uint64_t*                         off_w_i8_out = nullptr,
     uint64_t*                         off_w_sc_out = nullptr
 ) {
+    if (sqf_can_use_q4_i8_1pass(eng, mat, M_valid, M_padded, force_gemv)) {
+        return true;
+    }
     if (!eng || !eng->int8_prefill_enabled || force_gemv || !eng->has_nax) return false;
-    if (M_valid < 32U || M_padded < 32U) return false;
+    if (M_valid < 64U || M_padded < 64U) return false;
     if ((mat.cols % 64U) != 0U || (mat.rows_padded % 64U) != 0U) return false;
+    if (mat.cols < 1024U || mat.rows_logical < 512U) return false;
     if (!eng->b_moe_down_part || !eng->pso_quant_f16_to_i8_row || !eng->pso_q4_requant_row_i8) return false;
     const uint64_t x_i8_b   = static_cast<uint64_t>(M_padded) * mat.cols;
     const uint64_t off_x_sc = sqf_align_256(x_i8_b);
@@ -2651,6 +5173,53 @@ inline bool sqf_can_use_q4_i8(
     if (off_w_i8_out) *off_w_i8_out = off_w_i8;
     if (off_w_sc_out) *off_w_sc_out = off_w_sc;
     return true;
+}
+
+inline bool sqf_can_reuse_x_i8(
+    const StrataQwenFlashGpuEngine*   eng,
+    const StrataQwenFlashQuantMatrix& mat,
+    uint32_t                          M_valid,
+    uint32_t                          M_padded,
+    bool                              force_gemv
+) {
+    if (sqf_qmat_is_q8(&mat)) {
+        return sqf_can_use_q8_i8_1pass(eng, mat.rows_logical, mat.cols, M_valid, M_padded, force_gemv);
+    }
+    return sqf_can_use_q4_i8(eng, mat, M_valid, M_padded, force_gemv);
+}
+
+inline void sqf_encode_embed_lookup(
+    id<MTLComputeCommandEncoder> enc,
+    StrataQwenFlashGpuEngine*    eng,
+    id<MTLBuffer>                tok_ids_buf,
+    NSUInteger                   tok_byte_off,
+    id<MTLBuffer>                out_buf,
+    uint32_t                     M,
+    uint32_t                     hc_tile_count
+) {
+    const uint32_t D = eng->cfg.hidden_size;
+    const uint32_t V = eng->cfg.vocab_size;
+    SqfEmbedParamsHost ep{M, D, V, hc_tile_count};
+    if (sqf_qmat_is_q8(&eng->hdr0.embed_tokens)) {
+        [enc setComputePipelineState:eng->pso_embed_q8];
+        [enc setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.weight_off) atIndex:0];
+        [enc setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.scales_off) atIndex:1];
+        [enc setBuffer:tok_ids_buf offset:tok_byte_off atIndex:2];
+        [enc setBuffer:out_buf offset:0 atIndex:3];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(256U, std::max<uint32_t>(32U, D / 16U)), 1, 1)];
+    } else {
+        [enc setComputePipelineState:eng->pso_embed_q4];
+        [enc setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.weight_off) atIndex:0];
+        [enc setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.scales_off) atIndex:1];
+        [enc setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.biases_off) atIndex:2];
+        [enc setBuffer:tok_ids_buf offset:tok_byte_off atIndex:3];
+        [enc setBuffer:out_buf offset:0 atIndex:4];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(256U, std::max<uint32_t>(32U, D / 32U)), 1, 1)];
+    }
 }
 
 void sqf_encode_quant_x_i8(
@@ -2692,6 +5261,168 @@ void sqf_encode_q4_linear(
     bool force_gemv,
     bool skip_x_quant = false
 ) {
+    // Handle `Q8_0` `QuantMatrix` seamlessly (v2 `Cfg_B++` untied `lm_head.weight`!)
+    if (sqf_qmat_is_q8(&mat)) {
+        if (sqf_can_use_q8_i8_1pass(eng, mat.rows_logical, mat.cols, M_valid, M_padded, force_gemv)) {
+            if (!skip_x_quant) {
+                sqf_encode_quant_x_i8_k64(enc, eng, x_in_f16, x_off, M_valid, M_padded, mat.cols);
+            }
+            const uint32_t n_padded = (mat.rows_padded + 63U) & ~63U;
+            const bool     use_m128 = (M_padded >= 128U) && ((M_padded % 128U) == 0U) &&
+                                      ((n_padded / 64U) * (M_padded / 128U) >= 40U);
+            const bool     use_m64  = !use_m128 && ((M_padded % 64U) == 0U);
+            const uint32_t bm       = use_m128 ? 128U : (use_m64 ? 64U : 32U);
+            const uint32_t th       = use_m128 ? 256U : (use_m64 ? 128U : 64U);
+            id<MTLComputePipelineState> pso = use_m128 ? eng->pso_q8_gemm_nax_i8_fp32_m128
+                                            : (use_m64 ? eng->pso_q8_gemm_nax_i8_fp32_m64
+                                                       : eng->pso_q8_gemm_nax_i8_fp32_m32);
+            SqfNaxGemmParamsHost p{M_valid, M_padded, mat.rows_logical, n_padded, mat.cols, out_mode, 0U, 0U};
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.scales_off) atIndex:1];
+            [enc setBuffer:eng->b_x_i8 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_x_sc offset:0 atIndex:3];
+            [enc setBuffer:(y_f16 ? y_f16 : x_in_f16) offset:(y_f16 ? y_f16_off : 0U) atIndex:4];
+            [enc setBuffer:(y_f32 ? y_f32 : x_in_f16) offset:(y_f32 ? y_f32_off : 0U) atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(n_padded / 64U, M_padded / bm, 1)
+                threadsPerThreadgroup:MTLSizeMake(th, 1, 1)];
+            return;
+        }
+        if (!force_gemv && eng->has_nax && ((mat.cols % 64U) == 0U) &&
+            M_padded >= 64U && ((M_padded % 64U) == 0U) &&
+            eng->q8_dense_regnax_enabled && eng->pso_q8_gemm_reg_nax_m64) {
+            const uint32_t n_padded = (mat.rows_padded + 63U) & ~63U;
+            const bool     use_m128 = (M_padded >= 128U) && ((M_padded % 128U) == 0U) && eng->pso_q8_gemm_reg_nax_m128 &&
+                                      ((n_padded / 64U) * (M_padded / 128U) >= 40U);
+            const uint32_t bm       = use_m128 ? 128U : 64U;
+            const uint32_t th       = use_m128 ? 256U : 128U;
+            SqfNaxGemmParamsHost p{M_valid, M_padded, mat.rows_logical, n_padded, mat.cols, out_mode, 0U, 0U};
+            [enc setComputePipelineState:(use_m128 ? eng->pso_q8_gemm_reg_nax_m128 : eng->pso_q8_gemm_reg_nax_m64)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.scales_off) atIndex:1];
+            [enc setBuffer:x_in_f16 offset:x_off atIndex:2];
+            [enc setBuffer:(y_f16 ? y_f16 : x_in_f16) offset:(y_f16 ? y_f16_off : 0U) atIndex:3];
+            [enc setBuffer:(y_f32 ? y_f32 : x_in_f16) offset:(y_f32 ? y_f32_off : 0U) atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(n_padded / 64U, M_padded / bm, 1)
+                threadsPerThreadgroup:MTLSizeMake(th, 1, 1)];
+            return;
+        }
+        if (!force_gemv && eng->has_nax && ((mat.cols % 64U) == 0U) &&
+            M_padded >= 64U && ((M_padded % 64U) == 0U) && eng->pso_q8_gemm_nax_db_m64) {
+            const uint32_t n_padded = (mat.rows_padded + 63U) & ~63U;
+            const bool     use_m128 = (M_padded >= 128U) && ((M_padded % 128U) == 0U) && eng->pso_q8_gemm_nax_db_m128 &&
+                                      ((n_padded / 64U) * (M_padded / 128U) >= 40U);
+            const uint32_t bm       = use_m128 ? 128U : 64U;
+            SqfNaxGemmParamsHost p{M_valid, M_padded, mat.rows_logical, n_padded, mat.cols, out_mode, 0U, 0U};
+            [enc setComputePipelineState:(use_m128 ? eng->pso_q8_gemm_nax_db_m128 : eng->pso_q8_gemm_nax_db_m64)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.scales_off) atIndex:1];
+            [enc setBuffer:x_in_f16 offset:x_off atIndex:2];
+            [enc setBuffer:(y_f16 ? y_f16 : x_in_f16) offset:(y_f16 ? y_f16_off : 0U) atIndex:3];
+            [enc setBuffer:(y_f32 ? y_f32 : x_in_f16) offset:(y_f32 ? y_f32_off : 0U) atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(n_padded / 64U, M_padded / bm, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
+        // Stage 3: `SQF_CONST_M`-Specialized Native `half4` FMA Dense Decode `Q8_0` GEMV (`LinOut`, `QSA_O`; `lm_head` stays exact!)
+        if (eng->fast_q8_gemv_enabled && mat.rows_logical <= 16384U && ((mat.cols % 64U) == 0U)) {
+            const bool use_4l = (mat.cols <= 1024U) && (mat.rows_logical > 1024U);
+            const uint32_t th = use_4l ? 64U : 128U;
+            const uint32_t gx = use_4l ? ((mat.rows_logical + 15U) / 16U) : ((mat.rows_logical + 7U) / 8U);
+            for (uint32_t m0 = 0U; m0 < M_valid; m0 += kMaxSpecBatch) {
+                const uint32_t mb = std::min<uint32_t>(kMaxSpecBatch, M_valid - m0);
+                SqfGemvBatchParamsHost p{mb, mat.rows_logical, mat.cols, out_mode};
+                id<MTLComputePipelineState> pso = use_4l
+                    ? sqf_get_pso_m(eng, eng->pso_q8_gemv_dense_4l_h4_m[mb - 1U], "sqf_q8_gemv_dense_4l_h4", mb)
+                    : sqf_get_pso_m(eng, eng->pso_q8_gemv_dense_16l_h4_m[mb - 1U], "sqf_q8_gemv_dense_16l_h4", mb);
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.weight_off) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.scales_off) atIndex:1];
+                [enc setBuffer:x_in_f16 offset:(x_off + static_cast<NSUInteger>(m0) * mat.cols * sizeof(uint16_t)) atIndex:2];
+                [enc setBuffer:(y_f16 ? y_f16 : x_in_f16)
+                        offset:(y_f16 ? (y_f16_off + static_cast<NSUInteger>(m0) * mat.rows_logical * sizeof(uint16_t)) : 0U)
+                       atIndex:3];
+                [enc setBuffer:(y_f32 ? y_f32 : x_in_f16)
+                        offset:(y_f32 ? (y_f32_off + static_cast<NSUInteger>(m0) * mat.rows_logical * sizeof(float)) : 0U)
+                       atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(th, 1, 1)];
+            }
+            return;
+        }
+        // Exact 16-lane `Q8_0` LM Head GEMV (`sqf_q8_lm_head_gemv_batch` — 100% bit-exact to Bitplane Stage 2!)
+        // `M >= 5`: 8 tokens/TG variant reads the weights ONCE per 8 rows (was 2x for M=5..8; 0.0 ULP identical).
+        if (eng->pso_q8_lm_head_gemv_batch) {
+            const bool use_g8 = (M_valid > 4U) && eng->lm_gemv8_enabled && eng->pso_q8_lm_head_gemv_batch8;
+            SqfGemvBatchParamsHost p{M_valid, mat.rows_logical, mat.cols, out_mode};
+            [enc setComputePipelineState:(use_g8 ? eng->pso_q8_lm_head_gemv_batch8 : eng->pso_q8_lm_head_gemv_batch)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.scales_off) atIndex:1];
+            [enc setBuffer:x_in_f16 offset:x_off atIndex:2];
+            [enc setBuffer:(y_f16 ? y_f16 : x_in_f16) offset:(y_f16 ? y_f16_off : 0U) atIndex:3];
+            [enc setBuffer:(y_f32 ? y_f32 : x_in_f16) offset:(y_f32 ? y_f32_off : 0U) atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((mat.rows_logical + 7U) / 8U,
+                                                  use_g8 ? ((M_valid + 7U) / 8U) : ((M_valid + 3U) / 4U), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
+        // Legacy fallback (`sqf_q8_gemv_batch` in chunks of 8)
+        for (uint32_t m0 = 0U; m0 < M_valid; m0 += kMaxSpecBatch) {
+            const uint32_t mb = std::min<uint32_t>(kMaxSpecBatch, M_valid - m0);
+            SqfGemvBatchParamsHost p{mb, mat.rows_logical, mat.cols, out_mode};
+            [enc setComputePipelineState:eng->pso_q8_gemv_batch];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.scales_off) atIndex:1];
+            [enc setBuffer:x_in_f16 offset:(x_off + static_cast<NSUInteger>(m0) * mat.cols * sizeof(uint16_t)) atIndex:2];
+            [enc setBuffer:(y_f16 ? y_f16 : x_in_f16)
+                    offset:(y_f16 ? (y_f16_off + static_cast<NSUInteger>(m0) * mat.rows_logical * sizeof(uint16_t)) : 0U)
+                   atIndex:3];
+            [enc setBuffer:(y_f32 ? y_f32 : x_in_f16)
+                    offset:(y_f32 ? (y_f32_off + static_cast<NSUInteger>(m0) * mat.rows_logical * sizeof(float)) : 0U)
+                   atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((mat.rows_logical + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        return;
+    }
+
+    // 1. Lossless 1-Pass `q - 8` Per-K64 INT8 NAX Prefill (`sqf_q4a_gemm_nax_i8_q8m_m{128,64,32}`, 0 per-row loss!)
+    if (sqf_can_use_q4_i8_1pass(eng, mat, M_valid, M_padded, force_gemv)) {
+        if (!skip_x_quant) {
+            sqf_encode_quant_x_i8_k64(enc, eng, x_in_f16, x_off, M_valid, M_padded, mat.cols);
+        }
+        const bool     use_m128 = (M_padded >= 128U) && ((M_padded % 128U) == 0U) &&
+                                  ((mat.rows_padded / 64U) * (M_padded / 128U) >= 40U);
+        const bool     use_m64  = !use_m128 && ((M_padded % 64U) == 0U);
+        const uint32_t bm       = use_m128 ? 128U : (use_m64 ? 64U : 32U);
+        const uint32_t th       = use_m128 ? 256U : (use_m64 ? 128U : 64U);
+        id<MTLComputePipelineState> pso = use_m128 ? eng->pso_q4a_gemm_nax_i8_q8m_m128
+                                        : (use_m64 ? eng->pso_q4a_gemm_nax_i8_q8m_m64
+                                                   : eng->pso_q4a_gemm_nax_i8_q8m_m32);
+        SqfNaxGemmParamsHost p{
+            M_valid, M_padded, mat.rows_logical, mat.rows_padded, mat.cols, out_mode, 0U, 0U
+        };
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.weight_off) atIndex:0];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.scales_off) atIndex:1];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.biases_off) atIndex:2];
+        [enc setBuffer:eng->b_x_i8 offset:0 atIndex:3];
+        [enc setBuffer:eng->b_x_sc offset:0 atIndex:4];
+        [enc setBuffer:eng->b_x_sum_f16 offset:0 atIndex:5];
+        [enc setBuffer:(y_f16 ? y_f16 : x_in_f16) offset:(y_f16 ? y_f16_off : 0U) atIndex:6];
+        [enc setBuffer:(y_f32 ? y_f32 : x_in_f16) offset:(y_f32 ? y_f32_off : 0U) atIndex:7];
+        [enc setBytes:&p length:sizeof(p) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(mat.rows_padded / 64U, M_padded / bm, 1)
+            threadsPerThreadgroup:MTLSizeMake(th, 1, 1)];
+        return;
+    }
+
     uint64_t off_x_sc = 0ULL, off_w_i8 = 0ULL, off_w_sc = 0ULL;
     if (sqf_can_use_q4_i8(eng, mat, M_valid, M_padded, force_gemv, &off_x_sc, &off_w_i8, &off_w_sc)) {
         if (!skip_x_quant) {
@@ -2739,6 +5470,26 @@ void sqf_encode_q4_linear(
 
     const bool use_nax = !force_gemv && eng->has_nax && ((mat.cols % 64U) == 0U);
     if (use_nax) {
+        // Exact FP16 Morton Double-Buffered NAX (`W[2][64][64]`, 1 barrier/K64 -> 54-56 TFLOPS!)
+        if (M_padded >= 64U && ((M_padded % 64U) == 0U) && eng->pso_q4a_gemm_nax_db_m64) {
+            const bool     use_m128 = (M_padded >= 128U) && ((M_padded % 128U) == 0U) && eng->pso_q4a_gemm_nax_db_m128 &&
+                                      ((mat.rows_padded / 64U) * (M_padded / 128U) >= 40U);
+            const uint32_t bm       = use_m128 ? 128U : 64U;
+            SqfNaxGemmParamsHost p{
+                M_valid, M_padded, mat.rows_logical, mat.rows_padded, mat.cols, out_mode, 0U, 0U
+            };
+            [enc setComputePipelineState:(use_m128 ? eng->pso_q4a_gemm_nax_db_m128 : eng->pso_q4a_gemm_nax_db_m64)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.scales_off) atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mat.biases_off) atIndex:2];
+            [enc setBuffer:x_in_f16 offset:x_off atIndex:3];
+            [enc setBuffer:(y_f16 ? y_f16 : x_in_f16) offset:(y_f16 ? y_f16_off : 0U) atIndex:4];
+            [enc setBuffer:(y_f32 ? y_f32 : x_in_f16) offset:(y_f32 ? y_f32_off : 0U) atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(mat.rows_padded / 64U, M_padded / bm, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         const uint32_t n_tiles   = mat.rows_padded / 64U;
         const uint32_t tiles_m64 = n_tiles * ((M_padded + 63U) / 64U);
         const uint32_t tiles_m32 = n_tiles * ((M_padded + 31U) / 32U);
@@ -2842,10 +5593,73 @@ void sqf_encode_f16_linear(
         sqf_q8_slice_layout(rows, cols, &wb, nullptr);
         const NSUInteger w_off = static_cast<NSUInteger>(sl.offset);
         const NSUInteger s_off = static_cast<NSUInteger>(sl.offset + wb);
+
+        // Lossless Direct-Device Per-K64 INT8 NAX (`sqf_q8_gemm_nax_i8_fp32_m{128,64,32}`, 77.3 TOPS, 0 barriers!)
+        if (sqf_can_use_q8_i8_1pass(eng, rows, cols, M_valid, M_padded, force_gemv)) {
+            sqf_encode_quant_x_i8_k64(enc, eng, x_in_f16, x_off, M_valid, M_padded, cols);
+            const uint32_t n_padded = (rows + 63U) & ~63U;
+            const bool     use_m128 = (M_padded >= 128U) && ((M_padded % 128U) == 0U) &&
+                                      ((n_padded / 64U) * (M_padded / 128U) >= 40U);
+            const bool     use_m64  = !use_m128 && ((M_padded % 64U) == 0U);
+            const uint32_t bm       = use_m128 ? 128U : (use_m64 ? 64U : 32U);
+            const uint32_t th       = use_m128 ? 256U : (use_m64 ? 128U : 64U);
+            id<MTLComputePipelineState> pso = use_m128 ? eng->pso_q8_gemm_nax_i8_fp32_m128
+                                            : (use_m64 ? eng->pso_q8_gemm_nax_i8_fp32_m64
+                                                       : eng->pso_q8_gemm_nax_i8_fp32_m32);
+            SqfNaxGemmParamsHost p{M_valid, M_padded, rows, n_padded, cols, out_mode, 0U, 0U};
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:w_buf offset:w_off atIndex:0];
+            [enc setBuffer:w_buf offset:s_off atIndex:1];
+            [enc setBuffer:eng->b_x_i8 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_x_sc offset:0 atIndex:3];
+            [enc setBuffer:(y_f16 ? y_f16 : x_in_f16) offset:(y_f16 ? y_f16_off : 0U) atIndex:4];
+            [enc setBuffer:(y_f32 ? y_f32 : x_in_f16) offset:(y_f32 ? y_f32_off : 0U) atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(n_padded / 64U, M_padded / bm, 1)
+                threadsPerThreadgroup:MTLSizeMake(th, 1, 1)];
+            return;
+        }
+
         const bool use_nax = !force_gemv && eng->has_nax && ((cols % 64U) == 0U);
         if (use_nax) {
             const uint32_t n_padded  = (rows + 63U) & ~63U;
             const uint32_t n_tiles   = n_padded / 64U;
+            // Stage 2: Direct-Register `Reg-NAX` Q8_0 (`0 B` TG SRAM, `0` barriers!)
+            if (M_padded >= 64U && ((M_padded % 64U) == 0U) &&
+                eng->q8_dense_regnax_enabled && eng->pso_q8_gemm_reg_nax_m64) {
+                const bool     use_m128 = (M_padded >= 128U) && ((M_padded % 128U) == 0U) && eng->pso_q8_gemm_reg_nax_m128 &&
+                                          (n_tiles * (M_padded / 128U) >= 40U);
+                const uint32_t bm       = use_m128 ? 128U : 64U;
+                const uint32_t th       = use_m128 ? 256U : 128U;
+                SqfNaxGemmParamsHost p{M_valid, M_padded, rows, n_padded, cols, out_mode, 0U, 0U};
+                [enc setComputePipelineState:(use_m128 ? eng->pso_q8_gemm_reg_nax_m128 : eng->pso_q8_gemm_reg_nax_m64)];
+                [enc setBuffer:w_buf offset:w_off atIndex:0];
+                [enc setBuffer:w_buf offset:s_off atIndex:1];
+                [enc setBuffer:x_in_f16 offset:x_off atIndex:2];
+                [enc setBuffer:(y_f16 ? y_f16 : x_in_f16) offset:(y_f16 ? y_f16_off : 0U) atIndex:3];
+                [enc setBuffer:(y_f32 ? y_f32 : x_in_f16) offset:(y_f32 ? y_f32_off : 0U) atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(n_tiles, M_padded / bm, 1)
+                    threadsPerThreadgroup:MTLSizeMake(th, 1, 1)];
+                return;
+            }
+            // Exact FP16 Morton Double-Buffered Q8_0 NAX (`sqf_q8_gemm_nax_db_m{128,64}`)
+            if (M_padded >= 64U && ((M_padded % 64U) == 0U) && eng->pso_q8_gemm_nax_db_m64) {
+                const bool     use_m128 = (M_padded >= 128U) && ((M_padded % 128U) == 0U) && eng->pso_q8_gemm_nax_db_m128 &&
+                                          (n_tiles * (M_padded / 128U) >= 40U);
+                const uint32_t bm       = use_m128 ? 128U : 64U;
+                SqfNaxGemmParamsHost p{M_valid, M_padded, rows, n_padded, cols, out_mode, 0U, 0U};
+                [enc setComputePipelineState:(use_m128 ? eng->pso_q8_gemm_nax_db_m128 : eng->pso_q8_gemm_nax_db_m64)];
+                [enc setBuffer:w_buf offset:w_off atIndex:0];
+                [enc setBuffer:w_buf offset:s_off atIndex:1];
+                [enc setBuffer:x_in_f16 offset:x_off atIndex:2];
+                [enc setBuffer:(y_f16 ? y_f16 : x_in_f16) offset:(y_f16 ? y_f16_off : 0U) atIndex:3];
+                [enc setBuffer:(y_f32 ? y_f32 : x_in_f16) offset:(y_f32 ? y_f32_off : 0U) atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(n_tiles, M_padded / bm, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
             const uint32_t tiles_m64 = n_tiles * ((M_padded + 63U) / 64U);
             const uint32_t tiles_m32 = n_tiles * ((M_padded + 31U) / 32U);
             uint32_t m_tile = 64U;
@@ -2883,12 +5697,20 @@ void sqf_encode_f16_linear(
         }
 
         const bool use_8lane = (rows > 1024U) && (cols <= 1024U) && ((cols % 64U) == 0U);
-        id<MTLComputePipelineState> pso = use_8lane ? eng->pso_q8_gemv_8lane : eng->pso_q8_gemv_batch;
-        const uint32_t grid_x = use_8lane ? ((rows + 31U) / 32U) : ((rows + 7U) / 8U);
+        const bool use_fast_h4 = eng->fast_q8_gemv_enabled && ((cols % 64U) == 0U);
+        const uint32_t th = (use_fast_h4 && use_8lane) ? 64U : 128U;
+        const uint32_t grid_x = use_8lane
+            ? (use_fast_h4 ? ((rows + 15U) / 16U) : ((rows + 31U) / 32U))
+            : ((rows + 7U) / 8U);
 
         for (uint32_t m0 = 0U; m0 < M_valid; m0 += kMaxSpecBatch) {
             const uint32_t mb = std::min<uint32_t>(kMaxSpecBatch, M_valid - m0);
             SqfGemvBatchParamsHost p{mb, rows, cols, out_mode};
+            id<MTLComputePipelineState> pso = use_fast_h4
+                ? (use_8lane
+                    ? sqf_get_pso_m(eng, eng->pso_q8_gemv_dense_4l_h4_m[mb - 1U], "sqf_q8_gemv_dense_4l_h4", mb)
+                    : sqf_get_pso_m(eng, eng->pso_q8_gemv_dense_16l_h4_m[mb - 1U], "sqf_q8_gemv_dense_16l_h4", mb))
+                : (use_8lane ? eng->pso_q8_gemv_8lane : eng->pso_q8_gemv_batch);
             [enc setComputePipelineState:pso];
             [enc setBuffer:w_buf offset:w_off atIndex:0];
             [enc setBuffer:w_buf offset:s_off atIndex:1];
@@ -2909,7 +5731,7 @@ void sqf_encode_f16_linear(
             }
             [enc setBytes:&p length:sizeof(p) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(grid_x, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(th, 1, 1)];
         }
         return;
     }
@@ -3029,7 +5851,8 @@ void sqf_encode_hc_pre(
     uint32_t M_padded,
     bool write_x_f32,
     bool force_gemv,
-    bool skip_rmsnorm = false
+    bool skip_rmsnorm = false,
+    bool skip_inject = false
 ) {
     const uint32_t D      = eng->cfg.hidden_size;
     const uint32_t H      = eng->cfg.hc_count;
@@ -3044,17 +5867,37 @@ void sqf_encode_hc_pre(
         hc.input_mix_weight_up.shape0 == H * D &&
         hc.input_mix_weight_up.shape1 == R;
 
-    // 1. Grouped RMSNorm (`[M_valid, H * D]` -> `b_hc_norm_f16`, skip `40 MiB` `b_hc_norm_f32` write on NAX prefill!)
+    // 1. Grouped RMSNorm (+ Fused `block_inject` on NAX Prefill when H==4, D<=2560!)
     if (!skip_rmsnorm) {
-        SqfGroupedNormParamsHost np{M_valid, M_padded, H, D, eng->cfg.rms_norm_eps, use_up_blend_nax ? 0U : 1U, 0U, 0U};
-        [enc setComputePipelineState:eng->pso_grouped_rmsnorm];
-        [enc setBuffer:hc_buf offset:0 atIndex:0];
-        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.hc_norm.offset) atIndex:1];
-        [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:2];
-        [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:3];
-        [enc setBytes:&np length:sizeof(np) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(H, M_padded, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        const bool can_fuse_norm_inj =
+            !skip_inject && !force_gemv && eng->has_nax && M_valid > kMaxSpecBatch && use_up_blend_nax &&
+            eng->fused_hc_prefill_enabled && eng->pso_grouped_rmsnorm_inj_prefill != nil &&
+            H == 4U && D <= 2560U && ((D % 4U) == 0U) &&
+            hc.block_inject_weight.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
+            hc.block_inject_weight.shape0 == H && hc.block_inject_weight.shape1 == H * D;
+        if (can_fuse_norm_inj) {
+            SqfHcNormInjParamsHost np{M_valid, M_padded, D, eng->cfg.rms_norm_eps, inv_hc, 0U, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_grouped_rmsnorm_inj_prefill];
+            [enc setBuffer:hc_buf offset:0 atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.hc_norm.offset) atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.block_inject_weight.offset) atIndex:2];
+            [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_hc_inj_f32 offset:0 atIndex:4];
+            [enc setBytes:&np length:sizeof(np) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, M_padded, 1)
+                threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            skip_inject = true;
+        } else {
+            SqfGroupedNormParamsHost np{M_valid, M_padded, H, D, eng->cfg.rms_norm_eps, use_up_blend_nax ? 0U : 1U, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_grouped_rmsnorm];
+            [enc setBuffer:hc_buf offset:0 atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.hc_norm.offset) atIndex:1];
+            [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:3];
+            [enc setBytes:&np length:sizeof(np) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(H, M_padded, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     }
 
     // 2 + 3. Fused `down` + `block_inject` + `silu/2*sigmoid` (1 dispatch of `R+H` TGs saturating all 40 cores!)
@@ -3070,7 +5913,11 @@ void sqf_encode_hc_pre(
         SqfHcDownInjParamsHost hp{
             M_valid, R, H, hc.input_mix_weight_down.shape1, inv_hc, 1U, 0U, 0U
         };
-        [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q8_hc_down_inj_act_m[M_valid - 1U], "sqf_q8_hc_down_inj_act_batch", M_valid)];
+        const bool use_1sg = eng->fast_hc_dec_enabled;
+        id<MTLComputePipelineState> pso_dn = use_1sg
+            ? sqf_get_pso_m(eng, eng->pso_q8_hc_down_inj_1sg_m[M_valid - 1U], "sqf_q8_hc_down_inj_1sg_batch", M_valid)
+            : sqf_get_pso_m(eng, eng->pso_q8_hc_down_inj_act_m[M_valid - 1U], "sqf_q8_hc_down_inj_act_batch", M_valid);
+        [enc setComputePipelineState:pso_dn];
         [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_down.offset) atIndex:0];
         [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_down.offset + wb) atIndex:1];
         [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.block_inject_weight.offset) atIndex:2];
@@ -3079,7 +5926,7 @@ void sqf_encode_hc_pre(
         [enc setBuffer:eng->b_hc_inj_f32 offset:0 atIndex:5];
         [enc setBytes:&hp length:sizeof(hp) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(R + H, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            threadsPerThreadgroup:MTLSizeMake(use_1sg ? 32 : 128, 1, 1)];
     } else if (force_gemv && M_valid >= 1U && M_valid <= kMaxSpecBatch &&
         hc.input_mix_weight_down.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
         hc.block_inject_weight.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
@@ -3113,14 +5960,38 @@ void sqf_encode_hc_pre(
         const uint32_t m_tile  = use_m64 ? 64U : 32U;
         const uint32_t n_th    = use_m64 ? 128U : 64U;
         SqfHcDownNaxParamsHost dp{M_valid, M_padded, R, cols, inv_hc, 0U, 0U, 0U};
+        bool did_regnax_down = false;
         if (hc.input_mix_weight_down.dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0) {
             uint64_t wb = 0ULL;
             sqf_q8_slice_layout(R, cols, &wb, nullptr);
+            if (eng->fused_hc_prefill_enabled && eng->q8_hc_regnax_enabled && ((M_padded % 32U) == 0U) &&
+                eng->pso_q8_hc_down_act_reg_nax_m64 != nil && eng->pso_q8_hc_down_act_reg_nax_m32 != nil) {
+                const bool use_dn128 = (M_padded >= 128U) && ((M_padded % 128U) == 0U) &&
+                                       eng->pso_q8_hc_down_act_reg_nax_m128 != nil &&
+                                       ((R / 32U) * (M_padded / 128U) >= 40U);
+                const bool use_dn64  = !use_dn128 && (M_padded >= 64U) && ((M_padded % 64U) == 0U);
+                const uint32_t dn_m  = use_dn128 ? 128U : (use_dn64 ? 64U : 32U);
+                const uint32_t dn_n  = (use_dn128 || use_dn64) ? 32U : 64U;
+                const uint32_t dn_th = use_dn128 ? 128U : 64U;
+                id<MTLComputePipelineState> dn_pso = use_dn128 ? eng->pso_q8_hc_down_act_reg_nax_m128
+                                                   : (use_dn64 ? eng->pso_q8_hc_down_act_reg_nax_m64
+                                                               : eng->pso_q8_hc_down_act_reg_nax_m32);
+                [enc setComputePipelineState:dn_pso];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_down.offset) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_down.offset + wb) atIndex:1];
+                [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:2];
+                [enc setBuffer:eng->b_hc_u_f16 offset:0 atIndex:3];
+                [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(R / dn_n, M_padded / dn_m, 1)
+                    threadsPerThreadgroup:MTLSizeMake(dn_th, 1, 1)];
+                did_regnax_down = true;
+            }
             const uint64_t off_x_sc = sqf_align_256(static_cast<uint64_t>(M_padded) * cols);
             const uint64_t off_w_i8 = sqf_align_256(off_x_sc + static_cast<uint64_t>(M_padded) * sizeof(float));
             const uint64_t off_w_sc = sqf_align_256(off_w_i8 + static_cast<uint64_t>(R) * cols);
             const uint64_t need_i8  = off_w_sc + static_cast<uint64_t>(R) * sizeof(float);
-            if (eng->int8_prefill_enabled && M_valid >= 32U && M_padded >= 32U &&
+            if (!did_regnax_down && eng->int8_prefill_enabled && eng->pso_q8_gemm_nax_i8_fp32_m64 == nil &&
+                M_valid >= 32U && M_padded >= 32U &&
                 [eng->b_moe_down_part length] >= need_i8) {
                 sqf_encode_quant_x_i8(enc, eng, eng->b_hc_norm_f16, 0U, eng->b_moe_down_part, 0U,
                                       static_cast<NSUInteger>(off_x_sc), M_valid, M_padded, cols);
@@ -3141,7 +6012,7 @@ void sqf_encode_hc_pre(
                 [enc setBuffer:eng->b_moe_down_part offset:static_cast<NSUInteger>(off_x_sc) atIndex:3];
                 [enc setBuffer:eng->b_hc_u_f16 offset:0 atIndex:4];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:5];
-            } else {
+            } else if (!did_regnax_down) {
                 [enc setComputePipelineState:(use_m64 ? eng->pso_q8_hc_down_act_nax_m64 : eng->pso_q8_hc_down_act_nax_m32)];
                 [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_down.offset) atIndex:0];
                 [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_down.offset + wb) atIndex:1];
@@ -3156,17 +6027,21 @@ void sqf_encode_hc_pre(
             [enc setBuffer:eng->b_hc_u_f16 offset:0 atIndex:2];
             [enc setBytes:&dp length:sizeof(dp) atIndex:3];
         }
-        [enc dispatchThreadgroups:MTLSizeMake(R / 64U, (M_padded + m_tile - 1U) / m_tile, 1)
-            threadsPerThreadgroup:MTLSizeMake(n_th, 1, 1)];
+        if (!did_regnax_down) {
+            [enc dispatchThreadgroups:MTLSizeMake(R / 64U, (M_padded + m_tile - 1U) / m_tile, 1)
+                threadsPerThreadgroup:MTLSizeMake(n_th, 1, 1)];
+        }
 
-        SqfHcInjectPrefillParamsHost ip{M_valid, H, cols, inv_hc};
-        [enc setComputePipelineState:eng->pso_f16_hc_inject_prefill];
-        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.block_inject_weight.offset) atIndex:0];
-        [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:1];
-        [enc setBuffer:eng->b_hc_inj_f32 offset:0 atIndex:2];
-        [enc setBytes:&ip length:sizeof(ip) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(1, (M_valid + 3U) / 4U, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (!skip_inject) {
+            SqfHcInjectPrefillParamsHost ip{M_valid, H, cols, inv_hc};
+            [enc setComputePipelineState:eng->pso_f16_hc_inject_prefill];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.block_inject_weight.offset) atIndex:0];
+            [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:1];
+            [enc setBuffer:eng->b_hc_inj_f32 offset:0 atIndex:2];
+            [enc setBytes:&ip length:sizeof(ip) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(1, (M_valid + 3U) / 4U, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     } else {
         sqf_encode_f16_linear(enc, eng, w_buf, hc.input_mix_weight_down,
                               eng->b_hc_norm_f16, 0, nil, 0, eng->b_hc_down_f32, 0,
@@ -3186,39 +6061,72 @@ void sqf_encode_hc_pre(
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    // 4. `up` projection + 4-stream weighted mean blend (fused single-dispatch for BOTH Q8_0/F16 prefill NAX & decode!)
-    if (force_gemv && M_valid >= 1U && M_valid <= kMaxSpecBatch && H == 4U &&
+    // 4. `up` projection + 4-stream weighted mean blend (fused single-dispatch for BOTH Q8_0/F16 prefill NAX & decode/Swarm!)
+    if (force_gemv && M_valid >= 1U && H == 4U &&
         hc.input_mix_weight_up.dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0 &&
         ((R % 64U) == 0U) &&
         hc.input_mix_weight_up.shape0 == H * D &&
-        hc.input_mix_weight_up.shape1 == R) {
+        hc.input_mix_weight_up.shape1 == R &&
+        (M_valid <= kMaxSpecBatch || eng->pso_q8_hc_up_blend_2d != nil)) {
         uint64_t wb = 0ULL;
         sqf_q8_slice_layout(H * D, R, &wb, nullptr);
         SqfQ8HcUpBlendParamsHost bp{M_valid, D, R, inv_hc, write_x_f32 ? 1U : 0U, 0U};
-        [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q8_hc_up_blend_m[M_valid - 1U], "sqf_q8_hc_up_blend", M_valid)];
-        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_up.offset) atIndex:0];
-        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_up.offset + wb) atIndex:1];
-        [enc setBuffer:eng->b_hc_u_f16 offset:0 atIndex:2];
-        [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:3];
-        [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:4];
-        [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:5];
-        [enc setBytes:&bp length:sizeof(bp) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (M_valid <= kMaxSpecBatch) {
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q8_hc_up_blend_m[M_valid - 1U], "sqf_q8_hc_up_blend", M_valid)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_up.offset) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_up.offset + wb) atIndex:1];
+            [enc setBuffer:eng->b_hc_u_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:4];
+            [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:5];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:eng->pso_q8_hc_up_blend_2d];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_up.offset) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_up.offset + wb) atIndex:1];
+            [enc setBuffer:eng->b_hc_u_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:4];
+            [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:5];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, (M_valid + 7U) / 8U, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
     } else if (use_up_blend_nax) {
         const bool     use_m64 = (M_padded >= 64U) && ((D / 64U) * (M_padded / 64U) >= 80U);
         const uint32_t m_tile  = use_m64 ? 64U : 32U;
         const uint32_t n_th    = use_m64 ? 128U : 64U;
         SqfHcUpBlendNaxParamsHost bp{M_valid, M_padded, D, R, H, inv_hc, write_x_f32 ? 1U : 0U, 0U};
+        bool did_regnax_up = false;
         if (hc.input_mix_weight_up.dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0) {
             uint64_t wb = 0ULL;
             sqf_q8_slice_layout(H * D, R, &wb, nullptr);
+            if (eng->fused_hc_prefill_enabled && eng->q8_hc_regnax_enabled && ((M_padded % 32U) == 0U) &&
+                eng->pso_q8_hc_up_blend_reg_nax_m64 != nil && eng->pso_q8_hc_up_blend_reg_nax_m32 != nil) {
+                const bool use_up64 = (M_padded >= 64U) && ((M_padded % 64U) == 0U);
+                const uint32_t up_m = use_up64 ? 64U : 32U;
+                const uint32_t up_th = use_up64 ? 128U : 64U;
+                [enc setComputePipelineState:(use_up64 ? eng->pso_q8_hc_up_blend_reg_nax_m64 : eng->pso_q8_hc_up_blend_reg_nax_m32)];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_up.offset) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_up.offset + wb) atIndex:1];
+                [enc setBuffer:eng->b_hc_u_f16 offset:0 atIndex:2];
+                [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:3];
+                [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:4];
+                [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:5];
+                [enc setBytes:&bp length:sizeof(bp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(D / 64U, M_padded / up_m, 1)
+                    threadsPerThreadgroup:MTLSizeMake(up_th, 1, 1)];
+                did_regnax_up = true;
+            }
             const uint32_t up_rows  = H * D;
             const uint64_t off_u_sc = sqf_align_256(static_cast<uint64_t>(M_padded) * R);
             const uint64_t off_w_i8 = sqf_align_256(off_u_sc + static_cast<uint64_t>(M_padded) * sizeof(float));
             const uint64_t off_w_sc = sqf_align_256(off_w_i8 + static_cast<uint64_t>(up_rows) * R);
             const uint64_t need_i8  = off_w_sc + static_cast<uint64_t>(up_rows) * sizeof(float);
-            if (eng->int8_prefill_enabled && M_valid >= 32U && M_padded >= 32U &&
+            if (!did_regnax_up && eng->int8_prefill_enabled && eng->pso_q8_gemm_nax_i8_fp32_m64 == nil &&
+                M_valid >= 32U && M_padded >= 32U &&
                 [eng->b_moe_down_part length] >= need_i8) {
                 sqf_encode_quant_x_i8(enc, eng, eng->b_hc_u_f16, 0U, eng->b_moe_down_part, 0U,
                                       static_cast<NSUInteger>(off_u_sc), M_valid, M_padded, R);
@@ -3242,7 +6150,7 @@ void sqf_encode_hc_pre(
                 [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:5];
                 [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:6];
                 [enc setBytes:&bp length:sizeof(bp) atIndex:7];
-            } else {
+            } else if (!did_regnax_up) {
                 [enc setComputePipelineState:(use_m64 ? eng->pso_q8_hc_up_blend_nax_m64 : eng->pso_q8_hc_up_blend_nax_m32)];
                 [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_up.offset) atIndex:0];
                 [enc setBuffer:w_buf offset:static_cast<NSUInteger>(hc.input_mix_weight_up.offset + wb) atIndex:1];
@@ -3261,8 +6169,10 @@ void sqf_encode_hc_pre(
             [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:4];
             [enc setBytes:&bp length:sizeof(bp) atIndex:5];
         }
-        [enc dispatchThreadgroups:MTLSizeMake(D / 64U, (M_padded + m_tile - 1U) / m_tile, 1)
-            threadsPerThreadgroup:MTLSizeMake(n_th, 1, 1)];
+        if (!did_regnax_up) {
+            [enc dispatchThreadgroups:MTLSizeMake(D / 64U, (M_padded + m_tile - 1U) / m_tile, 1)
+                threadsPerThreadgroup:MTLSizeMake(n_th, 1, 1)];
+        }
     } else {
         sqf_encode_f16_linear(enc, eng, w_buf, hc.input_mix_weight_up,
                               eng->b_hc_u_f16, 0, nil, 0, eng->b_hc_up_f32, 0,
@@ -3318,7 +6228,11 @@ void sqf_encode_mixer(
         SqfHcDownInjParamsHost hp{
             M_valid, R, H, mx.input_mix_weight_down.shape1, inv_hc, 0U, 0U, 0U
         };
-        [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q8_hc_down_inj_act_m[M_valid - 1U], "sqf_q8_hc_down_inj_act_batch", M_valid)];
+        const bool use_1sg = eng->fast_hc_dec_enabled;
+        id<MTLComputePipelineState> pso_dn = use_1sg
+            ? sqf_get_pso_m(eng, eng->pso_q8_hc_down_inj_1sg_m[M_valid - 1U], "sqf_q8_hc_down_inj_1sg_batch", M_valid)
+            : sqf_get_pso_m(eng, eng->pso_q8_hc_down_inj_act_m[M_valid - 1U], "sqf_q8_hc_down_inj_act_batch", M_valid);
+        [enc setComputePipelineState:pso_dn];
         [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mx.input_mix_weight_down.offset) atIndex:0];
         [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mx.input_mix_weight_down.offset + wb) atIndex:1];
         [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mx.input_mix_weight_down.offset) atIndex:2];
@@ -3327,7 +6241,7 @@ void sqf_encode_mixer(
         [enc setBuffer:eng->b_hc_inj_f32 offset:0 atIndex:5];
         [enc setBytes:&hp length:sizeof(hp) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            threadsPerThreadgroup:MTLSizeMake(use_1sg ? 32 : 128, 1, 1)];
     } else if (force_gemv && M_valid >= 1U && M_valid <= kMaxSpecBatch &&
         mx.input_mix_weight_down.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
         ((mx.input_mix_weight_down.shape1 % 8U) == 0U) &&
@@ -3359,24 +6273,38 @@ void sqf_encode_mixer(
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    if (force_gemv && M_valid >= 1U && M_valid <= kMaxSpecBatch && H == 4U &&
+    if (force_gemv && M_valid >= 1U && H == 4U &&
         mx.input_mix_weight_up.dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0 &&
         ((R % 64U) == 0U) &&
         mx.input_mix_weight_up.shape0 == H * D &&
-        mx.input_mix_weight_up.shape1 == R) {
+        mx.input_mix_weight_up.shape1 == R &&
+        (M_valid <= kMaxSpecBatch || eng->pso_q8_hc_up_blend_2d != nil)) {
         uint64_t wb = 0ULL;
         sqf_q8_slice_layout(H * D, R, &wb, nullptr);
         SqfQ8HcUpBlendParamsHost bp{M_valid, D, R, inv_hc, 0U, 0U};
-        [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q8_hc_up_blend_m[M_valid - 1U], "sqf_q8_hc_up_blend", M_valid)];
-        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mx.input_mix_weight_up.offset) atIndex:0];
-        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mx.input_mix_weight_up.offset + wb) atIndex:1];
-        [enc setBuffer:eng->b_hc_u_f16 offset:0 atIndex:2];
-        [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:3];
-        [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:4];
-        [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:5];
-        [enc setBytes:&bp length:sizeof(bp) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (M_valid <= kMaxSpecBatch) {
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q8_hc_up_blend_m[M_valid - 1U], "sqf_q8_hc_up_blend", M_valid)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mx.input_mix_weight_up.offset) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mx.input_mix_weight_up.offset + wb) atIndex:1];
+            [enc setBuffer:eng->b_hc_u_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:4];
+            [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:5];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:eng->pso_q8_hc_up_blend_2d];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mx.input_mix_weight_up.offset) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(mx.input_mix_weight_up.offset + wb) atIndex:1];
+            [enc setBuffer:eng->b_hc_u_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:4];
+            [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:5];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, (M_valid + 7U) / 8U, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
     } else {
         sqf_encode_f16_linear(enc, eng, w_buf, mx.input_mix_weight_up,
                               eng->b_hc_u_f16, 0, nil, 0, eng->b_hc_up_f32, 0,
@@ -3392,6 +6320,41 @@ void sqf_encode_mixer(
         [enc dispatchThreadgroups:MTLSizeMake((d4 + 255U) / 256U, M_padded, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
+}
+
+inline bool sqf_alt_overlay_available(const StrataQwenFlashGpuEngine* eng) {
+    return eng && (eng->b_alt_out != nil) &&
+           (((eng->alt_attn_mask | eng->alt_shared_mask) != 0ULL) ||
+            (eng->alt_steer_loaded &&
+             ((eng->alt_steer_pre_mask | eng->alt_steer_post_mask) != 0ULL)));
+}
+
+inline bool sqf_use_alt_attn_out(const StrataQwenFlashGpuEngine* eng, uint32_t layer_idx) {
+    return eng->alt_out_active && (eng->b_alt_out != nil) &&
+           (layer_idx < eng->cfg.num_hidden_layers) &&
+           (((eng->alt_attn_mask >> layer_idx) & 1ULL) != 0ULL);
+}
+
+inline bool sqf_use_alt_shared_down(const StrataQwenFlashGpuEngine* eng, uint32_t layer_idx) {
+    return eng->alt_out_active && (eng->b_alt_out != nil) &&
+           (layer_idx < eng->cfg.num_hidden_layers) &&
+           (((eng->alt_shared_mask >> layer_idx) & 1ULL) != 0ULL);
+}
+
+inline bool sqf_use_alt_steer_pre(const StrataQwenFlashGpuEngine* eng, uint32_t layer_idx) {
+    return eng->alt_out_active && eng->alt_steer_loaded && (eng->b_alt_out != nil) &&
+           (eng->pso_hc_res_add_steer_rmsnorm != nil) &&
+           ((eng->alt_steer_hook_flags & STRATA_QWEN_FLASH_STEER_HOOK_PRE_MLP) != 0U) &&
+           (layer_idx < eng->cfg.num_hidden_layers) &&
+           (((eng->alt_steer_pre_mask >> layer_idx) & 1ULL) != 0ULL);
+}
+
+inline bool sqf_use_alt_steer_post(const StrataQwenFlashGpuEngine* eng, uint32_t layer_idx) {
+    return eng->alt_out_active && eng->alt_steer_loaded && (eng->b_alt_out != nil) &&
+           (eng->pso_hc_steer_erasure_inplace != nil) &&
+           ((eng->alt_steer_hook_flags & STRATA_QWEN_FLASH_STEER_HOOK_POST_MOE) != 0U) &&
+           (layer_idx < eng->cfg.num_hidden_layers) &&
+           (((eng->alt_steer_post_mask >> layer_idx) & 1ULL) != 0ULL);
 }
 
 inline void sqf_prof_mark(
@@ -3411,7 +6374,21 @@ inline void sqf_prof_mark(
     enc = [cb computeCommandEncoder];
 }
 
-// Encodes one complete Hybrid Decoder Layer (`GatedDeltaNet` OR `QSA + Indexer`, plus `PLE` if `has_ple`, plus `512`-Expert MoE)
+void sqf_encode_decoder_layer_post_attn_and_moe(
+    id<MTLComputeCommandEncoder> __strong& enc,
+    id<MTLCommandBuffer> __strong& cb,
+    StrataQwenFlashGpuEngine* eng,
+    const StrataQwenFlashLayerDesc& ld,
+    id<MTLBuffer> hc_buf,
+    uint32_t M_valid,
+    uint32_t M_padded,
+    bool force_gemv,
+    const StrataQwenFlashHCDesc* next_attn_hc = nullptr,
+    id<MTLBuffer> next_w_buf = nil,
+    bool* did_fuse_next_attn_out = nullptr
+);
+
+// Encodes one complete Hybrid Decoder Layer (`GatedDeltaNet` OR `QSA + Indexer`, plus `PLE` if `has_ple`, plus `256/512`-Expert MoE)
 void sqf_encode_decoder_layer(
     id<MTLComputeCommandEncoder> __strong& enc,
     id<MTLCommandBuffer> __strong& cb,
@@ -3426,7 +6403,14 @@ void sqf_encode_decoder_layer(
     uint32_t save_snap_mask,
     bool force_gemv,
     uint32_t tree_mode = 0U,
-    bool kv_only = false
+    bool kv_only = false,
+    id<MTLBuffer> tok_ids_buf = nil,
+    NSUInteger tok_ids_off = 0U,
+    const SqfMropeCtx* mrope = nullptr,
+    bool skip_attn_norm_inj = false,
+    const StrataQwenFlashHCDesc* next_attn_hc = nullptr,
+    id<MTLBuffer> next_w_buf = nil,
+    bool* did_fuse_next_attn_out = nullptr
 ) {
     id<MTLBuffer>  w_buf         = sqf_part_buf(eng, ld.part_id);
     const uint32_t D             = eng->cfg.hidden_size;
@@ -3438,7 +6422,18 @@ void sqf_encode_decoder_layer(
     // 0. Optional Per-Layer Embedding (`PLE` at `layer_idx == 1`, BEFORE `attn_hc`!)
     if (ld.has_ple != 0U) {
         const uint32_t ple_dim = eng->cfg.ple_embed_dim;
-        {
+        if (sqf_use_ple_uma(eng) && tok_ids_buf != nil) {
+            sqf_encode_ple_uma_gather(
+                enc, eng, tok_ids_buf, tok_ids_off, nil,
+                eng->b_ple_prev, eng->b_ple_prev_tmp, eng->b_ple_prev_snaps,
+                M_valid, 1U, false, save_snap_mask, tree_mode, /*update_prev=*/true);
+            if (M_padded > M_valid) {
+                sqf_encode_zero_buffer_off(
+                    enc, eng->pso_zero_u32, eng->b_ple_emb_f16,
+                    static_cast<NSUInteger>(M_valid) * ple_dim * sizeof(uint16_t),
+                    static_cast<size_t>(M_padded - M_valid) * ple_dim * sizeof(uint16_t));
+            }
+        } else {
             SqfPadCastParamsHost cp{M_valid, M_padded, ple_dim, 0U};
             [enc setComputePipelineState:eng->pso_f32_to_f16_pad];
             [enc setBuffer:eng->b_ple_emb_f32 offset:0 atIndex:0];
@@ -3492,7 +6487,24 @@ void sqf_encode_decoder_layer(
     }
 
     // 1. Pre-Attention 4-Stream Hyper-Connection
-    sqf_encode_hc_pre(enc, eng, w_buf, ld.attn_hc, hc_buf, M_valid, M_padded, false, force_gemv);
+    sqf_encode_hc_pre(enc, eng, w_buf, ld.attn_hc, hc_buf, M_valid, M_padded, false, force_gemv,
+                      skip_attn_norm_inj, skip_attn_norm_inj);
+    if (eng->dflash2_enabled && eng->df2_capture_active && eng->b_df2_taps_chunk && eng->pso_df2_capture_tap_f16) {
+        const uint32_t nt = eng->dflash2_sidecar.hdr.cfg.num_taps;
+        for (uint32_t ti = 0U; ti < nt; ++ti) {
+            if (ld.global_layer_idx == eng->dflash2_capture_layers[ti]) {
+                SqfDf2CaptureTapParamsHost tp{M_valid, D, nt, ti};
+                [enc setComputePipelineState:eng->pso_df2_capture_tap_f16];
+                [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:0];
+                [enc setBuffer:eng->b_df2_taps_chunk offset:0 atIndex:1];
+                [enc setBytes:&tp length:sizeof(tp) atIndex:2];
+                const uint32_t d4 = D / 4U;
+                [enc dispatchThreadgroups:MTLSizeMake((d4 + 255U) / 256U, M_valid, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                break;
+            }
+        }
+    }
     sqf_prof_mark(eng, enc, cb, 0U); // [0] HC_pre_attn + PLE
 
     // 2. Hybrid Attention Block (`GatedDeltaNet` OR `QSA + QSAIndexer`)
@@ -3503,7 +6515,14 @@ void sqf_encode_decoder_layer(
         const uint32_t v_dim    = n_v * eng->cfg.linear_value_head_dim;
         const uint32_t conv_dim = 2U * k_dim + v_dim;
 
-        if ((force_gemv || !eng->has_nax) && M_valid <= kMaxSpecBatch) {
+        const bool gdn_conc = force_gemv && M_valid >= 1U && M_valid <= kMaxSpecBatch &&
+                              ((ld.lin_in_proj_a.shape1 % 8U) == 0U) &&
+                              (ld.lin_in_proj_a.shape1 == ld.lin_in_proj_b.shape1) &&
+                              ((sqf_qmat_is_q4a(&ld.lin_in_proj_qkv) && sqf_qmat_is_q4a(&ld.lin_in_proj_z)) ||
+                               (sqf_qmat_is_q8(&ld.lin_in_proj_qkv) && sqf_qmat_is_q8(&ld.lin_in_proj_z)));
+        if (gdn_conc) sqf_mtl4_conc_begin_opt(eng);
+        if ((force_gemv || !eng->has_nax) && M_valid <= kMaxSpecBatch &&
+            sqf_qmat_is_q4a(&ld.lin_in_proj_qkv) && sqf_qmat_is_q4a(&ld.lin_in_proj_z)) {
             SqfLinQzGemvParamsHost qp{M_valid, conv_dim, v_dim, D};
             [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q4_gemv_lin_qz_m[M_valid - 1U], "sqf_q4_gemv_lin_qz_batch", M_valid)];
             [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_qkv.weight_off) atIndex:0];
@@ -3518,8 +6537,23 @@ void sqf_encode_decoder_layer(
             [enc setBytes:&qp length:sizeof(qp) atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake((conv_dim + v_dim + 7U) / 8U, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if ((force_gemv || !eng->has_nax) && M_valid <= kMaxSpecBatch &&
+            sqf_qmat_is_q8(&ld.lin_in_proj_qkv) && sqf_qmat_is_q8(&ld.lin_in_proj_z)) {
+            SqfLinQzGemvParamsHost qp{M_valid, conv_dim, v_dim, D};
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q8_gemv_lin_qz_m[M_valid - 1U], "sqf_q8_gemv_lin_qz_batch", M_valid)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_qkv.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_qkv.scales_off) atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_z.weight_off) atIndex:2];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_z.scales_off) atIndex:3];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:4];
+            [enc setBuffer:eng->b_qkv offset:0 atIndex:5];
+            [enc setBuffer:eng->b_z offset:0 atIndex:6];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((conv_dim + v_dim + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            const bool reuse_x = sqf_can_use_q4_i8(eng, ld.lin_in_proj_qkv, M_valid, M_padded, force_gemv) &&
+            const bool reuse_x = sqf_can_reuse_x_i8(eng, ld.lin_in_proj_qkv, M_valid, M_padded, force_gemv) &&
+                                 (sqf_qmat_dtype(&ld.lin_in_proj_qkv) == sqf_qmat_dtype(&ld.lin_in_proj_z)) &&
                                  (ld.lin_in_proj_qkv.cols == ld.lin_in_proj_z.cols);
             sqf_encode_q4_linear(enc, eng, w_buf, ld.lin_in_proj_qkv,
                                  eng->b_x_in_f16, 0, eng->b_qkv, 0, nil, 0,
@@ -3544,6 +6578,27 @@ void sqf_encode_decoder_layer(
             [enc setBytes:&abp length:sizeof(abp) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(abp.a_rows + abp.b_rows, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (!force_gemv && eng->has_nax && M_valid > kMaxSpecBatch &&
+            eng->q8_dense_regnax_enabled && eng->pso_f16_lin_ab_nax_prefill != nil &&
+            ld.lin_in_proj_a.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
+            ld.lin_in_proj_b.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
+            ((ld.lin_in_proj_a.shape0 % 32U) == 0U) &&
+            ((ld.lin_in_proj_b.shape0 % 32U) == 0U) &&
+            ((ld.lin_in_proj_a.shape1 % 64U) == 0U) &&
+            ((M_padded % 32U) == 0U) &&
+            ld.lin_in_proj_a.shape1 == ld.lin_in_proj_b.shape1) {
+            SqfLinAbParamsHost abp{
+                M_valid, ld.lin_in_proj_a.shape0, ld.lin_in_proj_b.shape0, ld.lin_in_proj_a.shape1
+            };
+            [enc setComputePipelineState:eng->pso_f16_lin_ab_nax_prefill];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_a.offset) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_b.offset) atIndex:1];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_a offset:0 atIndex:3];
+            [enc setBuffer:eng->b_b offset:0 atIndex:4];
+            [enc setBytes:&abp length:sizeof(abp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((abp.a_rows / 32U) + (abp.b_rows / 32U), M_padded / 32U, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         } else if (!force_gemv && M_valid > kMaxSpecBatch &&
             ld.lin_in_proj_a.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
             ld.lin_in_proj_b.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
@@ -3569,6 +6624,7 @@ void sqf_encode_decoder_layer(
                                   eng->b_x_in_f16, 0, nil, 0, eng->b_b, 0,
                                   M_valid, M_padded, kOutF32, force_gemv);
         }
+        if (gdn_conc) sqf_mtl4_conc_end_opt(eng);
 
         {
             const NSUInteger conv_off = static_cast<NSUInteger>(static_cast<uint64_t>(lin_slot) * eng->conv_layer_stride);
@@ -3615,80 +6671,171 @@ void sqf_encode_decoder_layer(
             tree_branch_t, 0U, 0U
         };
 
-        // Metal 4.1 SLC-Resident 3-Kernel Chunk-32 WY NAX GatedDeltaNet for Prefill (`M > 8`, zero extra VRAM!)
-        // vs 192-TG 100%-Coalesced Serial Recurrence for Decode/Spec/Tree (`M <= 8`, 100% bit-exact K>0 == K=0!)
+        // Metal 4.1 SLC-Resident 3-Kernel Chunk-32 WY NAX GatedDeltaNet for Prefill (split into <=1024-tok SLC sub-passes!)
+        // vs Vectorized 2-Tile float4 Recurrence (or v1 Serial Recurrence) for Decode/Spec/Tree (`M <= 8`, 100% bit-exact K>0 == K=0!)
         {
-            const NSUInteger rec_off    = static_cast<NSUInteger>(static_cast<uint64_t>(lin_slot) * eng->rec_layer_stride);
-            const uint32_t   num_chunks = M_padded / 32U;
-            const uint64_t   qk_bytes   = static_cast<uint64_t>(n_k) * M_padded * 128ULL * sizeof(uint16_t);
-            const uint64_t   dot_bytes  = static_cast<uint64_t>(n_k) * num_chunks * 1024ULL * sizeof(float);
-            const uint64_t   wu_bytes   = static_cast<uint64_t>(n_v) * M_padded * 128ULL * sizeof(uint16_t);
-            const uint64_t   p_bytes    = static_cast<uint64_t>(n_v) * num_chunks * 1024ULL * sizeof(uint16_t);
-            const uint64_t   wy_need    = 2ULL * qk_bytes + 2ULL * dot_bytes + 2ULL * wu_bytes + p_bytes;
-            const uint64_t   g_bytes    = static_cast<uint64_t>(n_v) * M_padded * sizeof(float);
-            const uint64_t   raw_bytes  = static_cast<uint64_t>(M_padded) * n_v * 128ULL * sizeof(float);
+            const NSUInteger rec_off      = static_cast<NSUInteger>(static_cast<uint64_t>(lin_slot) * eng->rec_layer_stride);
+            const uint32_t   sub_cap      = std::min<uint32_t>(M_padded, kWySubPassChunk);
+            const uint32_t   sub_chunks_m = sub_cap / 32U;
+            const uint64_t   qk_bytes_m   = static_cast<uint64_t>(n_k) * sub_cap * 128ULL * sizeof(uint16_t);
+            const uint64_t   dot_bytes_m  = static_cast<uint64_t>(n_k) * sub_chunks_m * 1024ULL * sizeof(float);
+            const uint64_t   wu_bytes_m   = static_cast<uint64_t>(n_v) * sub_cap * 128ULL * sizeof(uint16_t);
+            const uint64_t   p_bytes_m    = static_cast<uint64_t>(n_v) * sub_chunks_m * 1024ULL * sizeof(uint16_t);
+            const uint64_t   wy_need_m    = 2ULL * qk_bytes_m + 2ULL * dot_bytes_m + 2ULL * wu_bytes_m + p_bytes_m;
+            const uint64_t   g_bytes_m    = static_cast<uint64_t>(n_v) * sub_cap * sizeof(float);
+            const uint64_t   raw_bytes    = static_cast<uint64_t>(M_padded) * n_v * 128ULL * sizeof(float);
             const bool use_wy_nax =
                 !force_gemv && eng->has_nax && (M_valid > kMaxSpecBatch) &&
                 (save_snap_mask == 0U) && (tree_branch_t == 0U) &&
-                ((M_padded % 32U) == 0U) && (num_chunks > 0U) &&
+                ((M_padded % 32U) == 0U) && (sub_chunks_m > 0U) &&
                 (eng->cfg.linear_key_head_dim == 128U) && (eng->cfg.linear_value_head_dim == 128U) &&
-                ([eng->b_moe_down_part length] >= wy_need) &&
-                ([eng->b_dn_gates length] >= g_bytes) &&
+                ([eng->b_moe_down_part length] >= wy_need_m) &&
+                ([eng->b_dn_gates length] >= g_bytes_m) &&
                 ([eng->b_dn_raw_out length] >= raw_bytes) &&
                 !eng->force_serial_dn;
 
+            const bool can_2tile_slots =
+                eng->zero_copy_rec_enabled && (eng->pso_deltanet_rec_2tile_f4_slots != nil) &&
+                (save_snap_mask == 0U ||
+                 (eng->b_rec_slots[0] != nil && eng->b_rec_slots[1] != nil && eng->b_rec_slots[2] != nil &&
+                  eng->b_rec_slots[3] != nil && eng->b_rec_slots[4] != nil && eng->b_rec_slots[5] != nil));
+            const bool use_2tile_f4 =
+                !use_wy_nax && (tree_branch_t == 0U) && (M_valid <= kMaxSpecBatch) &&
+                (eng->pso_deltanet_rec_2tile_f4 != nil) &&
+                (eng->cfg.linear_key_head_dim == 128U) && (eng->cfg.linear_value_head_dim == 128U) &&
+                (save_snap_mask == 0U || can_2tile_slots || eng->b_rec_snaps_contig != nil);
+
             if (use_wy_nax) {
-                const NSUInteger off_q_norm = 0U;
-                const NSUInteger off_k_hat  = static_cast<NSUInteger>(qk_bytes);
-                const NSUInteger off_kk_dot = static_cast<NSUInteger>(2ULL * qk_bytes);
-                const NSUInteger off_qk_dot = static_cast<NSUInteger>(2ULL * qk_bytes + dot_bytes);
-                const NSUInteger off_W      = static_cast<NSUInteger>(2ULL * qk_bytes + 2ULL * dot_bytes);
-                const NSUInteger off_U      = static_cast<NSUInteger>(2ULL * qk_bytes + 2ULL * dot_bytes + wu_bytes);
-                const NSUInteger off_P      = static_cast<NSUInteger>(2ULL * qk_bytes + 2ULL * dot_bytes + 2ULL * wu_bytes);
+                for (uint32_t sub0 = 0U; sub0 < M_valid; sub0 += kWySubPassChunk) {
+                    const uint32_t sub_valid  = std::min<uint32_t>(kWySubPassChunk, M_valid - sub0);
+                    const uint32_t sub_pad    = (sub_valid + 31U) & ~31U;
+                    const uint32_t sub_chunks = sub_pad / 32U;
+                    const uint64_t qk_bytes   = static_cast<uint64_t>(n_k) * sub_pad * 128ULL * sizeof(uint16_t);
+                    const uint64_t dot_bytes  = static_cast<uint64_t>(n_k) * sub_chunks * 1024ULL * sizeof(float);
+                    const uint64_t wu_bytes   = static_cast<uint64_t>(n_v) * sub_pad * 128ULL * sizeof(uint16_t);
 
-                SqfDeltaWyParamsHost wp{
-                    M_valid, M_padded, num_chunks, n_k, n_v, eps, eng->cfg.linear_output_gate_sigmoid, 0U
-                };
+                    const NSUInteger off_q_norm = 0U;
+                    const NSUInteger off_k_hat  = static_cast<NSUInteger>(qk_bytes);
+                    const NSUInteger off_kk_dot = static_cast<NSUInteger>(2ULL * qk_bytes);
+                    const NSUInteger off_qk_dot = static_cast<NSUInteger>(2ULL * qk_bytes + dot_bytes);
+                    const NSUInteger off_W      = static_cast<NSUInteger>(2ULL * qk_bytes + 2ULL * dot_bytes);
+                    const NSUInteger off_U      = static_cast<NSUInteger>(2ULL * qk_bytes + 2ULL * dot_bytes + wu_bytes);
+                    const NSUInteger off_P      = static_cast<NSUInteger>(2ULL * qk_bytes + 2ULL * dot_bytes + 2ULL * wu_bytes);
 
-                [enc setComputePipelineState:eng->pso_deltanet_wy_qk];
-                [enc setBuffer:eng->b_qkv_conv offset:0 atIndex:0];
-                [enc setBuffer:eng->b_moe_down_part offset:off_q_norm atIndex:1];
-                [enc setBuffer:eng->b_moe_down_part offset:off_k_hat atIndex:2];
-                [enc setBuffer:eng->b_moe_down_part offset:off_kk_dot atIndex:3];
-                [enc setBuffer:eng->b_moe_down_part offset:off_qk_dot atIndex:4];
-                [enc setBytes:&wp length:sizeof(wp) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(num_chunks, n_k, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    const NSUInteger qkv_off = static_cast<NSUInteger>(sub0) * conv_dim * sizeof(uint16_t);
+                    const NSUInteger ab_off  = static_cast<NSUInteger>(sub0) * n_v * sizeof(float);
+                    const NSUInteger raw_off = static_cast<NSUInteger>(sub0) * v_dim * sizeof(float);
 
-                [enc setComputePipelineState:eng->pso_deltanet_wy_prep_hv];
-                [enc setBuffer:eng->b_qkv_conv offset:0 atIndex:0];
-                [enc setBuffer:eng->b_a offset:0 atIndex:1];
-                [enc setBuffer:eng->b_b offset:0 atIndex:2];
-                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_A_log.offset) atIndex:3];
-                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_dt_bias.offset) atIndex:4];
-                [enc setBuffer:eng->b_moe_down_part offset:off_k_hat atIndex:5];
-                [enc setBuffer:eng->b_moe_down_part offset:off_kk_dot atIndex:6];
-                [enc setBuffer:eng->b_moe_down_part offset:off_qk_dot atIndex:7];
-                [enc setBuffer:eng->b_dn_gates offset:0 atIndex:8];
-                [enc setBuffer:eng->b_moe_down_part offset:off_W atIndex:9];
-                [enc setBuffer:eng->b_moe_down_part offset:off_U atIndex:10];
-                [enc setBuffer:eng->b_moe_down_part offset:off_P atIndex:11];
-                [enc setBytes:&wp length:sizeof(wp) atIndex:12];
-                [enc dispatchThreadgroups:MTLSizeMake(num_chunks, n_v, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    SqfDeltaWyParamsHost wp{
+                        sub_valid, sub_pad, sub_chunks, n_k, n_v, eps, eng->cfg.linear_output_gate_sigmoid, 0U
+                    };
 
-                [enc setComputePipelineState:eng->pso_deltanet_wy_recur];
-                [enc setBuffer:eng->b_dn_gates offset:0 atIndex:0];
-                [enc setBuffer:eng->b_moe_down_part offset:off_q_norm atIndex:1];
-                [enc setBuffer:eng->b_moe_down_part offset:off_k_hat atIndex:2];
-                [enc setBuffer:eng->b_moe_down_part offset:off_W atIndex:3];
-                [enc setBuffer:eng->b_moe_down_part offset:off_U atIndex:4];
-                [enc setBuffer:eng->b_moe_down_part offset:off_P atIndex:5];
-                [enc setBuffer:eng->b_rec_state offset:rec_off atIndex:6];
-                [enc setBuffer:eng->b_dn_raw_out offset:0 atIndex:7];
-                [enc setBytes:&wp length:sizeof(wp) atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake(4, n_v, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc setComputePipelineState:eng->pso_deltanet_wy_qk];
+                    [enc setBuffer:eng->b_qkv_conv offset:qkv_off atIndex:0];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_q_norm atIndex:1];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_k_hat atIndex:2];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_kk_dot atIndex:3];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_qk_dot atIndex:4];
+                    [enc setBytes:&wp length:sizeof(wp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(sub_chunks, n_k, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                    [enc setComputePipelineState:eng->pso_deltanet_wy_prep_hv];
+                    [enc setBuffer:eng->b_qkv_conv offset:qkv_off atIndex:0];
+                    [enc setBuffer:eng->b_a offset:ab_off atIndex:1];
+                    [enc setBuffer:eng->b_b offset:ab_off atIndex:2];
+                    [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_A_log.offset) atIndex:3];
+                    [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_dt_bias.offset) atIndex:4];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_k_hat atIndex:5];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_kk_dot atIndex:6];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_qk_dot atIndex:7];
+                    [enc setBuffer:eng->b_dn_gates offset:0 atIndex:8];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_W atIndex:9];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_U atIndex:10];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_P atIndex:11];
+                    [enc setBytes:&wp length:sizeof(wp) atIndex:12];
+                    [enc dispatchThreadgroups:MTLSizeMake(sub_chunks, n_v, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                    [enc setComputePipelineState:eng->pso_deltanet_wy_recur];
+                    [enc setBuffer:eng->b_dn_gates offset:0 atIndex:0];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_q_norm atIndex:1];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_k_hat atIndex:2];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_W atIndex:3];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_U atIndex:4];
+                    [enc setBuffer:eng->b_moe_down_part offset:off_P atIndex:5];
+                    [enc setBuffer:eng->b_rec_state offset:rec_off atIndex:6];
+                    [enc setBuffer:eng->b_dn_raw_out offset:raw_off atIndex:7];
+                    [enc setBytes:&wp length:sizeof(wp) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(4, n_v, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+
+                [enc setComputePipelineState:eng->pso_deltanet_post_batch];
+                [enc setBuffer:eng->b_dn_raw_out offset:0 atIndex:0];
+                [enc setBuffer:eng->b_z offset:0 atIndex:1];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_norm.offset) atIndex:2];
+                [enc setBuffer:eng->b_attn_out offset:0 atIndex:3];
+                [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(n_v, M_padded, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (use_2tile_f4) {
+                const bool use_2tile_slots = can_2tile_slots && (save_snap_mask != 0U);
+                if (lin_slot == 0U && save_snap_mask != 0U) eng->last_ver_used_2tile_f4 = !use_2tile_slots;
+                SqfDeltaNetRaggedParams drp{};
+                drp.M_total          = M_valid;
+                drp.num_streams      = 1U;
+                drp.n_k              = n_k;
+                drp.n_v              = n_v;
+                drp.head_dim         = 128U;
+                drp.conv_dim         = conv_dim;
+                drp.conv_kernel      = 4U;
+                drp.output_gate_sig  = eng->cfg.linear_output_gate_sigmoid;
+                drp.save_snap_mask   = save_snap_mask;
+                drp.is_ragged        = 0U;
+                drp.v_tiles_per_head = 2U;
+                drp.rms_norm_eps     = eps;
+                drp.layer_lin_idx    = lin_slot;
+                drp.tree_mode        = tree_mode;
+                drp.pad0             = 0U;
+                drp.pad1             = 0U;
+
+                if (use_2tile_slots) {
+                    SqfRecSnapPtrsHost sptrs{};
+                    id<MTLResource> slot_res[kMaxSpecSnapSlots];
+                    for (uint32_t s = 0U; s < kMaxSpecSnapSlots; ++s) {
+                        sptrs.ptr[s] = [eng->b_rec_slots[s] gpuAddress] + static_cast<uint64_t>(rec_off);
+                        slot_res[s]  = eng->b_rec_slots[s];
+                    }
+                    [enc useResources:slot_res count:kMaxSpecSnapSlots usage:MTLResourceUsageWrite];
+                    [enc setComputePipelineState:eng->pso_deltanet_rec_2tile_f4_slots];
+                    [enc setBuffer:eng->b_qkv_conv offset:0 atIndex:0];
+                    [enc setBuffer:eng->b_a offset:0 atIndex:1];
+                    [enc setBuffer:eng->b_b offset:0 atIndex:2];
+                    [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_A_log.offset) atIndex:3];
+                    [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_dt_bias.offset) atIndex:4];
+                    [enc setBuffer:eng->b_rec_state offset:rec_off atIndex:5];
+                    [enc setBuffer:eng->b_dn_raw_out offset:0 atIndex:6];
+                    [enc setBytes:&sptrs length:sizeof(sptrs) atIndex:7];
+                    [enc setBytes:&drp length:sizeof(drp) atIndex:8];
+                } else {
+                    const NSUInteger snaps_off = static_cast<NSUInteger>(
+                        static_cast<uint64_t>(lin_slot) * kMaxSpecSnapSlots * eng->rec_layer_stride);
+                    [enc setComputePipelineState:eng->pso_deltanet_rec_2tile_f4];
+                    [enc setBuffer:eng->b_qkv_conv offset:0 atIndex:0];
+                    [enc setBuffer:eng->b_a offset:0 atIndex:1];
+                    [enc setBuffer:eng->b_b offset:0 atIndex:2];
+                    [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_A_log.offset) atIndex:3];
+                    [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_dt_bias.offset) atIndex:4];
+                    [enc setBuffer:eng->b_rec_state offset:rec_off atIndex:5];
+                    [enc setBuffer:eng->b_dn_raw_out offset:0 atIndex:6];
+                    [enc setBuffer:(eng->b_rec_snaps_contig ? eng->b_rec_snaps_contig : eng->b_rec_state)
+                            offset:(eng->b_rec_snaps_contig ? snaps_off : rec_off)
+                           atIndex:7];
+                    [enc setBytes:&drp length:sizeof(drp) atIndex:8];
+                }
+                [enc dispatchThreadgroups:MTLSizeMake(2, n_v, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 [enc setComputePipelineState:eng->pso_deltanet_post_batch];
                 [enc setBuffer:eng->b_dn_raw_out offset:0 atIndex:0];
@@ -3699,6 +6846,7 @@ void sqf_encode_decoder_layer(
                 [enc dispatchThreadgroups:MTLSizeMake(n_v, M_padded, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
+                if (lin_slot == 0U && save_snap_mask != 0U) eng->last_ver_used_2tile_f4 = false;
                 [enc setComputePipelineState:eng->pso_deltanet_prep_batch];
                 [enc setBuffer:eng->b_qkv_conv offset:0 atIndex:0];
                 [enc setBuffer:eng->b_a offset:0 atIndex:1];
@@ -3737,7 +6885,10 @@ void sqf_encode_decoder_layer(
         }
         sqf_prof_mark(eng, enc, cb, 2U); // [2] DeltaNet_Rec
 
-        sqf_encode_q4_linear(enc, eng, w_buf, ld.lin_out_proj,
+        const bool use_alt_lo = sqf_use_alt_attn_out(eng, ld.global_layer_idx);
+        sqf_encode_q4_linear(enc, eng,
+                             use_alt_lo ? eng->b_alt_out : w_buf,
+                             use_alt_lo ? eng->alt_attn_qmat[ld.global_layer_idx] : ld.lin_out_proj,
                              eng->b_attn_out, 0, nil, 0, eng->b_block_y_f32, 0,
                              M_valid, M_padded, kOutF32, force_gemv);
         sqf_prof_mark(eng, enc, cb, 3U); // [3] Lin_Out
@@ -3754,10 +6905,25 @@ void sqf_encode_decoder_layer(
         const uint32_t total_kv   = max_rope_p + 1U;
         const uint32_t kv_zero    = (tree_mode == 0U) ? ((total_kv + 63U) & ~63U) : 0U;
 
-        const NSUInteger kv_off      = static_cast<NSUInteger>(static_cast<uint64_t>(full_slot) * eng->kv_layer_stride);
-        const NSUInteger idx_raw_off = static_cast<NSUInteger>(static_cast<uint64_t>(full_slot) * eng->idx_raw_layer_stride);
-        const NSUInteger idx_blk_off = static_cast<NSUInteger>(static_cast<uint64_t>(full_slot) * eng->idx_blk_layer_stride);
+        const bool kv_is_q8 =
+            (eng->kv_dtype == STRATA_QWEN_FLASH_KV_DTYPE_Q8_0) &&
+            (eng->b_k_scales != nil) && (eng->b_v_scales != nil) &&
+            (eng->pso_qsa_kv_write_q8 != nil);
+        const bool use_raw_k_ring =
+            (eng->raw_k_ring_len > 0U) &&
+            (eng->pso_qsa_idx_build_blocks_q8 != nil) &&
+            (eng->pso_qsa_idx_save_ring != nil);
 
+        const NSUInteger kv_off         = static_cast<NSUInteger>(static_cast<uint64_t>(full_slot) * eng->kv_layer_stride);
+        const NSUInteger kv_sc_off      = static_cast<NSUInteger>(static_cast<uint64_t>(full_slot) * eng->kv_scale_layer_stride);
+        const NSUInteger idx_raw_off    = static_cast<NSUInteger>(static_cast<uint64_t>(full_slot) * eng->idx_raw_layer_stride);
+        const NSUInteger idx_blk_off    = static_cast<NSUInteger>(static_cast<uint64_t>(full_slot) * eng->idx_blk_layer_stride);
+        const NSUInteger idx_blk_sc_off = static_cast<NSUInteger>(static_cast<uint64_t>(full_slot) * eng->idx_blk_scale_layer_stride);
+
+        const bool qsa_conc = !kv_only && force_gemv && M_valid >= 1U && M_valid <= kMaxSpecBatch &&
+                              ((sqf_qmat_is_q4a(&ld.attn_q_proj) && sqf_qmat_is_q4a(&ld.attn_k_proj) && sqf_qmat_is_q4a(&ld.attn_v_proj)) ||
+                               (sqf_qmat_is_q8(&ld.attn_q_proj) && sqf_qmat_is_q8(&ld.attn_k_proj) && sqf_qmat_is_q8(&ld.attn_v_proj)));
+        if (qsa_conc) sqf_mtl4_conc_begin_opt(eng);
         if (kv_only) {
             // MTP KV-Sync / Prefill Warmup fast-path (`run_head == false`): skip `attn_q_proj`, `idx_score/topk`, `QSA_Attn`, `attn_o_proj`, and entire `MoE`!
             sqf_encode_q4_linear(enc, eng, w_buf, ld.attn_k_proj,
@@ -3766,7 +6932,8 @@ void sqf_encode_decoder_layer(
             sqf_encode_q4_linear(enc, eng, w_buf, ld.attn_v_proj,
                                  eng->b_x_in_f16, 0, eng->b_v_raw, 0, nil, 0,
                                  M_valid, M_padded, kOutF16, force_gemv);
-        } else if ((force_gemv || !eng->has_nax) && M_valid <= kMaxSpecBatch) {
+        } else if ((force_gemv || !eng->has_nax) && M_valid <= kMaxSpecBatch &&
+                   sqf_qmat_is_q4a(&ld.attn_q_proj) && sqf_qmat_is_q4a(&ld.attn_k_proj) && sqf_qmat_is_q4a(&ld.attn_v_proj)) {
             SqfAttnQkvGemvParamsHost qp{M_valid, q_rows, kv_rows, D};
             [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q4_gemv_attn_qkv_m[M_valid - 1U], "sqf_q4_gemv_attn_qkv_batch", M_valid)];
             [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_proj.weight_off) atIndex:0];
@@ -3785,22 +6952,40 @@ void sqf_encode_decoder_layer(
             [enc setBytes:&qp length:sizeof(qp) atIndex:13];
             [enc dispatchThreadgroups:MTLSizeMake((q_rows + 2U * kv_rows + 7U) / 8U, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if ((force_gemv || !eng->has_nax) && M_valid <= kMaxSpecBatch &&
+                   sqf_qmat_is_q8(&ld.attn_q_proj) && sqf_qmat_is_q8(&ld.attn_k_proj) && sqf_qmat_is_q8(&ld.attn_v_proj)) {
+            SqfAttnQkvGemvParamsHost qp{M_valid, q_rows, kv_rows, D};
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q8_gemv_attn_qkv_m[M_valid - 1U], "sqf_q8_gemv_attn_qkv_batch", M_valid)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_proj.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_proj.scales_off) atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_proj.weight_off) atIndex:2];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_proj.scales_off) atIndex:3];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_v_proj.weight_off) atIndex:4];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_v_proj.scales_off) atIndex:5];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:6];
+            [enc setBuffer:eng->b_qkv offset:0 atIndex:7];
+            [enc setBuffer:eng->b_k_raw offset:0 atIndex:8];
+            [enc setBuffer:eng->b_v_raw offset:0 atIndex:9];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake((q_rows + 2U * kv_rows + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            const bool reuse_q_x = sqf_can_use_q4_i8(eng, ld.attn_q_proj, M_valid, M_padded, force_gemv);
+            const bool reuse_q_x = sqf_can_reuse_x_i8(eng, ld.attn_q_proj, M_valid, M_padded, force_gemv);
+            const uint32_t q_dt  = sqf_qmat_dtype(&ld.attn_q_proj);
             sqf_encode_q4_linear(enc, eng, w_buf, ld.attn_q_proj,
                                  eng->b_x_in_f16, 0, eng->b_qkv, 0, nil, 0,
                                  M_valid, M_padded, kOutF16, force_gemv, false);
             sqf_encode_q4_linear(enc, eng, w_buf, ld.attn_k_proj,
                                  eng->b_x_in_f16, 0, eng->b_k_raw, 0, nil, 0,
                                  M_valid, M_padded, kOutF16, force_gemv,
-                                 reuse_q_x && (ld.attn_k_proj.cols == ld.attn_q_proj.cols));
+                                 reuse_q_x && (sqf_qmat_dtype(&ld.attn_k_proj) == q_dt) && (ld.attn_k_proj.cols == ld.attn_q_proj.cols));
             sqf_encode_q4_linear(enc, eng, w_buf, ld.attn_v_proj,
                                  eng->b_x_in_f16, 0, eng->b_v_raw, 0, nil, 0,
                                  M_valid, M_padded, kOutF16, force_gemv,
-                                 reuse_q_x && (ld.attn_v_proj.cols == ld.attn_q_proj.cols));
+                                 reuse_q_x && (sqf_qmat_dtype(&ld.attn_v_proj) == q_dt) && (ld.attn_v_proj.cols == ld.attn_q_proj.cols));
         }
 
-        // QSA Indexer projections + cache update
+        // QSA Indexer projections + cache update (supports 16-tok `raw_k` ring, Q8_0 `block_k`, sub-batched 1M TopK!)
         const uint32_t comp_ratio    = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
         const uint32_t block_topk    = std::max<uint32_t>(1U, eng->cfg.indexer_budget / comp_ratio);
         const uint32_t first_blk     = seq_pos_start / comp_ratio;
@@ -3815,6 +7000,35 @@ void sqf_encode_decoder_layer(
         sqf_encode_f16_linear(enc, eng, w_buf, ld.indexer_qk_proj,
                               eng->b_x_in_f16, 0, nil, 0, eng->b_idx_qk_f32, 0,
                               M_valid, M_padded, kOutF32, force_gemv);
+        if (qsa_conc) sqf_mtl4_conc_end_opt(eng);
+
+        // Resolve M-RoPE / `rope_delta` + partial 3D tail block context for this layer
+        SqfMropeCtx mctx{};
+        if (mrope) {
+            mctx = *mrope;
+        } else {
+            const bool is_mtp_slot = (full_slot == eng->cfg.num_full_attn_layers);
+            mctx.use_tok_pos3d = false;
+            mctx.rope_delta    = eng->rope_delta;
+            const uint32_t t_blk = is_mtp_slot ? eng->mtp_tail_blk_idx : eng->tail_blk_idx;
+            if (num_new_blks > 0U && t_blk != 0xFFFFFFFFU && first_blk == t_blk && eng->b_blk_pos_ids_3d) {
+                const uint32_t* t_p3 = is_mtp_slot ? eng->mtp_tail_blk_pos3d : eng->tail_blk_pos3d;
+                const uint32_t  slot_off_u4 = is_mtp_slot ? (kMaxPrefillChunk + 8U) : 0U;
+                uint32_t* dst = reinterpret_cast<uint32_t*>([eng->b_blk_pos_ids_3d contents]) +
+                                static_cast<size_t>(slot_off_u4) * 4U;
+                dst[0] = t_p3[0]; dst[1] = t_p3[1]; dst[2] = t_p3[2]; dst[3] = 0U;
+                for (uint32_t bi = 1U; bi < num_new_blks && bi < kMaxPrefillChunk + 4U; ++bi) {
+                    const uint32_t bp = (first_blk + bi) * comp_ratio;
+                    const uint32_t r1 = static_cast<uint32_t>(std::max<int32_t>(0, static_cast<int32_t>(bp) + mctx.rope_delta));
+                    dst[bi * 4U + 0U] = r1; dst[bi * 4U + 1U] = r1; dst[bi * 4U + 2U] = r1; dst[bi * 4U + 3U] = 0U;
+                }
+                mctx.use_blk_pos3d = true;
+                mctx.blk_pos3d_off = static_cast<NSUInteger>(slot_off_u4) * 4U * sizeof(uint32_t);
+            }
+        }
+        const uint32_t rope_delta_u32 = static_cast<uint32_t>(mctx.rope_delta);
+        const bool     use_tok_3d     = mctx.use_tok_pos3d && (eng->b_pos_ids_3d != nil);
+        const bool     use_blk_3d     = mctx.use_blk_pos3d && (eng->b_blk_pos_ids_3d != nil);
 
         SqfIndexerParamsHost ip{
             M_valid,
@@ -3830,7 +7044,8 @@ void sqf_encode_decoder_layer(
             eng->max_blocks_alloc,
             tree_mode,
             M_padded,
-            0U, 0U, 0U
+            use_raw_k_ring ? eng->raw_k_ring_len : 0U,
+            rope_delta_u32, 0U
         };
 
         const bool use_nax_idx_score =
@@ -3838,37 +7053,139 @@ void sqf_encode_decoder_layer(
             (tree_mode == 0U) && (M_valid > kMaxSpecBatch) &&
             (ip.idx_n_heads == 4U) && (ip.idx_head_dim == 128U) &&
             ((M_padded % 64U) == 0U);
+        const bool use_chunk_raw_k =
+            use_raw_k_ring && (tree_mode == 0U) && (M_valid > kMaxSpecBatch) && ((M_padded % 64U) == 0U);
 
-        if (use_nax_idx_score) {
-            [enc setComputePipelineState:eng->pso_qsa_idx_prep_prefill];
-            [enc setBuffer:eng->b_idx_qk_f32 offset:0 atIndex:0];
-            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_q_norm.offset) atIndex:1];
-            [enc setBuffer:eng->b_inv_freq offset:0 atIndex:2];
-            [enc setBuffer:eng->b_idx_raw_k offset:idx_raw_off atIndex:3];
-            [enc setBuffer:eng->b_idx_q_rot offset:0 atIndex:4];
-            [enc setBytes:&ip length:sizeof(ip) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(eng->cfg.indexer_n_heads + 1U, M_padded, 1)
-                threadsPerThreadgroup:MTLSizeMake(eng->cfg.indexer_head_dim, 1, 1)];
+        if (use_nax_idx_score || use_chunk_raw_k) {
+            if (use_tok_3d && eng->pso_qsa_idx_prep_prefill_mrope != nil) {
+                [enc setComputePipelineState:eng->pso_qsa_idx_prep_prefill_mrope];
+                [enc setBuffer:eng->b_idx_qk_f32 offset:0 atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_q_norm.offset) atIndex:1];
+                [enc setBuffer:eng->b_inv_freq offset:0 atIndex:2];
+                [enc setBuffer:(use_chunk_raw_k ? eng->b_idx_raw_k_chunk : eng->b_idx_raw_k)
+                        offset:(use_chunk_raw_k ? 0U : idx_raw_off)
+                       atIndex:3];
+                [enc setBuffer:eng->b_idx_q_rot offset:0 atIndex:4];
+                [enc setBytes:&ip length:sizeof(ip) atIndex:5];
+                [enc setBuffer:eng->b_pos_ids_3d offset:mctx.tok_pos3d_off atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(eng->cfg.indexer_n_heads + 1U, M_padded, 1)
+                    threadsPerThreadgroup:MTLSizeMake(eng->cfg.indexer_head_dim, 1, 1)];
+            } else {
+                [enc setComputePipelineState:eng->pso_qsa_idx_prep_prefill];
+                [enc setBuffer:eng->b_idx_qk_f32 offset:0 atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_q_norm.offset) atIndex:1];
+                [enc setBuffer:eng->b_inv_freq offset:0 atIndex:2];
+                [enc setBuffer:(use_chunk_raw_k ? eng->b_idx_raw_k_chunk : eng->b_idx_raw_k)
+                        offset:(use_chunk_raw_k ? 0U : idx_raw_off)
+                       atIndex:3];
+                [enc setBuffer:eng->b_idx_q_rot offset:0 atIndex:4];
+                [enc setBytes:&ip length:sizeof(ip) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(eng->cfg.indexer_n_heads + 1U, M_padded, 1)
+                    threadsPerThreadgroup:MTLSizeMake(eng->cfg.indexer_head_dim, 1, 1)];
+            }
         } else {
-            [enc setComputePipelineState:eng->pso_qsa_idx_prep];
-            [enc setBuffer:eng->b_idx_qk_f32 offset:0 atIndex:0];
-            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_q_norm.offset) atIndex:1];
-            [enc setBuffer:eng->b_inv_freq offset:0 atIndex:2];
-            [enc setBuffer:eng->b_idx_raw_k offset:idx_raw_off atIndex:3];
-            [enc setBuffer:eng->b_idx_q_rot offset:0 atIndex:4];
-            [enc setBytes:&ip length:sizeof(ip) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(eng->cfg.indexer_n_heads + 1U, M_valid, 1)
-                threadsPerThreadgroup:MTLSizeMake(eng->cfg.indexer_head_dim, 1, 1)];
+            if (use_tok_3d && eng->pso_qsa_idx_prep_mrope != nil) {
+                [enc setComputePipelineState:eng->pso_qsa_idx_prep_mrope];
+                [enc setBuffer:eng->b_idx_qk_f32 offset:0 atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_q_norm.offset) atIndex:1];
+                [enc setBuffer:eng->b_inv_freq offset:0 atIndex:2];
+                [enc setBuffer:eng->b_idx_raw_k offset:idx_raw_off atIndex:3];
+                [enc setBuffer:eng->b_idx_q_rot offset:0 atIndex:4];
+                [enc setBytes:&ip length:sizeof(ip) atIndex:5];
+                [enc setBuffer:eng->b_pos_ids_3d offset:mctx.tok_pos3d_off atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(eng->cfg.indexer_n_heads + 1U, M_valid, 1)
+                    threadsPerThreadgroup:MTLSizeMake(eng->cfg.indexer_head_dim, 1, 1)];
+            } else {
+                [enc setComputePipelineState:eng->pso_qsa_idx_prep];
+                [enc setBuffer:eng->b_idx_qk_f32 offset:0 atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_q_norm.offset) atIndex:1];
+                [enc setBuffer:eng->b_inv_freq offset:0 atIndex:2];
+                [enc setBuffer:eng->b_idx_raw_k offset:idx_raw_off atIndex:3];
+                [enc setBuffer:eng->b_idx_q_rot offset:0 atIndex:4];
+                [enc setBytes:&ip length:sizeof(ip) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(eng->cfg.indexer_n_heads + 1U, M_valid, 1)
+                    threadsPerThreadgroup:MTLSizeMake(eng->cfg.indexer_head_dim, 1, 1)];
+            }
         }
 
+        SqfIndexerTopk1mParams ip1m{};
+        ip1m.M_valid           = use_chunk_raw_k ? M_valid : 0U;
+        ip1m.seq_pos_start     = seq_pos_start;
+        ip1m.max_blocks_stride = eng->max_blocks_alloc;
+        ip1m.block_topk        = block_topk;
+        ip1m.compress_ratio    = comp_ratio;
+        ip1m.idx_n_heads       = eng->cfg.indexer_n_heads;
+        ip1m.idx_head_dim      = eng->cfg.indexer_head_dim;
+        ip1m.raw_k_ring_len    = eng->raw_k_ring_len;
+        ip1m.is_q8_block_k     = kv_is_q8 ? 1U : 0U;
+        ip1m.is_ragged         = 0U;
+        ip1m.tree_mode         = tree_mode;
+        ip1m.block_offset      = first_blk;
+
         if (num_new_blks > 0U) {
-            [enc setComputePipelineState:eng->pso_qsa_idx_blocks];
-            [enc setBuffer:eng->b_idx_raw_k offset:idx_raw_off atIndex:0];
-            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_k_norm.offset) atIndex:1];
-            [enc setBuffer:eng->b_inv_freq offset:0 atIndex:2];
-            [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:3];
-            [enc setBytes:&ip length:sizeof(ip) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(num_new_blks, 1, 1)
+            if ((kv_is_q8 || use_raw_k_ring) && eng->pso_qsa_idx_build_blocks_q8 != nil) {
+                if ((use_blk_3d || mctx.rope_delta != 0) && eng->pso_qsa_idx_build_blocks_q8_mrope != nil) {
+                    const int32_t mrope_cfg[2] = {use_blk_3d ? 1 : 0, mctx.rope_delta};
+                    [enc setComputePipelineState:eng->pso_qsa_idx_build_blocks_q8_mrope];
+                    [enc setBuffer:eng->b_idx_raw_k offset:idx_raw_off atIndex:0];
+                    [enc setBuffer:eng->b_idx_raw_k_chunk offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_k_norm.offset) atIndex:2];
+                    [enc setBuffer:eng->b_inv_freq offset:0 atIndex:3];
+                    [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:4];
+                    [enc setBuffer:(kv_is_q8 ? eng->b_idx_block_k_scales : eng->b_idx_block_k)
+                            offset:(kv_is_q8 ? idx_blk_sc_off : idx_blk_off)
+                           atIndex:5];
+                    [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:6];
+                    [enc setBytes:&ip1m length:sizeof(ip1m) atIndex:7];
+                    [enc setBuffer:eng->b_blk_pos_ids_3d offset:(use_blk_3d ? mctx.blk_pos3d_off : 0U) atIndex:8];
+                    [enc setBytes:mrope_cfg length:sizeof(mrope_cfg) atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(num_new_blks, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(eng->cfg.indexer_head_dim, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:eng->pso_qsa_idx_build_blocks_q8];
+                    [enc setBuffer:eng->b_idx_raw_k offset:idx_raw_off atIndex:0];
+                    [enc setBuffer:eng->b_idx_raw_k_chunk offset:0 atIndex:1];
+                    [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_k_norm.offset) atIndex:2];
+                    [enc setBuffer:eng->b_inv_freq offset:0 atIndex:3];
+                    [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:4];
+                    [enc setBuffer:(kv_is_q8 ? eng->b_idx_block_k_scales : eng->b_idx_block_k)
+                            offset:(kv_is_q8 ? idx_blk_sc_off : idx_blk_off)
+                           atIndex:5];
+                    [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:6];
+                    [enc setBytes:&ip1m length:sizeof(ip1m) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(num_new_blks, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(eng->cfg.indexer_head_dim, 1, 1)];
+                }
+            } else {
+                if (use_blk_3d && eng->pso_qsa_idx_blocks_mrope != nil) {
+                    [enc setComputePipelineState:eng->pso_qsa_idx_blocks_mrope];
+                    [enc setBuffer:eng->b_idx_raw_k offset:idx_raw_off atIndex:0];
+                    [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_k_norm.offset) atIndex:1];
+                    [enc setBuffer:eng->b_inv_freq offset:0 atIndex:2];
+                    [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:3];
+                    [enc setBytes:&ip length:sizeof(ip) atIndex:4];
+                    [enc setBuffer:eng->b_blk_pos_ids_3d offset:mctx.blk_pos3d_off atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(num_new_blks, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(eng->cfg.indexer_head_dim, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:eng->pso_qsa_idx_blocks];
+                    [enc setBuffer:eng->b_idx_raw_k offset:idx_raw_off atIndex:0];
+                    [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_k_norm.offset) atIndex:1];
+                    [enc setBuffer:eng->b_inv_freq offset:0 atIndex:2];
+                    [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:3];
+                    [enc setBytes:&ip length:sizeof(ip) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(num_new_blks, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(eng->cfg.indexer_head_dim, 1, 1)];
+                }
+            }
+        }
+        if (use_chunk_raw_k && eng->pso_qsa_idx_save_ring != nil) {
+            ip1m.M_valid = M_valid;
+            [enc setComputePipelineState:eng->pso_qsa_idx_save_ring];
+            [enc setBuffer:eng->b_idx_raw_k_chunk offset:0 atIndex:0];
+            [enc setBuffer:eng->b_idx_raw_k offset:idx_raw_off atIndex:1];
+            [enc setBytes:&ip1m length:sizeof(ip1m) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(std::min<uint32_t>(M_valid, eng->raw_k_ring_len), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(eng->cfg.indexer_head_dim, 1, 1)];
         }
 
@@ -3884,58 +7201,128 @@ void sqf_encode_decoder_layer(
         }
 
         if (!kv_only && any_sparse) {
+            const uint32_t raw_step_m = std::max<uint32_t>(1U, eng->idx_score_max_rows);
+            const uint32_t step_m     = use_nax_idx_score
+                ? std::max<uint32_t>(64U, raw_step_m & ~63U)
+                : raw_step_m;
             const bool use_tiled_score =
                 (!force_gemv) && (tree_mode == 0U) && (M_valid > 8U) &&
                 (ip.idx_n_heads == 4U) && (ip.idx_head_dim == 128U);
-            if (use_nax_idx_score) {
-                [enc setComputePipelineState:eng->pso_qsa_idx_score_nax];
-                [enc setBuffer:eng->b_idx_q_rot offset:0 atIndex:0];
-                [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:1];
-                [enc setBuffer:eng->b_idx_scores offset:0 atIndex:2];
-                [enc setBytes:&ip length:sizeof(ip) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((max_q_complete + 63U) / 64U, M_padded / 64U, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            } else if (use_tiled_score) {
-                [enc setComputePipelineState:eng->pso_qsa_idx_score_tiled];
-                [enc setBuffer:eng->b_idx_q_rot offset:0 atIndex:0];
-                [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:1];
-                [enc setBuffer:eng->b_idx_scores offset:0 atIndex:2];
-                [enc setBytes:&ip length:sizeof(ip) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((max_q_complete + 63U) / 64U, (M_valid + 31U) / 32U, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else if ((M_valid >= 2U && M_valid <= kMaxSpecBatch) || tree_mode != 0U) {
-                [enc setComputePipelineState:eng->pso_qsa_idx_score_batch];
-                [enc setBuffer:eng->b_idx_q_rot offset:0 atIndex:0];
-                [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:1];
-                [enc setBuffer:eng->b_idx_scores offset:0 atIndex:2];
-                [enc setBytes:&ip length:sizeof(ip) atIndex:3];
-                [enc setBuffer:eng->b_idx_blk_branch_b offset:0 atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((max_q_complete + 7U) / 8U, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else {
-                [enc setComputePipelineState:eng->pso_qsa_idx_score];
-                [enc setBuffer:eng->b_idx_q_rot offset:0 atIndex:0];
-                [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:1];
-                [enc setBuffer:eng->b_idx_scores offset:0 atIndex:2];
-                [enc setBytes:&ip length:sizeof(ip) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((max_q_complete + 7U) / 8U, M_valid, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
 
-            [enc setComputePipelineState:eng->pso_qsa_idx_topk];
-            [enc setBuffer:eng->b_idx_scores offset:0 atIndex:0];
-            [enc setBuffer:eng->b_idx_sel_blocks offset:0 atIndex:1];
-            [enc setBytes:&ip length:sizeof(ip) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            for (uint32_t m_sub = 0U; m_sub < M_valid; m_sub += step_m) {
+                const uint32_t sub_m   = std::min<uint32_t>(step_m, M_valid - m_sub);
+                const uint32_t sub_pos = seq_pos_start + m_sub;
+                const uint32_t sub_mc  = std::min<uint32_t>(max_q_complete, (sub_pos + sub_m) / comp_ratio);
+                const uint32_t sub_mp  = use_nax_idx_score ? ((sub_m + 63U) & ~63U) : sub_m;
+
+                SqfIndexerTopk1mParams sp1m = ip1m;
+                sp1m.M_valid           = sub_m;
+                sp1m.seq_pos_start     = sub_pos;
+                sp1m.max_blocks_stride = eng->max_blocks_alloc;
+                sp1m.block_offset      = 0U;
+
+                SqfIndexerParamsHost sub_ip = ip;
+                sub_ip.M_valid       = sub_m;
+                sub_ip.seq_pos_start = sub_pos;
+                sub_ip.M_padded      = sub_mp;
+
+                if (kv_is_q8 && eng->pso_qsa_idx_score_nax_q8 != nil && eng->pso_qsa_idx_score_decode_q8 != nil) {
+                    if (use_nax_idx_score) {
+                        uint32_t strides_u2[2] = {M_padded, eng->max_blocks_alloc};
+                        [enc setComputePipelineState:eng->pso_qsa_idx_score_nax_q8];
+                        [enc setBuffer:eng->b_idx_q_rot
+                                offset:static_cast<NSUInteger>(m_sub) * eng->cfg.indexer_head_dim * sizeof(uint16_t)
+                               atIndex:0];
+                        [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:1];
+                        [enc setBuffer:eng->b_idx_block_k_scales offset:idx_blk_sc_off atIndex:2];
+                        [enc setBuffer:eng->b_idx_scores offset:0 atIndex:3];
+                        [enc setBytes:&sp1m length:sizeof(sp1m) atIndex:4];
+                        [enc setBytes:strides_u2 length:sizeof(strides_u2) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake((sub_mc + 63U) / 64U, (sub_m + 63U) / 64U, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:eng->pso_qsa_idx_score_decode_q8];
+                        [enc setBuffer:eng->b_idx_q_rot
+                                offset:static_cast<NSUInteger>(m_sub) * eng->cfg.indexer_n_heads *
+                                       eng->cfg.indexer_head_dim * sizeof(float)
+                               atIndex:0];
+                        [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:1];
+                        [enc setBuffer:eng->b_idx_block_k_scales offset:idx_blk_sc_off atIndex:2];
+                        [enc setBuffer:eng->b_idx_scores offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_idx_blk_branch_b offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_idx_blk_branch_b_sc offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_ragged_descs offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_idx_ragged_slots offset:0 atIndex:7];
+                        [enc setBytes:&sp1m length:sizeof(sp1m) atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake((sub_mc + 31U) / 32U, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                } else if (use_nax_idx_score && m_sub == 0U && sub_m == M_valid) {
+                    [enc setComputePipelineState:eng->pso_qsa_idx_score_nax];
+                    [enc setBuffer:eng->b_idx_q_rot offset:0 atIndex:0];
+                    [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:1];
+                    [enc setBuffer:eng->b_idx_scores offset:0 atIndex:2];
+                    [enc setBytes:&sub_ip length:sizeof(sub_ip) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((sub_mc + 63U) / 64U, sub_mp / 64U, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (use_tiled_score) {
+                    [enc setComputePipelineState:eng->pso_qsa_idx_score_tiled];
+                    [enc setBuffer:eng->b_idx_q_rot
+                            offset:static_cast<NSUInteger>(m_sub) * eng->cfg.indexer_n_heads *
+                                   eng->cfg.indexer_head_dim * sizeof(float)
+                           atIndex:0];
+                    [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:1];
+                    [enc setBuffer:eng->b_idx_scores offset:0 atIndex:2];
+                    [enc setBytes:&sub_ip length:sizeof(sub_ip) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((sub_mc + 63U) / 64U, (sub_m + 31U) / 32U, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else if ((sub_m >= 2U && sub_m <= kMaxSpecBatch) || tree_mode != 0U) {
+                    [enc setComputePipelineState:eng->pso_qsa_idx_score_batch];
+                    [enc setBuffer:eng->b_idx_q_rot
+                            offset:static_cast<NSUInteger>(m_sub) * eng->cfg.indexer_n_heads *
+                                   eng->cfg.indexer_head_dim * sizeof(float)
+                           atIndex:0];
+                    [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:1];
+                    [enc setBuffer:eng->b_idx_scores offset:0 atIndex:2];
+                    [enc setBytes:&sub_ip length:sizeof(sub_ip) atIndex:3];
+                    [enc setBuffer:eng->b_idx_blk_branch_b offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((sub_mc + 7U) / 8U, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:eng->pso_qsa_idx_score];
+                    [enc setBuffer:eng->b_idx_q_rot
+                            offset:static_cast<NSUInteger>(m_sub) * eng->cfg.indexer_n_heads *
+                                   eng->cfg.indexer_head_dim * sizeof(float)
+                           atIndex:0];
+                    [enc setBuffer:eng->b_idx_block_k offset:idx_blk_off atIndex:1];
+                    [enc setBuffer:eng->b_idx_scores offset:0 atIndex:2];
+                    [enc setBytes:&sub_ip length:sizeof(sub_ip) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((sub_mc + 7U) / 8U, sub_m, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+
+                const NSUInteger sel_off = static_cast<NSUInteger>(m_sub) * block_topk * sizeof(uint32_t);
+                if (eng->pso_qsa_idx_topk_1m != nil) {
+                    [enc setComputePipelineState:eng->pso_qsa_idx_topk_1m];
+                    [enc setBuffer:eng->b_idx_scores offset:0 atIndex:0];
+                    [enc setBuffer:eng->b_idx_sel_blocks offset:sel_off atIndex:1];
+                    [enc setBuffer:eng->b_ragged_descs offset:0 atIndex:2];
+                    [enc setBytes:&sp1m length:sizeof(sp1m) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(sub_m, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:eng->pso_qsa_idx_topk];
+                    [enc setBuffer:eng->b_idx_scores offset:0 atIndex:0];
+                    [enc setBuffer:eng->b_idx_sel_blocks offset:sel_off atIndex:1];
+                    [enc setBytes:&sub_ip length:sizeof(sub_ip) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(sub_m, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                }
+            }
         }
         sqf_prof_mark(eng, enc, cb, 4U); // [4] QSA_QKV + Idx
 
         // Step 4 Tier 2: paged slots run the EXACT selected-block residency check ONLY when needed
-        // (Zero-Sync Fast-Path: when layer `full_slot` has 0 blocks on NVMe and write targets fit in UMA,
-        // skip `sqf_paged_sync_point` completely -> 0 GPU stalls, 0 command buffer splits, single-pass attention!)
-        // In paged slots with `mtp_unpaged`, the tiny 1-layer MTP KV (`full_slot == num_full_attn_layers`) stays
-        // linear in UMA so `cb_draft` has 0 sync stalls and async True-State MTP KV-Sync runs at full speed!
         const bool is_mtp_unpaged =
             eng->kv_paged && eng->bound_slot && eng->bound_slot->mtp_unpaged &&
             (full_slot == eng->cfg.num_full_attn_layers);
@@ -3943,7 +7330,10 @@ void sqf_encode_decoder_layer(
         const uint32_t   paged_u         = layer_paged ? 1U : 0U;
         id<MTLBuffer>    k_buf           = is_mtp_unpaged ? eng->bound_slot->b_mtp_k_cache : eng->b_k_cache;
         id<MTLBuffer>    v_buf           = is_mtp_unpaged ? eng->bound_slot->b_mtp_v_cache : eng->b_v_cache;
+        id<MTLBuffer>    k_sc_buf        = is_mtp_unpaged ? eng->bound_slot->b_mtp_k_scales : eng->b_k_scales;
+        id<MTLBuffer>    v_sc_buf        = is_mtp_unpaged ? eng->bound_slot->b_mtp_v_scales : eng->b_v_scales;
         const NSUInteger layer_kv_off    = is_mtp_unpaged ? 0U : kv_off;
+        const NSUInteger layer_kv_sc_off = is_mtp_unpaged ? 0U : kv_sc_off;
         const uint32_t   layer_kv_stride = is_mtp_unpaged ? eng->max_seq_alloc : eng->kv_stride_tokens;
         id<MTLBuffer>    loc_buf         = layer_paged ? eng->b_block_loc : eng->b_block_loc_dummy;
         const NSUInteger loc_off         = layer_paged
@@ -3951,6 +7341,7 @@ void sqf_encode_decoder_layer(
             : 0U;
         size_t n_mgroups = 0U;
         if (layer_paged) {
+            StrataQwenFlashContextSlot* bs = eng->bound_slot;
             if (!kv_only && any_sparse &&
                 sqf_paged_layer_needs_sync(eng, full_slot, seq_pos_start, M_valid, comp_ratio, true, tree_mode)) {
                 if (full_slot < eng->cfg.num_full_attn_layers) {
@@ -3960,60 +7351,212 @@ void sqf_encode_decoder_layer(
                                            static_cast<size_t>(D) * sizeof(uint16_t));
                 }
                 sqf_paged_sync_point(eng, enc, cb, full_slot, seq_pos_start, M_valid, block_topk, comp_ratio, &n_mgroups);
+            } else if (bs && bs->mflashkv && bs->mf_slot && eng->mflashkv_pool) {
+                const bool fast_ok = strata_mflashkv_layer_fast_resident_ok(
+                    eng->mflashkv_pool, &bs->mf_slot, &seq_pos_start, &M_valid, 1U, full_slot);
+                if (fast_ok) {
+                    sqf_paged_alloc_range(eng, full_slot, seq_pos_start, M_valid);
+                } else {
+                    /* Global pool needs eviction or dense-range recall: drain open CB before touching frames! */
+                    sqf_paged_commit_wait(eng, enc, cb);
+                    if (full_slot < eng->cfg.num_full_attn_layers) sqf_paged_join_probe(bs);
+                    const uint32_t b0 = seq_pos_start / comp_ratio;
+                    const uint32_t b1 = std::min<uint32_t>(
+                        bs->max_blocks - 1U, (seq_pos_start + M_valid - 1U) / comp_ratio);
+                    if (kv_only) {
+                        if (strata_mflashkv_alloc_write_ranges(
+                                eng->mflashkv_pool, &bs->mf_slot, &seq_pos_start, &M_valid, 1U, full_slot) != 0) {
+                            eng->paged_error = true;
+                        }
+                    } else {
+                        std::vector<uint32_t> all_blks;
+                        all_blks.reserve(b1 + 1U);
+                        for (uint32_t b = 0U; b <= b1; ++b) all_blks.push_back(b);
+                        std::vector<uint32_t> w_blks;
+                        w_blks.reserve(b1 - b0 + 1U);
+                        for (uint32_t b = b0; b <= b1; ++b) w_blks.push_back(b);
+                        StrataMFlashBlockReq reqs[2] = {
+                            StrataMFlashBlockReq{bs->mf_slot, full_slot, all_blks.data(),
+                                                 static_cast<uint32_t>(all_blks.size()), b1,
+                                                 false, true, false, bs->step_epoch},
+                            StrataMFlashBlockReq{bs->mf_slot, full_slot, w_blks.data(),
+                                                 static_cast<uint32_t>(w_blks.size()), b1,
+                                                 true, false, false, bs->step_epoch}
+                        };
+                        if (strata_mflashkv_ensure_batch(eng->mflashkv_pool, reqs, 2U) != 0) {
+                            eng->paged_error = true;
+                        }
+                    }
+                }
             } else {
                 sqf_paged_alloc_range(eng, full_slot, seq_pos_start, M_valid);
             }
         }
 
-        // Main Q/K RMSNorm + Partial NeoX RoPE + KV Cache write
-        {
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        SqfQsaQ8Params qp8{};
+        qp8.M_valid        = M_valid;
+        qp8.n_q            = n_q;
+        qp8.n_kv           = n_kv;
+        qp8.head_dim       = head_dim;
+        qp8.seq_pos_start  = seq_pos_start;
+        qp8.max_seq_stride = layer_kv_stride;
+        qp8.block_topk     = block_topk;
+        qp8.compress_ratio = comp_ratio;
+        qp8.num_splits     = kMaxDecodeSplits;
+        qp8.is_sparse      = any_sparse ? 1U : 0U;
+        qp8.is_paged       = paged_u;
+        qp8.is_ragged      = 0U;
+        qp8.num_streams    = 1U;
+        qp8.tree_mode      = tree_mode;
+        qp8.attn_scale     = attn_scale;
+        qp8.pad0           = M_padded;
+
+        bool use_dense_nax = !kv_only && !force_gemv && (tree_mode == 0U) && eng->has_nax && !any_sparse && (head_dim == 256U);
+        if (use_dense_nax && layer_paged &&
+            ((eng->bound_slot && eng->bound_slot->mflashkv) || !sqf_paged_identity_ok(eng, full_slot, total_kv))) {
+            use_dense_nax = false; // MFlashKV global pool (or scrambled paged pool): consistent block-table gather across solo & Swarm
+        }
+        // P1 Fix (#333/#359): generalize GQA guard for Qwen4 GQA=8 & Qwen3.8 GQA=12; GQA=8 sparse Q8 NAX uses `[n_kv, M_pad, 8, 256]` layout!
+        const bool use_sparse_prefill_nax =
+            !kv_only && !use_dense_nax && !force_gemv && (tree_mode == 0U) && eng->has_nax && (M_valid > kMaxSpecBatch) &&
+            (head_dim == 256U) && (n_kv > 0U) && ((n_q % n_kv) == 0U) && ((n_q / n_kv) >= 1U) &&
+            (comp_ratio == 4U);
+        const bool use_sparse_prefill_nax_q8_gqa8 =
+            use_sparse_prefill_nax && (any_sparse || (layer_paged && kv_is_q8)) &&
+            kv_is_q8 && k_sc_buf != nil && v_sc_buf != nil &&
+            (n_q == 8U * n_kv) && (eng->pso_qsa_sparse_prefill_nax_q8_gqa8 != nil);
+
+        // Main Q/K RMSNorm + Partial NeoX / 3D Interleaved M-RoPE + KV Cache write (`Q8_0` or `F16`)
+        if (kv_is_q8 && k_sc_buf != nil && v_sc_buf != nil) {
+            uint32_t eps_u32 = 0U;
+            std::memcpy(&eps_u32, &eps, sizeof(uint32_t));
+            const uint32_t rot_dim_flags = rot_dim | (use_sparse_prefill_nax_q8_gqa8 ? 0x80000000U : 0U);
+            uint32_t extra_u4[4] = {M_padded, rot_dim_flags, kv_zero, eps_u32};
+            if ((use_tok_3d || mctx.rope_delta != 0) && eng->pso_qsa_kv_write_q8_mrope != nil) {
+                const int32_t mrope_cfg[2] = {use_tok_3d ? 1 : 0, mctx.rope_delta};
+                [enc setComputePipelineState:eng->pso_qsa_kv_write_q8_mrope];
+                [enc setBuffer:eng->b_qkv offset:0 atIndex:0];
+                [enc setBuffer:eng->b_k_raw offset:0 atIndex:1];
+                [enc setBuffer:eng->b_v_raw offset:0 atIndex:2];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_norm.offset) atIndex:3];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_norm.offset) atIndex:4];
+                [enc setBuffer:eng->b_inv_freq offset:0 atIndex:5];
+                [enc setBuffer:eng->b_q_rope offset:0 atIndex:6];
+                [enc setBuffer:k_buf offset:layer_kv_off atIndex:7];
+                [enc setBuffer:k_sc_buf offset:layer_kv_sc_off atIndex:8];
+                [enc setBuffer:v_buf offset:layer_kv_off atIndex:9];
+                [enc setBuffer:v_sc_buf offset:layer_kv_sc_off atIndex:10];
+                [enc setBuffer:loc_buf offset:loc_off atIndex:11];
+                [enc setBuffer:eng->b_ragged_descs offset:0 atIndex:12];
+                [enc setBuffer:eng->b_qsa_ragged_slots offset:0 atIndex:13];
+                [enc setBytes:&qp8 length:sizeof(qp8) atIndex:14];
+                [enc setBytes:extra_u4 length:sizeof(extra_u4) atIndex:15];
+                [enc setBuffer:eng->b_pos_ids_3d offset:(use_tok_3d ? mctx.tok_pos3d_off : 0U) atIndex:16];
+                [enc setBytes:mrope_cfg length:sizeof(mrope_cfg) atIndex:17];
+                [enc dispatchThreadgroups:MTLSizeMake(n_q + 2U * n_kv, M_padded, 1)
+                    threadsPerThreadgroup:MTLSizeMake(head_dim, 1, 1)];
+            } else {
+                [enc setComputePipelineState:eng->pso_qsa_kv_write_q8];
+                [enc setBuffer:eng->b_qkv offset:0 atIndex:0];
+                [enc setBuffer:eng->b_k_raw offset:0 atIndex:1];
+                [enc setBuffer:eng->b_v_raw offset:0 atIndex:2];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_norm.offset) atIndex:3];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_norm.offset) atIndex:4];
+                [enc setBuffer:eng->b_inv_freq offset:0 atIndex:5];
+                [enc setBuffer:eng->b_q_rope offset:0 atIndex:6];
+                [enc setBuffer:k_buf offset:layer_kv_off atIndex:7];
+                [enc setBuffer:k_sc_buf offset:layer_kv_sc_off atIndex:8];
+                [enc setBuffer:v_buf offset:layer_kv_off atIndex:9];
+                [enc setBuffer:v_sc_buf offset:layer_kv_sc_off atIndex:10];
+                [enc setBuffer:loc_buf offset:loc_off atIndex:11];
+                [enc setBuffer:eng->b_ragged_descs offset:0 atIndex:12];
+                [enc setBuffer:eng->b_qsa_ragged_slots offset:0 atIndex:13];
+                [enc setBytes:&qp8 length:sizeof(qp8) atIndex:14];
+                [enc setBytes:extra_u4 length:sizeof(extra_u4) atIndex:15];
+                [enc dispatchThreadgroups:MTLSizeMake(n_q + 2U * n_kv, M_padded, 1)
+                    threadsPerThreadgroup:MTLSizeMake(head_dim, 1, 1)];
+            }
+        } else {
             SqfQsaPrepParamsHost pp{
                 M_valid, M_padded, n_q, n_kv, head_dim, rot_dim,
                 seq_pos_start, layer_kv_stride, eps, kv_zero, paged_u, tree_mode
             };
-            [enc setComputePipelineState:eng->pso_qsa_qkv_prep];
-            [enc setBuffer:eng->b_qkv offset:0 atIndex:0];
-            [enc setBuffer:eng->b_k_raw offset:0 atIndex:1];
-            [enc setBuffer:eng->b_v_raw offset:0 atIndex:2];
-            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_norm.offset) atIndex:3];
-            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_norm.offset) atIndex:4];
-            [enc setBuffer:eng->b_inv_freq offset:0 atIndex:5];
-            [enc setBuffer:eng->b_q_rope offset:0 atIndex:6];
-            [enc setBuffer:k_buf offset:layer_kv_off atIndex:7];
-            [enc setBuffer:v_buf offset:layer_kv_off atIndex:8];
-            [enc setBytes:&pp length:sizeof(pp) atIndex:9];
-            [enc setBuffer:loc_buf offset:loc_off atIndex:10];
-            [enc dispatchThreadgroups:MTLSizeMake(n_q + 2U * n_kv, M_padded, 1)
-                threadsPerThreadgroup:MTLSizeMake(head_dim, 1, 1)];
+            if ((use_tok_3d || mctx.rope_delta != 0) && eng->pso_qsa_qkv_prep_mrope != nil) {
+                const int32_t mrope_cfg[2] = {use_tok_3d ? 1 : 0, mctx.rope_delta};
+                [enc setComputePipelineState:eng->pso_qsa_qkv_prep_mrope];
+                [enc setBuffer:eng->b_qkv offset:0 atIndex:0];
+                [enc setBuffer:eng->b_k_raw offset:0 atIndex:1];
+                [enc setBuffer:eng->b_v_raw offset:0 atIndex:2];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_norm.offset) atIndex:3];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_norm.offset) atIndex:4];
+                [enc setBuffer:eng->b_inv_freq offset:0 atIndex:5];
+                [enc setBuffer:eng->b_q_rope offset:0 atIndex:6];
+                [enc setBuffer:k_buf offset:layer_kv_off atIndex:7];
+                [enc setBuffer:v_buf offset:layer_kv_off atIndex:8];
+                [enc setBytes:&pp length:sizeof(pp) atIndex:9];
+                [enc setBuffer:loc_buf offset:loc_off atIndex:10];
+                [enc setBuffer:eng->b_pos_ids_3d offset:(use_tok_3d ? mctx.tok_pos3d_off : 0U) atIndex:11];
+                [enc setBytes:mrope_cfg length:sizeof(mrope_cfg) atIndex:12];
+                [enc dispatchThreadgroups:MTLSizeMake(n_q + 2U * n_kv, M_padded, 1)
+                    threadsPerThreadgroup:MTLSizeMake(head_dim, 1, 1)];
+            } else {
+                [enc setComputePipelineState:eng->pso_qsa_qkv_prep];
+                [enc setBuffer:eng->b_qkv offset:0 atIndex:0];
+                [enc setBuffer:eng->b_k_raw offset:0 atIndex:1];
+                [enc setBuffer:eng->b_v_raw offset:0 atIndex:2];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_norm.offset) atIndex:3];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_norm.offset) atIndex:4];
+                [enc setBuffer:eng->b_inv_freq offset:0 atIndex:5];
+                [enc setBuffer:eng->b_q_rope offset:0 atIndex:6];
+                [enc setBuffer:k_buf offset:layer_kv_off atIndex:7];
+                [enc setBuffer:v_buf offset:layer_kv_off atIndex:8];
+                [enc setBytes:&pp length:sizeof(pp) atIndex:9];
+                [enc setBuffer:loc_buf offset:loc_off atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake(n_q + 2U * n_kv, M_padded, 1)
+                    threadsPerThreadgroup:MTLSizeMake(head_dim, 1, 1)];
+            }
         }
         if (kv_only) {
             return;
         }
 
-        bool use_dense_nax = !force_gemv && (tree_mode == 0U) && eng->has_nax && !any_sparse && (head_dim == 256U);
-        if (use_dense_nax && layer_paged && !sqf_paged_identity_ok(eng, full_slot, total_kv)) {
-            use_dense_nax = false; // scrambled pool after a deep rewind: exact split-KV gather instead of 32-row tiles
-        }
         if (use_dense_nax) {
-            SqfQsaPrefillNaxParamsHost fp{
-                M_valid, M_padded, n_q, n_kv, seq_pos_start, total_kv, layer_kv_stride, paged_u
-            };
-            [enc setComputePipelineState:eng->pso_qsa_prefill_nax];
-            [enc setBuffer:eng->b_q_rope offset:0 atIndex:0];
-            [enc setBuffer:k_buf offset:layer_kv_off atIndex:1];
-            [enc setBuffer:v_buf offset:layer_kv_off atIndex:2];
-            [enc setBuffer:eng->b_qkv offset:0 atIndex:3];
-            [enc setBuffer:eng->b_attn_out offset:0 atIndex:4];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:5];
-            [enc setBuffer:loc_buf offset:loc_off atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((M_padded + 31U) / 32U, n_q, 1)
-                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            if (kv_is_q8 && k_sc_buf != nil && v_sc_buf != nil && eng->pso_qsa_dense_prefill_nax_q8 != nil) {
+                [enc setComputePipelineState:eng->pso_qsa_dense_prefill_nax_q8];
+                [enc setBuffer:eng->b_q_rope offset:0 atIndex:0];
+                [enc setBuffer:k_buf offset:layer_kv_off atIndex:1];
+                [enc setBuffer:k_sc_buf offset:layer_kv_sc_off atIndex:2];
+                [enc setBuffer:v_buf offset:layer_kv_off atIndex:3];
+                [enc setBuffer:v_sc_buf offset:layer_kv_sc_off atIndex:4];
+                [enc setBuffer:eng->b_qkv offset:0 atIndex:5];
+                [enc setBuffer:eng->b_attn_out offset:0 atIndex:6];
+                [enc setBuffer:loc_buf offset:loc_off atIndex:7];
+                [enc setBuffer:eng->b_qsa_ragged_slots offset:0 atIndex:8];
+                [enc setBuffer:eng->b_qsa_ragged_tiles offset:0 atIndex:9];
+                [enc setBytes:&qp8 length:sizeof(qp8) atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake((M_padded + 31U) / 32U, n_q, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                SqfQsaPrefillNaxParamsHost fp{
+                    M_valid, M_padded, n_q, n_kv, seq_pos_start, total_kv, layer_kv_stride, paged_u
+                };
+                [enc setComputePipelineState:eng->pso_qsa_prefill_nax];
+                [enc setBuffer:eng->b_q_rope offset:0 atIndex:0];
+                [enc setBuffer:k_buf offset:layer_kv_off atIndex:1];
+                [enc setBuffer:v_buf offset:layer_kv_off atIndex:2];
+                [enc setBuffer:eng->b_qkv offset:0 atIndex:3];
+                [enc setBuffer:eng->b_attn_out offset:0 atIndex:4];
+                [enc setBytes:&fp length:sizeof(fp) atIndex:5];
+                [enc setBuffer:loc_buf offset:loc_off atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((M_padded + 31U) / 32U, n_q, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
         } else {
             const uint32_t q_per_tg     = sqf_choose_q_per_tg(n_q, n_kv);
             const uint32_t num_q_groups = (n_q + q_per_tg - 1U) / q_per_tg;
             const uint32_t max_eff_kv   = any_sparse ? (block_topk * comp_ratio + comp_ratio) : total_kv;
             const uint32_t launch_splits= std::clamp<uint32_t>((max_eff_kv + 63U) / 64U, 1U, kMaxDecodeSplits);
-            const float    attn_scale   = 1.0f / std::sqrt(static_cast<float>(head_dim));
             const uint32_t newest_blk   = (total_kv - 1U) / comp_ratio;
 
             SqfQsaDecodeParamsHost dp{
@@ -4021,12 +7564,72 @@ void sqf_encode_decoder_layer(
                 seq_pos_start, layer_kv_stride, kMaxDecodeSplits,
                 comp_ratio, block_topk, attn_scale, 0U, paged_u, tree_mode, 0U
             };
-            const bool use_sparse_prefill_nax =
-                !force_gemv && (tree_mode == 0U) && eng->has_nax && (M_valid > kMaxSpecBatch) &&
-                (head_dim == 256U) && (n_kv > 0U) && (n_q == 12U * n_kv) && (comp_ratio == 4U);
             const SqfMGroup* mgroups = (n_mgroups > 0U) ? eng->bound_slot->scratch_mgroups.data() : nullptr;
             const size_t n_groups    = (n_mgroups == 0U) ? 1U : n_mgroups;
-            if (use_sparse_prefill_nax) {
+            if (use_sparse_prefill_nax_q8_gqa8) {
+                for (size_t g = 0U; g < n_groups; ++g) {
+                    const uint32_t g_beg = (n_mgroups == 0U) ? 0U : mgroups[g].beg;
+                    const uint32_t g_end = (n_mgroups == 0U) ? M_valid : mgroups[g].end;
+                    if (g > 0U) {
+                        sqf_paged_commit_wait(eng, enc, cb);
+                        const SqfMGroup* ng = (g + 1U < n_groups) ? &mgroups[g + 1U] : nullptr;
+                        sqf_paged_make_group_resident(eng, full_slot, newest_blk, mgroups[g], ng);
+                    }
+                    SqfQsaQ8Params qp8_g = qp8;
+                    qp8_g.tree_mode = g_beg;
+                    qp8_g.M_valid   = g_end;
+                    qp8_g.pad0      = M_padded;
+                    qp8_g.is_sparse = (g + 1U < n_groups) ? 2U : 1U;
+                    const uint32_t g_rows = (g + 1U == n_groups) ? (M_padded - g_beg) : (g_end - g_beg);
+                    [enc setComputePipelineState:eng->pso_qsa_sparse_prefill_nax_q8_gqa8];
+                    [enc setBuffer:eng->b_q_rope offset:0 atIndex:0];
+                    [enc setBuffer:k_buf offset:layer_kv_off atIndex:1];
+                    [enc setBuffer:k_sc_buf offset:layer_kv_sc_off atIndex:2];
+                    [enc setBuffer:v_buf offset:layer_kv_off atIndex:3];
+                    [enc setBuffer:v_sc_buf offset:layer_kv_sc_off atIndex:4];
+                    [enc setBuffer:eng->b_idx_sel_blocks offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_qkv offset:0 atIndex:6];
+                    [enc setBuffer:eng->b_attn_out offset:0 atIndex:7];
+                    [enc setBuffer:loc_buf offset:loc_off atIndex:8];
+                    [enc setBuffer:eng->b_qsa_ragged_slots offset:0 atIndex:9];
+                    [enc setBuffer:eng->b_qsa_ragged_tiles offset:0 atIndex:10];
+                    [enc setBytes:&qp8_g length:sizeof(qp8_g) atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake((g_rows + 3U) / 4U, n_kv, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            } else if (use_sparse_prefill_nax && kv_is_q8 && k_sc_buf != nil && v_sc_buf != nil &&
+                eng->pso_qsa_sparse_prefill_nax_q8 != nil) {
+                for (size_t g = 0U; g < n_groups; ++g) {
+                    const uint32_t g_beg = (n_mgroups == 0U) ? 0U : mgroups[g].beg;
+                    const uint32_t g_end = (n_mgroups == 0U) ? M_valid : mgroups[g].end;
+                    if (g > 0U) {
+                        sqf_paged_commit_wait(eng, enc, cb);
+                        const SqfMGroup* ng = (g + 1U < n_groups) ? &mgroups[g + 1U] : nullptr;
+                        sqf_paged_make_group_resident(eng, full_slot, newest_blk, mgroups[g], ng);
+                    }
+                    SqfQsaQ8Params qp8_g = qp8;
+                    qp8_g.tree_mode = g_beg;
+                    qp8_g.M_valid   = g_end;
+                    qp8_g.pad0      = M_padded;
+                    qp8_g.is_sparse = (g + 1U < n_groups) ? 2U : 1U;
+                    const uint32_t g_rows = (g + 1U == n_groups) ? (M_padded - g_beg) : (g_end - g_beg);
+                    [enc setComputePipelineState:eng->pso_qsa_sparse_prefill_nax_q8];
+                    [enc setBuffer:eng->b_q_rope offset:0 atIndex:0];
+                    [enc setBuffer:k_buf offset:layer_kv_off atIndex:1];
+                    [enc setBuffer:k_sc_buf offset:layer_kv_sc_off atIndex:2];
+                    [enc setBuffer:v_buf offset:layer_kv_off atIndex:3];
+                    [enc setBuffer:v_sc_buf offset:layer_kv_sc_off atIndex:4];
+                    [enc setBuffer:eng->b_idx_sel_blocks offset:0 atIndex:5];
+                    [enc setBuffer:eng->b_qkv offset:0 atIndex:6];
+                    [enc setBuffer:eng->b_attn_out offset:0 atIndex:7];
+                    [enc setBuffer:loc_buf offset:loc_off atIndex:8];
+                    [enc setBuffer:eng->b_qsa_ragged_slots offset:0 atIndex:9];
+                    [enc setBuffer:eng->b_qsa_ragged_tiles offset:0 atIndex:10];
+                    [enc setBytes:&qp8_g length:sizeof(qp8_g) atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake((g_rows + 15U) / 16U, n_q, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+            } else if (use_sparse_prefill_nax && !kv_is_q8) {
                 for (size_t g = 0U; g < n_groups; ++g) {
                     const uint32_t g_beg = (n_mgroups == 0U) ? 0U : mgroups[g].beg;
                     const uint32_t g_end = (n_mgroups == 0U) ? M_valid : mgroups[g].end;
@@ -4051,19 +7654,57 @@ void sqf_encode_decoder_layer(
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 }
             } else {
+                const bool use_fast_gqa8_q8 =
+                    kv_is_q8 && (k_sc_buf != nil) && (v_sc_buf != nil) &&
+                    (head_dim == 256U) && (n_kv > 0U) && (n_q == 8U * n_kv) && (comp_ratio == 4U) &&
+                    (eng->pso_qsa_decode_split_gqa8_q8 != nil);
+                const bool use_fast_gqa8_f16 =
+                    !kv_is_q8 && (head_dim == 256U) && (n_kv > 0U) && (n_q == 8U * n_kv) && (comp_ratio == 4U) &&
+                    (eng->pso_qsa_decode_split_gqa8_f16 != nil);
+                const bool use_fast_gqa12 =
+                    !kv_is_q8 && (head_dim == 256U) && (n_kv > 0U) && (n_q == 12U * n_kv) && (comp_ratio == 4U);
+
                 for (size_t g = 0U; g < n_groups; ++g) {
                     const uint32_t g_beg = (n_mgroups == 0U) ? 0U : mgroups[g].beg;
                     const uint32_t g_end = (n_mgroups == 0U) ? M_valid : mgroups[g].end;
                     if (g > 0U) {
-                        // Pool cannot hold every query's top-512 at once: drain, recall the next group's blocks, continue
                         sqf_paged_commit_wait(eng, enc, cb);
                         const SqfMGroup* ng = (g + 1U < n_groups) ? &mgroups[g + 1U] : nullptr;
                         sqf_paged_make_group_resident(eng, full_slot, newest_blk, mgroups[g], ng);
                     }
                     dp.m_base = g_beg;
-                    const bool use_fast_gqa12 =
-                        (head_dim == 256U) && (n_kv > 0U) && (n_q == 12U * n_kv) && (comp_ratio == 4U);
-                    if (use_fast_gqa12) {
+                    if (use_fast_gqa8_q8) {
+                        SqfQsaQ8Params qp8_g = qp8;
+                        qp8_g.num_streams = g_beg;
+                        qp8_g.M_valid     = g_end;
+                        [enc setComputePipelineState:eng->pso_qsa_decode_split_gqa8_q8];
+                        [enc setBuffer:eng->b_q_rope offset:0 atIndex:0];
+                        [enc setBuffer:k_buf offset:layer_kv_off atIndex:1];
+                        [enc setBuffer:k_sc_buf offset:layer_kv_sc_off atIndex:2];
+                        [enc setBuffer:v_buf offset:layer_kv_off atIndex:3];
+                        [enc setBuffer:v_sc_buf offset:layer_kv_sc_off atIndex:4];
+                        [enc setBuffer:eng->b_idx_sel_blocks offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_part_m offset:0 atIndex:6];
+                        [enc setBuffer:eng->b_part_l offset:0 atIndex:7];
+                        [enc setBuffer:eng->b_part_o offset:0 atIndex:8];
+                        [enc setBuffer:loc_buf offset:loc_off atIndex:9];
+                        [enc setBytes:&qp8_g length:sizeof(qp8_g) atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake(launch_splits, n_kv, g_end - g_beg)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else if (use_fast_gqa8_f16) {
+                        [enc setComputePipelineState:eng->pso_qsa_decode_split_gqa8_f16];
+                        [enc setBuffer:eng->b_q_rope offset:0 atIndex:0];
+                        [enc setBuffer:k_buf offset:layer_kv_off atIndex:1];
+                        [enc setBuffer:v_buf offset:layer_kv_off atIndex:2];
+                        [enc setBuffer:eng->b_idx_sel_blocks offset:0 atIndex:3];
+                        [enc setBuffer:eng->b_part_m offset:0 atIndex:4];
+                        [enc setBuffer:eng->b_part_l offset:0 atIndex:5];
+                        [enc setBuffer:eng->b_part_o offset:0 atIndex:6];
+                        [enc setBytes:&dp length:sizeof(dp) atIndex:7];
+                        [enc setBuffer:loc_buf offset:loc_off atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake(launch_splits, n_kv, g_end - g_beg)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else if (use_fast_gqa12) {
                         [enc setComputePipelineState:eng->pso_qsa_decode_split_gqa12];
                         [enc setBuffer:eng->b_q_rope offset:0 atIndex:0];
                         [enc setBuffer:k_buf offset:layer_kv_off atIndex:1];
@@ -4105,13 +7746,39 @@ void sqf_encode_decoder_layer(
             }
         }
 
-        sqf_encode_q4_linear(enc, eng, w_buf, ld.attn_o_proj,
+        const bool use_alt_ao = sqf_use_alt_attn_out(eng, ld.global_layer_idx);
+        sqf_encode_q4_linear(enc, eng,
+                             use_alt_ao ? eng->b_alt_out : w_buf,
+                             use_alt_ao ? eng->alt_attn_qmat[ld.global_layer_idx] : ld.attn_o_proj,
                              eng->b_attn_out, 0, nil, 0, eng->b_block_y_f32, 0,
                              M_valid, M_padded, kOutF32, force_gemv);
         sqf_prof_mark(eng, enc, cb, 5U); // [5] QSA_Attn + O
     }
 
-    // 3 + 4. Fused Post-Attention Residual Writeback (`hc_buf += inj * y`) + Pre-MLP Grouped RMSNorm (-48 dispatches!)
+    sqf_encode_decoder_layer_post_attn_and_moe(enc, cb, eng, ld, hc_buf, M_valid, M_padded, force_gemv,
+                                               next_attn_hc, next_w_buf, did_fuse_next_attn_out);
+}
+
+void sqf_encode_decoder_layer_post_attn_and_moe(
+    id<MTLComputeCommandEncoder> __strong& enc,
+    id<MTLCommandBuffer> __strong& cb,
+    StrataQwenFlashGpuEngine* eng,
+    const StrataQwenFlashLayerDesc& ld,
+    id<MTLBuffer> hc_buf,
+    uint32_t M_valid,
+    uint32_t M_padded,
+    bool force_gemv,
+    const StrataQwenFlashHCDesc* next_attn_hc,
+    id<MTLBuffer> next_w_buf,
+    bool* did_fuse_next_attn_out
+) {
+    if (did_fuse_next_attn_out) *did_fuse_next_attn_out = false;
+    id<MTLBuffer>  w_buf = sqf_part_buf(eng, ld.part_id);
+    const uint32_t D     = eng->cfg.hidden_size;
+    const uint32_t H     = eng->cfg.hc_count;
+
+    // 3 + 4. Fused Post-Attention Residual Writeback (`hc_buf += inj * y`) + Pre-MLP Grouped RMSNorm (+ BlockInject on prefill!)
+    bool mlp_inj_fused = false;
     {
         const uint32_t R_mlp = eng->cfg.hc_lowrank;
         const bool skip_norm_f32 =
@@ -4121,21 +7788,85 @@ void sqf_encode_decoder_layer(
             ((D % 64U) == 0U) && ((R_mlp % 64U) == 0U) &&
             ld.mlp_hc.input_mix_weight_up.shape0 == H * D &&
             ld.mlp_hc.input_mix_weight_up.shape1 == R_mlp;
-        SqfGroupedNormParamsHost np{M_valid, M_padded, H, D, eng->cfg.rms_norm_eps, skip_norm_f32 ? 0U : 1U, 0U, 0U};
-        [enc setComputePipelineState:eng->pso_hc_res_add_rmsnorm];
-        [enc setBuffer:eng->b_block_y_f32 offset:0 atIndex:0];
-        [enc setBuffer:eng->b_hc_inj_f32 offset:0 atIndex:1];
-        [enc setBuffer:hc_buf offset:0 atIndex:2];
-        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.mlp_hc.hc_norm.offset) atIndex:3];
-        [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:4];
-        [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:5];
-        [enc setBytes:&np length:sizeof(np) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(H, M_padded, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (sqf_use_alt_steer_pre(eng, ld.global_layer_idx)) {
+            const uint32_t R_st = eng->alt_steer_rank;
+            const NSUInteger basis_off = static_cast<NSUInteger>(
+                eng->alt_steer_pre_basis_off +
+                static_cast<uint64_t>(ld.global_layer_idx) * H * R_st * D * sizeof(float));
+            const NSUInteger param_off = static_cast<NSUInteger>(
+                eng->alt_steer_pre_params_off +
+                static_cast<uint64_t>(ld.global_layer_idx) * H * R_st * 4ULL * sizeof(float));
+            SqfHcSteerAddNormParamsHost sp{
+                M_valid, M_padded, H, D, eng->cfg.rms_norm_eps,
+                skip_norm_f32 ? 0U : 1U, R_st, eng->alt_steer_mode
+            };
+            [enc setComputePipelineState:eng->pso_hc_res_add_steer_rmsnorm];
+            [enc setBuffer:eng->b_block_y_f32 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_hc_inj_f32 offset:0 atIndex:1];
+            [enc setBuffer:hc_buf offset:0 atIndex:2];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.mlp_hc.hc_norm.offset) atIndex:3];
+            [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:4];
+            [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:5];
+            [enc setBuffer:eng->b_alt_out offset:basis_off atIndex:6];
+            [enc setBuffer:eng->b_alt_out offset:param_off atIndex:7];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(H, M_padded, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (skip_norm_f32 && eng->fused_hc_prefill_enabled &&
+                   eng->pso_hc_res_add_rmsnorm_inj_prefill != nil &&
+                   H == 4U && D <= 2560U && ((D % 4U) == 0U) &&
+                   ld.mlp_hc.block_inject_weight.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
+                   ld.mlp_hc.block_inject_weight.shape0 == H &&
+                   ld.mlp_hc.block_inject_weight.shape1 == H * D) {
+            SqfHcNormInjParamsHost np{M_valid, M_padded, D, eng->cfg.rms_norm_eps, 1.0f / static_cast<float>(H), 0U, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_hc_res_add_rmsnorm_inj_prefill];
+            [enc setBuffer:eng->b_block_y_f32 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_hc_inj_f32 offset:0 atIndex:1];
+            [enc setBuffer:hc_buf offset:0 atIndex:2];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.mlp_hc.hc_norm.offset) atIndex:3];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.mlp_hc.block_inject_weight.offset) atIndex:4];
+            [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:5];
+            [enc setBytes:&np length:sizeof(np) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(1, M_padded, 1)
+                threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            mlp_inj_fused = true;
+        } else {
+            SqfGroupedNormParamsHost np{M_valid, M_padded, H, D, eng->cfg.rms_norm_eps, skip_norm_f32 ? 0U : 1U, 0U, 0U};
+            id<MTLComputePipelineState> pso_res =
+                (force_gemv && (M_valid > kMaxSpecBatch || (D <= 2048U && eng->fast_hc_dec_enabled)) &&
+                 eng->pso_hc_res_add_rmsnorm_2d != nil)
+                    ? eng->pso_hc_res_add_rmsnorm_2d : eng->pso_hc_res_add_rmsnorm;
+            [enc setComputePipelineState:pso_res];
+            [enc setBuffer:eng->b_block_y_f32 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_hc_inj_f32 offset:0 atIndex:1];
+            [enc setBuffer:hc_buf offset:0 atIndex:2];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.mlp_hc.hc_norm.offset) atIndex:3];
+            [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:4];
+            [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:5];
+            [enc setBytes:&np length:sizeof(np) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(H, M_padded, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    }
+    if (eng->tap_capture_active && eng->tap_want_post_attn_hc && eng->b_tap_post_attn_hc != nil &&
+        ld.global_layer_idx < eng->cfg.num_hidden_layers && eng->tap_tok_idx < M_valid) {
+        const size_t hc_row_bytes = static_cast<size_t>(H) * D * sizeof(float);
+        sqf_encode_copy_buffer(enc, eng->pso_copy_u32,
+                               hc_buf, static_cast<NSUInteger>(eng->tap_tok_idx) * hc_row_bytes,
+                               eng->b_tap_post_attn_hc, static_cast<NSUInteger>(ld.global_layer_idx) * hc_row_bytes,
+                               hc_row_bytes);
     }
 
     // 4b. Pre-MLP 4-Stream Hyper-Connection (`write_x_f32 = true` for `shared_expert_gate`, `skip_rmsnorm = true`!)
-    sqf_encode_hc_pre(enc, eng, w_buf, ld.mlp_hc, hc_buf, M_valid, M_padded, true, force_gemv, true);
+    sqf_encode_hc_pre(enc, eng, w_buf, ld.mlp_hc, hc_buf, M_valid, M_padded, true, force_gemv, true, mlp_inj_fused);
+    if (eng->tap_capture_active && eng->tap_want_pre_mlp && eng->b_tap_pre_mlp != nil &&
+        ld.global_layer_idx < eng->cfg.num_hidden_layers && eng->tap_tok_idx < M_valid) {
+        const size_t row_bytes = static_cast<size_t>(D) * sizeof(float);
+        sqf_encode_copy_buffer(enc, eng->pso_copy_u32,
+                               eng->b_x_in_f32, static_cast<NSUInteger>(eng->tap_tok_idx) * row_bytes,
+                               eng->b_tap_pre_mlp, static_cast<NSUInteger>(ld.global_layer_idx) * row_bytes,
+                               row_bytes);
+    }
     sqf_prof_mark(eng, enc, cb, 6U); // [6] HC_res + HC_pre_mlp
 
     // 5. 512-Expert Top-10 SwiGLU MoE + Gated Shared Expert
@@ -4144,32 +7875,40 @@ void sqf_encode_decoder_layer(
     const uint32_t moe_dff    = eng->cfg.moe_intermediate_size;
     const uint32_t shared_dff = eng->cfg.shared_intermediate_size;
 
-    // 5a. Router logits (`[M_valid, E]` FP16 -> FP32) + Fused Zero-Barrier Top-K Softmax & `shared_gate_dot`!
+    // 5a + 5b. Router logits + Shared Expert (`MTL4` 2-wave concurrent: Wave 1 = router || shared_gu, Wave 2 = topk_gate || shared_down!)
+    const bool moe_is_q8 =
+        sqf_qmat_is_q8(&ld.moe_experts_gate_up) && sqf_qmat_is_q8(&ld.moe_experts_down) &&
+        (eng->pso_moe_decode_w13_q8 != nil) && (eng->pso_moe_decode_w2_q8 != nil);
+    const bool fused_topk_gate = (E <= 512U) && (top_k <= 16U) && (eng->cfg.norm_topk_prob != 0U);
+    const bool rs_conc = force_gemv && M_valid >= 1U && M_valid <= kMaxSpecBatch && fused_topk_gate;
+
+    if (rs_conc) sqf_mtl4_conc_begin_opt(eng);
     sqf_encode_f16_linear(enc, eng, w_buf, ld.moe_router_gate,
                           eng->b_x_in_f16, 0, nil, 0, eng->b_router_logits, 0,
                           M_valid, M_padded, kOutF32, force_gemv);
-    const bool fused_topk_gate = (E <= 512U) && (top_k <= 16U) && (eng->cfg.norm_topk_prob != 0U);
-    if (fused_topk_gate) {
-        SqfMoeTopkSharedGateParamsHost tgp{M_valid, E, top_k, D};
-        [enc setComputePipelineState:eng->pso_moe_topk_shared_gate];
-        [enc setBuffer:eng->b_router_logits offset:0 atIndex:0];
-        [enc setBuffer:eng->b_topk_idx offset:0 atIndex:1];
-        [enc setBuffer:eng->b_topk_w offset:0 atIndex:2];
-        [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:3];
-        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.shared_expert_gate.offset) atIndex:4];
-        [enc setBuffer:eng->b_shared_scalar offset:0 atIndex:5];
-        [enc setBytes:&tgp length:sizeof(tgp) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    } else {
-        SqfMoeRouterParamsHost rp{M_valid, E, top_k, eng->cfg.norm_topk_prob};
-        [enc setComputePipelineState:eng->pso_moe_topk];
-        [enc setBuffer:eng->b_router_logits offset:0 atIndex:0];
-        [enc setBuffer:eng->b_topk_idx offset:0 atIndex:1];
-        [enc setBuffer:eng->b_topk_w offset:0 atIndex:2];
-        [enc setBytes:&rp length:sizeof(rp) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (!rs_conc) {
+        if (fused_topk_gate) {
+            SqfMoeTopkSharedGateParamsHost tgp{M_valid, E, top_k, D};
+            [enc setComputePipelineState:eng->pso_moe_topk_shared_gate];
+            [enc setBuffer:eng->b_router_logits offset:0 atIndex:0];
+            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:1];
+            [enc setBuffer:eng->b_topk_w offset:0 atIndex:2];
+            [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:3];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.shared_expert_gate.offset) atIndex:4];
+            [enc setBuffer:eng->b_shared_scalar offset:0 atIndex:5];
+            [enc setBytes:&tgp length:sizeof(tgp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
+            SqfMoeRouterParamsHost rp{M_valid, E, top_k, eng->cfg.norm_topk_prob};
+            [enc setComputePipelineState:eng->pso_moe_topk];
+            [enc setBuffer:eng->b_router_logits offset:0 atIndex:0];
+            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:1];
+            [enc setBuffer:eng->b_topk_w offset:0 atIndex:2];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     }
 
     // 5b. Shared Expert (+ fallback `shared_gate_dot` only if `E > 512` or `norm_topk_prob == 0`)
@@ -4195,6 +7934,27 @@ void sqf_encode_decoder_layer(
         [enc setBytes:&shp length:sizeof(shp) atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake((shared_dff + 3U) / 4U, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (force_gemv && M_valid >= 1U && M_valid <= kMaxSpecBatch &&
+        ld.shared_gate_proj.dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0 &&
+        ld.shared_up_proj.dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0 &&
+        ((ld.shared_gate_proj.shape1 % 64U) == 0U) &&
+        ld.shared_gate_proj.shape0 == shared_dff &&
+        ld.shared_up_proj.shape0 == shared_dff &&
+        ld.shared_up_proj.shape1 == ld.shared_gate_proj.shape1) {
+        uint64_t wb = 0ULL;
+        sqf_q8_slice_layout(shared_dff, ld.shared_gate_proj.shape1, &wb, nullptr);
+        SqfGemvBatchParamsHost shp{M_valid, shared_dff, ld.shared_gate_proj.shape1, kOutF16};
+        [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q8_shared_gu_silu_m[M_valid - 1U], "sqf_q8_shared_gate_up_silu_batch", M_valid)];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.shared_gate_proj.offset) atIndex:0];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.shared_gate_proj.offset + wb) atIndex:1];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.shared_up_proj.offset) atIndex:2];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.shared_up_proj.offset + wb) atIndex:3];
+        [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:4];
+        [enc setBuffer:eng->b_shared_mid_f16 offset:0 atIndex:5];
+        const bool sh_th64 = eng->fast_q8_gemv_enabled && (shared_dff <= 1024U);
+        [enc setBytes:&shp length:sizeof(shp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(sh_th64 ? ((shared_dff + 3U) / 4U) : ((shared_dff + 7U) / 8U), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(sh_th64 ? 64 : 128, 1, 1)];
     } else if (force_gemv && M_valid >= 1U && M_valid <= kMaxSpecBatch &&
         ld.shared_gate_proj.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
         ld.shared_up_proj.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
@@ -4232,7 +7992,8 @@ void sqf_encode_decoder_layer(
         const uint64_t off_wu_i8 = sqf_align_256(off_wg_sc + static_cast<uint64_t>(shared_dff) * sizeof(float));
         const uint64_t off_wu_sc = sqf_align_256(off_wu_i8 + static_cast<uint64_t>(shared_dff) * sh_cols);
         const uint64_t need_sh   = off_wu_sc + static_cast<uint64_t>(shared_dff) * sizeof(float);
-        if (eng->int8_prefill_enabled && M_valid >= 32U && M_padded >= 32U &&
+        if (eng->int8_prefill_enabled && eng->pso_q4a_gemm_nax_i8_q8m_m64 == nil &&
+            M_valid >= 32U && M_padded >= 32U &&
             [eng->b_moe_down_part length] >= need_sh) {
             sqf_encode_quant_x_i8(enc, eng, eng->b_x_in_f16, 0U, eng->b_moe_down_part, 0U,
                                   static_cast<NSUInteger>(off_x_sc), M_valid, M_padded, sh_cols);
@@ -4279,6 +8040,32 @@ void sqf_encode_decoder_layer(
         }
         [enc dispatchThreadgroups:MTLSizeMake(shared_dff / 64U, (M_padded + m_tile - 1U) / m_tile, 1)
             threadsPerThreadgroup:MTLSizeMake(n_th, 1, 1)];
+    } else if (!force_gemv && eng->has_nax && M_valid > kMaxSpecBatch &&
+        eng->q8_dense_regnax_enabled &&
+        eng->pso_q8_shared_gu_silu_reg_nax_m64 != nil && eng->pso_q8_shared_gu_silu_reg_nax_m32 != nil &&
+        ld.shared_gate_proj.dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0 &&
+        ld.shared_up_proj.dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0 &&
+        ((ld.shared_gate_proj.shape1 % 64U) == 0U) &&
+        ((shared_dff % 64U) == 0U) && ((M_padded % 32U) == 0U) &&
+        ld.shared_gate_proj.shape0 == shared_dff &&
+        ld.shared_up_proj.shape0 == shared_dff &&
+        ld.shared_up_proj.shape1 == ld.shared_gate_proj.shape1) {
+        uint64_t wb = 0ULL;
+        sqf_q8_slice_layout(shared_dff, ld.shared_gate_proj.shape1, &wb, nullptr);
+        const bool     use_m64 = (M_padded >= 64U) && ((M_padded % 64U) == 0U);
+        const uint32_t m_tile  = use_m64 ? 64U : 32U;
+        const uint32_t n_tile  = use_m64 ? 32U : 64U;
+        SqfSharedGuNaxParamsHost shp{M_valid, M_padded, shared_dff, ld.shared_gate_proj.shape1};
+        [enc setComputePipelineState:(use_m64 ? eng->pso_q8_shared_gu_silu_reg_nax_m64 : eng->pso_q8_shared_gu_silu_reg_nax_m32)];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.shared_gate_proj.offset) atIndex:0];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.shared_gate_proj.offset + wb) atIndex:1];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.shared_up_proj.offset) atIndex:2];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.shared_up_proj.offset + wb) atIndex:3];
+        [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:4];
+        [enc setBuffer:eng->b_shared_mid_f16 offset:0 atIndex:5];
+        [enc setBytes:&shp length:sizeof(shp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(shared_dff / n_tile, M_padded / m_tile, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         sqf_encode_f16_linear(enc, eng, w_buf, ld.shared_gate_proj,
                               eng->b_x_in_f16, 0, nil, 0, eng->b_shared_gate_f32, 0,
@@ -4296,9 +8083,27 @@ void sqf_encode_decoder_layer(
         [enc dispatchThreadgroups:MTLSizeMake((d4 + 255U) / 256U, M_padded, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    sqf_encode_f16_linear(enc, eng, w_buf, ld.shared_down_proj,
+    if (rs_conc) {
+        sqf_mtl4_conc_bar_opt(eng, enc);
+        SqfMoeTopkSharedGateParamsHost tgp{M_valid, E, top_k, D};
+        [enc setComputePipelineState:eng->pso_moe_topk_shared_gate];
+        [enc setBuffer:eng->b_router_logits offset:0 atIndex:0];
+        [enc setBuffer:eng->b_topk_idx offset:0 atIndex:1];
+        [enc setBuffer:eng->b_topk_w offset:0 atIndex:2];
+        [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:3];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.shared_expert_gate.offset) atIndex:4];
+        [enc setBuffer:eng->b_shared_scalar offset:0 atIndex:5];
+        [enc setBytes:&tgp length:sizeof(tgp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+    const bool use_alt_sd = sqf_use_alt_shared_down(eng, ld.global_layer_idx);
+    sqf_encode_f16_linear(enc, eng,
+                          use_alt_sd ? eng->b_alt_out : w_buf,
+                          use_alt_sd ? eng->alt_shared_slice[ld.global_layer_idx] : ld.shared_down_proj,
                           eng->b_shared_mid_f16, 0, nil, 0, eng->b_shared_out_f32, 0,
                           M_valid, M_padded, kOutF32, force_gemv);
+    if (rs_conc) sqf_mtl4_conc_end_opt(eng);
     if (!fused_topk_gate) {
         SqfSharedGateParamsHost gp{M_valid, D};
         [enc setComputePipelineState:eng->pso_shared_gate_dot];
@@ -4311,10 +8116,599 @@ void sqf_encode_decoder_layer(
     }
     sqf_prof_mark(eng, enc, cb, 7U); // [7] Router + Shared
 
-    // 5c. Active Routed Experts (`M == 1` Gather-GEMV vs `M >= 2` Expert-Grouped Register-Batched Deduplication!)
+    // 5c. Active Routed Experts (`NVFP4` v2, `Q8_0` v2, OR `Q4_A` v1; `M == 1` Direct, `M=2..8` Grouped, `M > 8` Quad-Bin Concurrent NAX!)
     bool moe_down_is_f16 = false;
+    bool moe_down_is_inv = false; // Contiguous expert-sorted W2 output indexed by `inv_sorted` (aliased in `b_moe_x_sc`)
+    bool moe_fused_q8_dn = false; // Q8_0 down + combine + HC residual fused into ONE dispatch (0.0 ULP)
     SqfMoeGatherParamsHost mp{M_valid, top_k, D, moe_dff, E, 0U, 0U, 0U};
-    if (M_valid == 1U || E > 512U) {
+    const bool moe_is_nvfp4 =
+        sqf_qmat_is_nvfp4(&ld.moe_experts_gate_up) && sqf_qmat_is_nvfp4(&ld.moe_experts_down) &&
+        (eng->pso_moe_decode_w13_nvfp4 != nil) && (eng->pso_moe_decode_w2_nvfp4 != nil);
+
+
+    if (moe_is_nvfp4) {
+        SqfNvfp4MoeParams np4{};
+        np4.M_valid           = M_valid;
+        np4.top_k             = top_k;
+        np4.D                 = D;
+        np4.intermediate_size = moe_dff;
+        np4.num_experts       = E;
+        np4.tile_cap          = 8U;
+        np4.bin_stride        = kNvfp4BinStride;
+        np4.pad0              = 0U;
+
+        if (M_valid == 1U || E > 512U) {
+            [enc setComputePipelineState:eng->pso_moe_decode_w13_nvfp4];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.scales_off) atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.biases_off) atIndex:2];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:4];
+            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:5];
+            [enc setBytes:&np4 length:sizeof(np4) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((moe_dff + 7U) / 8U, top_k, M_valid)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            sqf_prof_mark(eng, enc, cb, 8U);
+
+            [enc setComputePipelineState:eng->pso_moe_decode_w2_nvfp4];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.scales_off) atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.biases_off) atIndex:2];
+            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:4];
+            [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:5];
+            [enc setBytes:&np4 length:sizeof(np4) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, top_k, M_valid)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            sqf_prof_mark(eng, enc, cb, 9U);
+        } else if (!force_gemv && eng->has_nax && M_valid > kMaxSpecBatch &&
+                   ((D % 128U) == 0U) && ((moe_dff % 128U) == 0U) && E <= 512U &&
+                   eng->pso_moe_bin_tokens_quad_nvfp4 != nil &&
+                   eng->pso_moe_prefill_w13_nvfp4_fp16_m16 != nil) {
+            moe_down_is_f16 = true;
+            const uint32_t total_pairs = M_valid * top_k;
+            const bool use_nvfp4_i8 =
+                eng->int8_prefill_enabled && M_valid >= 64U &&
+                eng->pso_quant_f16_to_i8_k128 != nil &&
+                eng->pso_moe_gather_x_i8_k128 != nil &&
+                eng->pso_moe_prefill_w13_nvfp4_i8_fq128_m16 != nil &&
+                eng->pso_moe_prefill_w13_nvfp4_i8_fq128_m64 != nil &&
+                eng->pso_moe_prefill_w13_nvfp4_i8_fq128_m128 != nil &&
+                eng->pso_moe_prefill_w2_nvfp4_i8_m16 != nil &&
+                eng->pso_moe_prefill_w2_nvfp4_i8_m64 != nil &&
+                eng->pso_moe_prefill_w2_nvfp4_i8_m128 != nil;
+            np4.tile_cap = use_nvfp4_i8 ? (128U | 0x200U) : 128U;
+
+            [enc setComputePipelineState:eng->pso_moe_bin_tokens_quad_nvfp4];
+            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:0];
+            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:1];
+            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:2];
+            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:3];
+            [enc setBuffer:eng->b_moe_indirect_args offset:0 atIndex:4];
+            [enc setBytes:&np4 length:sizeof(np4) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+
+            const NSUInteger wt_off_16  = 0U;
+            const NSUInteger wt_off_64  = static_cast<NSUInteger>(2ULL * kNvfp4BinStride * 16ULL);
+            const NSUInteger wt_off_128 = static_cast<NSUInteger>(3ULL * kNvfp4BinStride * 16ULL);
+
+            if (use_nvfp4_i8) {
+                SqfI8QuantParamsHost qp128{M_valid, M_padded, 0U, 0U, D, 0U, 0U, 0U};
+                [enc setComputePipelineState:eng->pso_quant_f16_to_i8_k128];
+                [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:0];
+                [enc setBuffer:eng->b_x_i8 offset:0 atIndex:1];
+                [enc setBuffer:eng->b_x_sc offset:0 atIndex:2];
+                [enc setBytes:&qp128 length:sizeof(qp128) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(D / 128U, (M_padded + 7U) / 8U, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:eng->pso_moe_gather_x_i8_k128];
+                [enc setBuffer:eng->b_x_i8 offset:0 atIndex:0];
+                [enc setBuffer:eng->b_x_sc offset:0 atIndex:1];
+                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:2];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:3]; // aliased `x_i8_sorted`
+                [enc setBuffer:eng->b_moe_x_sc offset:0 atIndex:4];
+                [enc setBuffer:eng->b_moe_mid_i8 offset:0 atIndex:5];
+                [enc setBuffer:eng->b_moe_mid_sc offset:0 atIndex:6];
+                [enc setBytes:&np4 length:sizeof(np4) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(total_pairs + 128U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                sqf_switch_to_concurrent(eng, enc, cb);
+
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.weight_off) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.scales_off) atIndex:1];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.biases_off) atIndex:2];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:3];
+                [enc setBuffer:eng->b_moe_x_sc offset:0 atIndex:4];
+                [enc setBuffer:eng->b_moe_mid_i8 offset:0 atIndex:6];
+                [enc setBuffer:eng->b_moe_mid_sc offset:0 atIndex:7];
+                [enc setBytes:&np4 length:sizeof(np4) atIndex:8];
+
+                [enc setComputePipelineState:eng->pso_moe_prefill_w13_nvfp4_i8_fq128_m128];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_128 atIndex:5];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:96
+                                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w13_nvfp4_i8_fq128_m64];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_64 atIndex:5];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:64
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w13_nvfp4_i8_fq128_m16];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_16 atIndex:5];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:0
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                if (eng->prof_active) {
+                    sqf_prof_mark(eng, enc, cb, 8U);
+                    [enc endEncoding];
+                    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                } else {
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.weight_off) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.scales_off) atIndex:1];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.biases_off) atIndex:2];
+                [enc setBuffer:eng->b_moe_mid_i8 offset:0 atIndex:3];
+                [enc setBuffer:eng->b_moe_mid_sc offset:0 atIndex:4];
+                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:5];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:7];
+                [enc setBytes:&np4 length:sizeof(np4) atIndex:8];
+
+                [enc setComputePipelineState:eng->pso_moe_prefill_w2_nvfp4_i8_m128];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_128 atIndex:6];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:112
+                                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w2_nvfp4_i8_m64];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_64 atIndex:6];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:80
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w2_nvfp4_i8_m16];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_16 atIndex:6];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:16
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                sqf_switch_to_serial(eng, enc, cb);
+                sqf_prof_mark(eng, enc, cb, 9U);
+            } else {
+                [enc setComputePipelineState:eng->pso_moe_gather_x_f16];
+                [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:0];
+                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:1];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:2];
+                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(total_pairs + 128U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                sqf_switch_to_concurrent(eng, enc, cb);
+
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.weight_off) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.scales_off) atIndex:1];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.biases_off) atIndex:2];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:3];
+                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:5];
+                [enc setBytes:&np4 length:sizeof(np4) atIndex:6];
+
+                [enc setComputePipelineState:eng->pso_moe_prefill_w13_nvfp4_fp16_m128];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_128 atIndex:4];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:96
+                                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w13_nvfp4_fp16_m64];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_64 atIndex:4];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:64
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w13_nvfp4_fp16_m16];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_16 atIndex:4];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:0
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                if (eng->prof_active) {
+                    sqf_prof_mark(eng, enc, cb, 8U);
+                    [enc endEncoding];
+                    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                } else {
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.weight_off) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.scales_off) atIndex:1];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.biases_off) atIndex:2];
+                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:6];
+                [enc setBytes:&np4 length:sizeof(np4) atIndex:7];
+
+                [enc setComputePipelineState:eng->pso_moe_prefill_w2_nvfp4_fp16_m128];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_128 atIndex:5];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:112
+                                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w2_nvfp4_fp16_m64];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_64 atIndex:5];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:80
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w2_nvfp4_fp16_m16];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_16 atIndex:5];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:16
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                sqf_switch_to_serial(eng, enc, cb);
+                sqf_prof_mark(eng, enc, cb, 9U);
+            }
+        } else {
+            const uint32_t total_pairs = M_valid * top_k;
+            const uint32_t max_tiles   = std::min<uint32_t>(total_pairs, (total_pairs / 8U) + E);
+            const uint32_t b_slot      = (M_valid <= 4U) ? 0U : ((M_valid == 5U) ? 1U : ((M_valid == 6U) ? 2U : 3U));
+            constexpr uint32_t kMoeMaxB[4] = {4U, 5U, 6U, 8U};
+            const uint32_t b_cap       = kMoeMaxB[b_slot];
+
+            [enc setComputePipelineState:eng->pso_moe_bin_tokens];
+            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:0];
+            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:1];
+            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:2];
+            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:3];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_moe_grouped_w13_nvfp4_b[b_slot], "sqf_moe_grouped_w13_nvfp4", b_cap)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.scales_off) atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.biases_off) atIndex:2];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:7];
+            [enc setBytes:&np4 length:sizeof(np4) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((moe_dff + 7U) / 8U, max_tiles, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            sqf_prof_mark(eng, enc, cb, 8U);
+
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_moe_grouped_w2_nvfp4_b[b_slot], "sqf_moe_grouped_w2_nvfp4", b_cap)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.scales_off) atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.biases_off) atIndex:2];
+            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:5];
+            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:6];
+            [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:7];
+            [enc setBytes:&np4 length:sizeof(np4) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, max_tiles, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            sqf_prof_mark(eng, enc, cb, 9U);
+        }
+    } else if (moe_is_q8) {
+        SqfNvfp4MoeParams q8p{};
+        q8p.M_valid           = M_valid;
+        q8p.top_k             = top_k;
+        q8p.D                 = D;
+        q8p.intermediate_size = moe_dff;
+        q8p.num_experts       = E;
+        q8p.tile_cap          = 8U;
+        q8p.bin_stride        = kNvfp4BinStride;
+        q8p.pad0              = 0U;
+
+        if (M_valid == 1U || E > 512U) {
+            [enc setComputePipelineState:eng->pso_moe_decode_w13_q8];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.scales_off) atIndex:1];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:3];
+            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:4];
+            [enc setBytes:&q8p length:sizeof(q8p) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((moe_dff + 7U) / 8U, top_k, M_valid)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            sqf_prof_mark(eng, enc, cb, 8U);
+
+            moe_fused_q8_dn = eng->moe_fused_dn_enabled && (eng->pso_moe_w2_combine_q8 != nil) &&
+                              (M_valid <= kMaxSpecBatch) && ((moe_dff % 64U) == 0U);
+            if (!moe_fused_q8_dn) {
+                [enc setComputePipelineState:eng->pso_moe_decode_w2_q8];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.weight_off) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.scales_off) atIndex:1];
+                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:2];
+                [enc setBuffer:eng->b_topk_idx offset:0 atIndex:3];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:4];
+                [enc setBytes:&q8p length:sizeof(q8p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, top_k, M_valid)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                sqf_prof_mark(eng, enc, cb, 9U);
+            }
+        } else if (!force_gemv && eng->has_nax && M_valid > kMaxSpecBatch &&
+                   ((D % 128U) == 0U) && ((moe_dff % 64U) == 0U) && E <= 512U &&
+                   eng->q8_moe_regnax_enabled &&
+                   (!eng->int8_prefill_enabled || eng->q8_moe_regnax_i8) &&
+                   eng->pso_moe_bin_tokens_adapt128_q8 != nil &&
+                   eng->pso_moe_prefill_w13_q8_reg_nax_adapt128 != nil &&
+                   eng->pso_moe_prefill_w2_q8_reg_nax_adapt128_ctg != nil &&
+                   eng->pso_moe_combine_f16_inv != nil &&
+                   eng->b_moe_x_sc != nil) {
+            // Stage 2: Direct-Register `Reg-NAX` + 1-Dispatch `ADAPT 1x4/2x2/4x1` (`cap128` LPT, `uint4` 16B loads, Contig W2 + `inv_sorted`)
+            moe_down_is_f16 = true;
+            moe_down_is_inv = true;
+            const uint32_t total_pairs = M_valid * top_k;
+            q8p.tile_cap = 128U;
+
+            [enc setComputePipelineState:eng->pso_moe_bin_tokens_adapt128_q8];
+            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:0];
+            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:1];
+            [enc setBuffer:eng->b_moe_x_sc offset:0 atIndex:2]; // aliased `inv_sorted` (0 extra UMA!)
+            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:3];
+            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:4];
+            [enc setBuffer:eng->b_moe_indirect_args offset:0 atIndex:5];
+            [enc setBytes:&q8p length:sizeof(q8p) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+
+            [enc setComputePipelineState:eng->pso_moe_gather_x_f16];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:1];
+            [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:2];
+            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(total_pairs + 128U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:eng->pso_moe_prefill_w13_q8_reg_nax_adapt128];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.scales_off) atIndex:1];
+            [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:2];
+            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:3];
+            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:4];
+            [enc setBytes:&q8p length:sizeof(q8p) atIndex:5];
+            [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                   indirectBufferOffset:0
+                                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            sqf_prof_mark(eng, enc, cb, 8U);
+
+            [enc setComputePipelineState:eng->pso_moe_prefill_w2_q8_reg_nax_adapt128_ctg];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.scales_off) atIndex:1];
+            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
+            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
+            [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:5];
+            [enc setBytes:&q8p length:sizeof(q8p) atIndex:6];
+            [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                   indirectBufferOffset:16
+                                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            sqf_prof_mark(eng, enc, cb, 9U);
+        } else if (!force_gemv && eng->has_nax && M_valid > kMaxSpecBatch &&
+                   ((D % 64U) == 0U) && ((moe_dff % 64U) == 0U) && E <= 512U &&
+                   eng->pso_moe_bin_tokens_quad_nvfp4 != nil &&
+                   eng->pso_moe_prefill_w13_q8_fp16_m16 != nil) {
+            moe_down_is_f16 = true;
+            const uint32_t total_pairs = M_valid * top_k;
+            const bool use_q8_i8 =
+                eng->int8_prefill_enabled && M_valid >= 64U &&
+                eng->pso_quant_f16_to_i8_k64_xsum != nil &&
+                eng->pso_moe_gather_x_i8_k64 != nil &&
+                eng->pso_moe_prefill_w13_q8_i8_fq64_m16 != nil &&
+                eng->pso_moe_prefill_w13_q8_i8_fq64_m64 != nil &&
+                eng->pso_moe_prefill_w13_q8_i8_fq64_m128 != nil &&
+                eng->pso_moe_prefill_w2_q8_i8_m16 != nil &&
+                eng->pso_moe_prefill_w2_q8_i8_m64 != nil &&
+                eng->pso_moe_prefill_w2_q8_i8_m128 != nil;
+            q8p.tile_cap = 128U; // 64-col W13 & W2 tiles (matches Q8_0 gs=64 and FP16 NAX!)
+
+            [enc setComputePipelineState:eng->pso_moe_bin_tokens_quad_nvfp4];
+            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:0];
+            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:1];
+            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:2];
+            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:3];
+            [enc setBuffer:eng->b_moe_indirect_args offset:0 atIndex:4];
+            [enc setBytes:&q8p length:sizeof(q8p) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+
+            const NSUInteger wt_off_16  = 0U;
+            const NSUInteger wt_off_64  = static_cast<NSUInteger>(2ULL * kNvfp4BinStride * 16ULL);
+            const NSUInteger wt_off_128 = static_cast<NSUInteger>(3ULL * kNvfp4BinStride * 16ULL);
+
+            if (use_q8_i8) {
+                sqf_encode_quant_x_i8_k64(enc, eng, eng->b_x_in_f16, 0, M_valid, M_padded, D);
+
+                [enc setComputePipelineState:eng->pso_moe_gather_x_i8_k64];
+                [enc setBuffer:eng->b_x_i8 offset:0 atIndex:0];
+                [enc setBuffer:eng->b_x_sc offset:0 atIndex:1];
+                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:2];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:3]; // aliased `x_i8_sorted`
+                [enc setBuffer:eng->b_moe_x_sc offset:0 atIndex:4];
+                [enc setBuffer:eng->b_moe_mid_i8 offset:0 atIndex:5];
+                [enc setBuffer:eng->b_moe_mid_sc offset:0 atIndex:6];
+                [enc setBytes:&q8p length:sizeof(q8p) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(total_pairs + 128U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                sqf_switch_to_concurrent(eng, enc, cb);
+
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.weight_off) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.scales_off) atIndex:1];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:2];
+                [enc setBuffer:eng->b_moe_x_sc offset:0 atIndex:3];
+                [enc setBuffer:eng->b_moe_mid_i8 offset:0 atIndex:5];
+                [enc setBuffer:eng->b_moe_mid_sc offset:0 atIndex:6];
+                [enc setBytes:&q8p length:sizeof(q8p) atIndex:7];
+
+                [enc setComputePipelineState:eng->pso_moe_prefill_w13_q8_i8_fq64_m128];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_128 atIndex:4];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:96
+                                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w13_q8_i8_fq64_m64];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_64 atIndex:4];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:64
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w13_q8_i8_fq64_m16];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_16 atIndex:4];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:0
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                if (eng->prof_active) {
+                    sqf_prof_mark(eng, enc, cb, 8U);
+                    [enc endEncoding];
+                    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                } else {
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.weight_off) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.scales_off) atIndex:1];
+                [enc setBuffer:eng->b_moe_mid_i8 offset:0 atIndex:2];
+                [enc setBuffer:eng->b_moe_mid_sc offset:0 atIndex:3];
+                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:4];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:6];
+                [enc setBytes:&q8p length:sizeof(q8p) atIndex:7];
+
+                [enc setComputePipelineState:eng->pso_moe_prefill_w2_q8_i8_m128];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_128 atIndex:5];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:112
+                                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w2_q8_i8_m64];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_64 atIndex:5];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:80
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w2_q8_i8_m16];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_16 atIndex:5];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:16
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                sqf_switch_to_serial(eng, enc, cb);
+                sqf_prof_mark(eng, enc, cb, 9U);
+            } else {
+                [enc setComputePipelineState:eng->pso_moe_gather_x_f16];
+                [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:0];
+                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:1];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:2];
+                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:3];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(total_pairs + 128U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                sqf_switch_to_concurrent(eng, enc, cb);
+
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.weight_off) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.scales_off) atIndex:1];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:2];
+                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:4];
+                [enc setBytes:&q8p length:sizeof(q8p) atIndex:5];
+
+                [enc setComputePipelineState:eng->pso_moe_prefill_w13_q8_fp16_m128];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_128 atIndex:3];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:96
+                                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w13_q8_fp16_m64];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_64 atIndex:3];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:64
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w13_q8_fp16_m16];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_16 atIndex:3];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:0
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                if (eng->prof_active) {
+                    sqf_prof_mark(eng, enc, cb, 8U);
+                    [enc endEncoding];
+                    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                } else {
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.weight_off) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.scales_off) atIndex:1];
+                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:2];
+                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:5];
+                [enc setBytes:&q8p length:sizeof(q8p) atIndex:6];
+
+                [enc setComputePipelineState:eng->pso_moe_prefill_w2_q8_fp16_m128];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_128 atIndex:4];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:112
+                                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w2_q8_fp16_m64];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_64 atIndex:4];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:80
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:eng->pso_moe_prefill_w2_q8_fp16_m16];
+                [enc setBuffer:eng->b_moe_work_tiles offset:wt_off_16 atIndex:4];
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_moe_indirect_args
+                                       indirectBufferOffset:16
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                sqf_switch_to_serial(eng, enc, cb);
+                sqf_prof_mark(eng, enc, cb, 9U);
+            }
+        } else {
+            const uint32_t total_pairs = M_valid * top_k;
+            const uint32_t max_tiles   = std::min<uint32_t>(total_pairs, (total_pairs / 8U) + E);
+            const uint32_t b_slot      = (M_valid <= 4U) ? 0U : ((M_valid == 5U) ? 1U : ((M_valid == 6U) ? 2U : 3U));
+            constexpr uint32_t kMoeMaxB[4] = {4U, 5U, 6U, 8U};
+            const uint32_t b_cap       = kMoeMaxB[b_slot];
+
+            [enc setComputePipelineState:eng->pso_moe_bin_tokens];
+            [enc setBuffer:eng->b_topk_idx offset:0 atIndex:0];
+            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:1];
+            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:2];
+            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:3];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_moe_grouped_w13_q8_b[b_slot], "sqf_moe_grouped_w13_q8", b_cap)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.scales_off) atIndex:1];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
+            [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
+            [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
+            [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:6];
+            [enc setBytes:&q8p length:sizeof(q8p) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((moe_dff + 7U) / 8U, max_tiles, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            sqf_prof_mark(eng, enc, cb, 8U);
+
+            moe_fused_q8_dn = eng->moe_fused_dn_enabled && (eng->pso_moe_w2_combine_q8 != nil) &&
+                              (M_valid <= kMaxSpecBatch) && ((moe_dff % 64U) == 0U);
+            if (!moe_fused_q8_dn) {
+                [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_moe_grouped_w2_q8_b[b_slot], "sqf_moe_grouped_w2_q8", b_cap)];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.weight_off) atIndex:0];
+                [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.scales_off) atIndex:1];
+                [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:2];
+                [enc setBuffer:eng->b_moe_sorted_pairs offset:0 atIndex:3];
+                [enc setBuffer:eng->b_moe_work_tiles offset:0 atIndex:4];
+                [enc setBuffer:eng->b_moe_num_tiles offset:0 atIndex:5];
+                [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:6];
+                [enc setBytes:&q8p length:sizeof(q8p) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, max_tiles, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                sqf_prof_mark(eng, enc, cb, 9U);
+            }
+        }
+    } else if (M_valid == 1U || E > 512U) {
         [enc setComputePipelineState:eng->pso_moe_gather_gu];
         [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.weight_off) atIndex:0];
         [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.scales_off) atIndex:1];
@@ -4362,8 +8756,7 @@ void sqf_encode_decoder_layer(
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         // Switch to Concurrent Compute Encoder so ALL 4 GU bins (`16/32/64/128`) execute simultaneously (0 tail drain!)
-        [enc endEncoding];
-        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        sqf_switch_to_concurrent(eng, enc, cb);
 
         [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.weight_off) atIndex:0];
         [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_gate_up.scales_off) atIndex:1];
@@ -4425,8 +8818,7 @@ void sqf_encode_decoder_layer(
                                indirectBufferOffset:64
                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [enc endEncoding];
-        enc = [cb computeCommandEncoder];
+        sqf_switch_to_serial(eng, enc, cb);
         sqf_prof_mark(eng, enc, cb, 9U); // [9] MoE_DN (Quad-Bin Concurrent NAX)
     } else if (!force_gemv && eng->has_nax && M_valid > kMaxSpecBatch &&
                ((D % 64U) == 0U) && ((moe_dff % 64U) == 0U)) {
@@ -4516,7 +8908,78 @@ void sqf_encode_decoder_layer(
     }
 
     // 5d. Combine Weighted Routed Experts + Shared Expert + 4-Stream HC Residual Writeback
-    {
+    if (moe_fused_q8_dn) {
+        // Fused Q8_0 down + combine + shared + HC residual (`fusedDownPost`, 0.0 ULP vs unfused, no `down_part`)
+        SqfNvfp4MoeParams fp{};
+        fp.M_valid           = M_valid;
+        fp.top_k             = top_k;
+        fp.D                 = D;
+        fp.intermediate_size = moe_dff;
+        fp.num_experts       = E;
+        fp.tile_cap          = 8U;
+        fp.bin_stride        = kNvfp4BinStride;
+        fp.pad0              = H;
+        [enc setComputePipelineState:eng->pso_moe_w2_combine_q8];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.weight_off) atIndex:0];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.moe_experts_down.scales_off) atIndex:1];
+        [enc setBuffer:eng->b_moe_mid_f16 offset:0 atIndex:2];
+        [enc setBuffer:eng->b_topk_idx offset:0 atIndex:3];
+        [enc setBuffer:eng->b_topk_w offset:0 atIndex:4];
+        [enc setBuffer:eng->b_shared_out_f32 offset:0 atIndex:5];
+        [enc setBuffer:eng->b_shared_scalar offset:0 atIndex:6];
+        [enc setBuffer:eng->b_hc_inj_f32 offset:0 atIndex:7];
+        [enc setBuffer:hc_buf offset:0 atIndex:8];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake((D + 7U) / 8U, M_valid, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        sqf_prof_mark(eng, enc, cb, 9U); // [9] MoE_DN (+ fused combine)
+    } else if (moe_down_is_inv && eng->pso_moe_combine_f16_inv != nil) {
+        const bool can_fuse_next_attn =
+            (next_attn_hc != nullptr) && (next_w_buf != nil) &&
+            !force_gemv && eng->has_nax && M_valid > kMaxSpecBatch &&
+            eng->fused_hc_prefill_enabled && eng->pso_moe_combine_hc_res_rmsnorm_inj_f16_inv != nil &&
+            H == 4U && D <= 2560U && ((D % 4U) == 0U) &&
+            !sqf_use_alt_steer_post(eng, ld.global_layer_idx) && !eng->tap_capture_active &&
+            (next_attn_hc->input_mix_weight_up.dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0 ||
+             next_attn_hc->input_mix_weight_up.dtype == STRATA_QWEN_FLASH_DTYPE_F16) &&
+            next_attn_hc->input_mix_weight_up.shape0 == H * D &&
+            next_attn_hc->input_mix_weight_up.shape1 == eng->cfg.hc_lowrank &&
+            next_attn_hc->block_inject_weight.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
+            next_attn_hc->block_inject_weight.shape0 == H &&
+            next_attn_hc->block_inject_weight.shape1 == H * D;
+        if (can_fuse_next_attn) {
+            SqfHcNormInjParamsHost np{M_valid, M_padded, D, eng->cfg.rms_norm_eps, 1.0f / static_cast<float>(H), top_k, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_moe_combine_hc_res_rmsnorm_inj_f16_inv];
+            [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:0];
+            [enc setBuffer:eng->b_moe_x_sc offset:0 atIndex:1]; // aliased `inv_sorted`
+            [enc setBuffer:eng->b_topk_w offset:0 atIndex:2];
+            [enc setBuffer:eng->b_shared_out_f32 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_shared_scalar offset:0 atIndex:4];
+            [enc setBuffer:eng->b_hc_inj_f32 offset:0 atIndex:5];
+            [enc setBuffer:hc_buf offset:0 atIndex:6];
+            [enc setBuffer:next_w_buf offset:static_cast<NSUInteger>(next_attn_hc->hc_norm.offset) atIndex:7];
+            [enc setBuffer:next_w_buf offset:static_cast<NSUInteger>(next_attn_hc->block_inject_weight.offset) atIndex:8];
+            [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:9];
+            [enc setBytes:&np length:sizeof(np) atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake(1, M_padded, 1)
+                threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            if (did_fuse_next_attn_out) *did_fuse_next_attn_out = true;
+        } else {
+            SqfMoeCombineParamsHost cp{M_valid, top_k, D, H};
+            [enc setComputePipelineState:eng->pso_moe_combine_f16_inv];
+            [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:0];
+            [enc setBuffer:eng->b_moe_x_sc offset:0 atIndex:1]; // aliased `inv_sorted`
+            [enc setBuffer:eng->b_topk_w offset:0 atIndex:2];
+            [enc setBuffer:eng->b_shared_out_f32 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_shared_scalar offset:0 atIndex:4];
+            [enc setBuffer:eng->b_hc_inj_f32 offset:0 atIndex:5];
+            [enc setBuffer:hc_buf offset:0 atIndex:6];
+            [enc setBytes:&cp length:sizeof(cp) atIndex:7];
+            const uint32_t d4 = D / 4U;
+            [enc dispatchThreadgroups:MTLSizeMake((d4 + 255U) / 256U, M_valid, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    } else {
         SqfMoeCombineParamsHost cp{M_valid, top_k, D, H};
         [enc setComputePipelineState:(moe_down_is_f16 ? eng->pso_moe_combine_f16 : eng->pso_moe_combine)];
         [enc setBuffer:eng->b_moe_down_part offset:0 atIndex:0];
@@ -4529,6 +8992,31 @@ void sqf_encode_decoder_layer(
         const uint32_t d4 = D / 4U;
         [enc dispatchThreadgroups:MTLSizeMake((d4 + 255U) / 256U, M_valid, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    if (sqf_use_alt_steer_post(eng, ld.global_layer_idx)) {
+        const uint32_t R_st = eng->alt_steer_rank;
+        const NSUInteger basis_off = static_cast<NSUInteger>(
+            eng->alt_steer_post_basis_off +
+            static_cast<uint64_t>(ld.global_layer_idx) * H * R_st * D * sizeof(float));
+        const NSUInteger param_off = static_cast<NSUInteger>(
+            eng->alt_steer_post_params_off +
+            static_cast<uint64_t>(ld.global_layer_idx) * H * R_st * 4ULL * sizeof(float));
+        SqfHcSteerInplaceParamsHost sp{M_valid, H, D, R_st, eng->alt_steer_mode, 0U, 0U, 0U};
+        [enc setComputePipelineState:eng->pso_hc_steer_erasure_inplace];
+        [enc setBuffer:hc_buf offset:0 atIndex:0];
+        [enc setBuffer:eng->b_alt_out offset:basis_off atIndex:1];
+        [enc setBuffer:eng->b_alt_out offset:param_off atIndex:2];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(H, M_valid, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    if (eng->tap_capture_active && eng->tap_want_post_hc && eng->b_tap_post_hc != nil &&
+        ld.global_layer_idx < eng->cfg.num_hidden_layers && eng->tap_tok_idx < M_valid) {
+        const size_t hc_row_bytes = static_cast<size_t>(H) * D * sizeof(float);
+        sqf_encode_copy_buffer(enc, eng->pso_copy_u32,
+                               hc_buf, static_cast<NSUInteger>(eng->tap_tok_idx) * hc_row_bytes,
+                               eng->b_tap_post_hc, static_cast<NSUInteger>(ld.global_layer_idx) * hc_row_bytes,
+                               hc_row_bytes);
     }
     sqf_prof_mark(eng, enc, cb, 10U); // [10] MoE_Combine
 }
@@ -4555,9 +9043,11 @@ inline void sqf_frspec_stage_and_encode_patches(
     bool                         record_misses
 ) {
     if (!eng || !tokens || n_tokens == 0U || eng->frspec_shortlist_size != kFrSpecShortlistSize ||
-        !eng->b_frspec_lm_head || !eng->b_frspec_ids || !eng->b_frspec_full_to_short || !eng->pso_patch_frspec_q4) {
+        !eng->b_frspec_lm_head || !eng->b_frspec_ids || !eng->b_frspec_full_to_short) {
         return;
     }
+    const bool lm_is_q8 = sqf_qmat_is_q8(&eng->hdr1.lm_head);
+    if (!lm_is_q8 && !eng->pso_patch_frspec_q4) return;
     const uint32_t V   = eng->cfg.vocab_size;
     uint32_t*      ids = reinterpret_cast<uint32_t*>([eng->b_frspec_ids contents]);
     uint32_t*      f2s = reinterpret_cast<uint32_t*>([eng->b_frspec_full_to_short contents]);
@@ -4567,7 +9057,15 @@ inline void sqf_frspec_stage_and_encode_patches(
     uint32_t n_patch = 0U;
 
     auto flush_patches = [&]() {
-        if (n_patch == 0U || !enc) {
+        if (n_patch == 0U) return;
+        if (lm_is_q8) {
+            for (uint32_t pi = 0U; pi < n_patch; ++pi) {
+                sqf_frspec_pack_q8_row_to_q4(eng, patch_dst[pi], patch_src[pi]);
+            }
+            n_patch = 0U;
+            return;
+        }
+        if (!enc) {
             n_patch = 0U;
             return;
         }
@@ -4771,30 +9269,19 @@ void sqf_encode_mtp_pass(
     bool run_head,
     bool force_gemv,
     uint32_t tree_mode = 0U,
-    bool use_shortlist = false
+    bool use_shortlist = false,
+    const SqfMropeCtx* mrope = nullptr
 ) {
     if (!eng->cfg.has_mtp || !eng->hdr1.mtp.enabled || M_valid == 0U) return;
 
     const StrataQwenFlashMtpDesc& mtp = eng->hdr1.mtp;
     const uint32_t D        = eng->cfg.hidden_size;
     const uint32_t H        = eng->cfg.hc_count;
-    const uint32_t V        = eng->cfg.vocab_size;
     const float    eps      = eng->cfg.rms_norm_eps;
     const uint32_t M_padded = (!force_gemv && eng->has_nax) ? ((M_valid + 63U) & ~63U) : M_valid;
 
     // 1. `embed_tokens(tok)` (`b_part0`!) -> `b_x_in_f32 [M_valid, D]` -> `pre_fc_norm_embedding` -> `fc_embedding` -> `b_block_y_f32`
-    {
-        SqfEmbedParamsHost ep{M_valid, D, V, 1U};
-        [enc setComputePipelineState:eng->pso_embed_q4];
-        [enc setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.weight_off) atIndex:0];
-        [enc setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.scales_off) atIndex:1];
-        [enc setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.biases_off) atIndex:2];
-        [enc setBuffer:tok_ids_buf offset:tok_byte_off atIndex:3];
-        [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:4];
-        [enc setBytes:&ep length:sizeof(ep) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(256U, std::max<uint32_t>(32U, D / 32U)), 1, 1)];
-    }
+    sqf_encode_embed_lookup(enc, eng, tok_ids_buf, tok_byte_off, eng->b_x_in_f32, M_valid, 1U);
 
     {
         SqfGroupedNormParamsHost np{M_valid, M_padded, 1U, D, eps, 0U, 0U, 0U};
@@ -4812,11 +9299,13 @@ void sqf_encode_mtp_pass(
                           eng->b_x_in_f16, 0, nil, 0, eng->b_block_y_f32, 0,
                           M_valid, M_padded, kOutF32, force_gemv);
 
-    // 2. UNGROUPED `10240`-dim `pre_fc_norm_hidden(hc_prev)` -> `b_hc_norm_f16 [M_valid * H, D]` -> `fc_hidden` -> `b_hc_up_f32`
+    // 2. `pre_fc_norm_hidden(hc_prev)` -> `b_hc_norm_f16 [M_valid * H, D]` -> `fc_hidden` -> `b_hc_up_f32`
+    //    `pad0 != 0` => GROUPED per-stream RMSNorm (`qwen4_moe`, #341!); `pad0 == 0` => UNGROUPED (`qwen4_exp` v1)
     const uint32_t mh_valid  = M_valid * H;
     const uint32_t mh_padded = (!force_gemv && eng->has_nax) ? ((mh_valid + 63U) & ~63U) : mh_valid;
     {
-        SqfMtpNormHiddenParamsHost hp{M_valid, mh_padded, D, H, eps, 0U, 0U, 0U};
+        const uint32_t grouped_flag = strata_qwen_flash_is_qwen4_moe(&eng->cfg) ? 1U : 0U;
+        SqfMtpNormHiddenParamsHost hp{M_valid, mh_padded, D, H, eps, grouped_flag, 0U, 0U};
         [enc setComputePipelineState:eng->pso_mtp_norm_split];
         [enc setBuffer:hc_prev_buf offset:hc_prev_off atIndex:0];
         [enc setBuffer:eng->b_part1 offset:static_cast<NSUInteger>(mtp.pre_fc_norm_hidden.offset) atIndex:1];
@@ -4850,7 +9339,7 @@ void sqf_encode_mtp_pass(
         enc, cb, eng, mtp.layer0, eng->b_mtp_hc,
         0U, eng->cfg.num_full_attn_layers,
         mtp_pos_start, M_valid, M_padded, 0U, force_gemv, tree_mode,
-        /*kv_only=*/!run_head
+        /*kv_only=*/!run_head, nil, 0U, mrope
     );
 
     // 5. Optional `mtp.mixer` + `lm_head` (32K SLC-pinned FR-Spec shortlist during speculative drafting!)
@@ -5026,6 +9515,312 @@ void sqf_encode_logit_penalties(
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+bool sqf_slot_penalties_ensure(StrataQwenFlashGpuEngine* eng, StrataQwenFlashContextSlot* slot) {
+    if (!eng || !slot) return false;
+    if (slot->b_pen_ids && slot->b_pen_counts) return true;
+    const uint32_t V = eng->cfg.vocab_size;
+    id<MTLBuffer> bi = sqf_alloc_shared_prefaulted(eng->device, static_cast<size_t>(V) * sizeof(uint32_t));
+    id<MTLBuffer> bc = sqf_alloc_shared_prefaulted(eng->device, static_cast<size_t>(V) * sizeof(uint16_t));
+    if (!bi || !bc) return false;
+    slot->b_pen_ids        = bi;
+    slot->b_pen_counts     = bc;
+    slot->pen_pos.assign(V, 0xFFFFFFFFU);
+    slot->pen_num_ids      = 0U;
+    slot->pen_window_start = 0U;
+    slot->pen_window_end   = 0U;
+    if (@available(macOS 15.0, *)) {
+        id<MTLResidencySet> rs = slot->is_default ? eng->residency_set : eng->slots_residency_set;
+        if (rs) {
+            [rs addAllocation:bi];
+            [rs addAllocation:bc];
+            [rs commit];
+        }
+    }
+    return true;
+}
+
+inline void sqf_slot_penalties_clear_active(StrataQwenFlashGpuEngine* eng, StrataQwenFlashContextSlot* slot) {
+    if (!eng || !slot || !slot->b_pen_ids || !slot->b_pen_counts) return;
+    const uint32_t* ids = reinterpret_cast<const uint32_t*>([slot->b_pen_ids contents]);
+    uint16_t*       cnt = reinterpret_cast<uint16_t*>([slot->b_pen_counts contents]);
+    const uint32_t  V   = eng->cfg.vocab_size;
+    const uint32_t  n   = slot->pen_num_ids;
+    for (uint32_t i = 0U; i < n; ++i) {
+        const uint32_t t = ids[i];
+        if (t < V) {
+            cnt[t]           = 0U;
+            slot->pen_pos[t] = 0xFFFFFFFFU;
+        }
+    }
+    slot->pen_num_ids      = 0U;
+    slot->pen_window_start = 0U;
+    slot->pen_window_end   = 0U;
+}
+
+inline void sqf_slot_penalties_inc(
+    StrataQwenFlashGpuEngine*   eng,
+    StrataQwenFlashContextSlot* slot,
+    uint32_t*                   ids,
+    uint16_t*                   cnt,
+    uint32_t                    t
+) {
+    const uint32_t V = eng->cfg.vocab_size;
+    if (t >= V) return;
+    if (cnt[t] == 0U && slot->pen_num_ids < V) {
+        const uint32_t idx = slot->pen_num_ids++;
+        ids[idx]         = t;
+        slot->pen_pos[t] = idx;
+    }
+    if (cnt[t] < 65535U) ++cnt[t];
+}
+
+inline void sqf_slot_penalties_dec(
+    StrataQwenFlashGpuEngine*   eng,
+    StrataQwenFlashContextSlot* slot,
+    uint32_t*                   ids,
+    uint16_t*                   cnt,
+    uint32_t                    t
+) {
+    const uint32_t V = eng->cfg.vocab_size;
+    if (t >= V || cnt[t] == 0U) return;
+    if (--cnt[t] == 0U) {
+        const uint32_t idx = slot->pen_pos[t];
+        if (idx < slot->pen_num_ids && slot->pen_num_ids > 0U) {
+            const uint32_t last = --slot->pen_num_ids;
+            if (idx != last) {
+                const uint32_t moved = ids[last];
+                ids[idx]             = moved;
+                slot->pen_pos[moved] = idx;
+            }
+        }
+        slot->pen_pos[t] = 0xFFFFFFFFU;
+    }
+}
+
+void sqf_slot_penalties_sync_window(
+    StrataQwenFlashGpuEngine*   eng,
+    StrataQwenFlashContextSlot* slot,
+    uint32_t                    eff_window
+) {
+    if (!sqf_slot_penalties_ensure(eng, slot)) return;
+    const uint32_t L = static_cast<uint32_t>(slot->pen_hist.size());
+    const uint32_t target_start = (eff_window > 0U && L > eff_window) ? (L - eff_window) : 0U;
+    if (slot->pen_window_start == target_start && slot->pen_window_end == L) return;
+
+    uint32_t* ids = reinterpret_cast<uint32_t*>([slot->b_pen_ids contents]);
+    uint16_t* cnt = reinterpret_cast<uint16_t*>([slot->b_pen_counts contents]);
+
+    if (target_start >= slot->pen_window_end || slot->pen_window_end > L) {
+        sqf_slot_penalties_clear_active(eng, slot);
+        slot->pen_window_start = target_start;
+        slot->pen_window_end   = target_start;
+    }
+    if (target_start < slot->pen_window_start) {
+        for (uint32_t i = target_start; i < slot->pen_window_start; ++i) {
+            sqf_slot_penalties_inc(eng, slot, ids, cnt, slot->pen_hist[i]);
+        }
+        slot->pen_window_start = target_start;
+    }
+    if (slot->pen_window_end < L) {
+        for (uint32_t i = slot->pen_window_end; i < L; ++i) {
+            sqf_slot_penalties_inc(eng, slot, ids, cnt, slot->pen_hist[i]);
+        }
+        slot->pen_window_end = L;
+    }
+    if (slot->pen_window_start < target_start) {
+        for (uint32_t i = slot->pen_window_start; i < target_start; ++i) {
+            sqf_slot_penalties_dec(eng, slot, ids, cnt, slot->pen_hist[i]);
+        }
+        slot->pen_window_start = target_start;
+    }
+}
+
+void sqf_slot_penalties_record(
+    StrataQwenFlashGpuEngine*   eng,
+    StrataQwenFlashContextSlot* slot,
+    const uint32_t*             tokens,
+    uint32_t                    num_tokens
+) {
+    if (!eng || !slot || !tokens || num_tokens == 0U) return;
+    const uint32_t V = eng->cfg.vocab_size;
+    for (uint32_t i = 0U; i < num_tokens; ++i) {
+        const uint32_t t = tokens[i];
+        if (t >= V) continue;
+        slot->pen_hist.push_back(t);
+        if (eng->bound_slot == slot) eng->pen_hist.push_back(t);
+    }
+}
+
+void sqf_slot_penalties_reset(StrataQwenFlashGpuEngine* eng, StrataQwenFlashContextSlot* slot) {
+    if (!eng || !slot) return;
+    sqf_slot_penalties_clear_active(eng, slot);
+    slot->pen_hist.clear();
+    if (eng->bound_slot == slot) {
+        sqf_penalties_clear_active(eng);
+        eng->pen_hist.clear();
+        eng->pen_window_start = 0U;
+        eng->pen_window_end   = 0U;
+    }
+}
+
+void sqf_slot_encode_logit_penalties(
+    id<MTLComputeCommandEncoder>         enc,
+    StrataQwenFlashGpuEngine*            eng,
+    StrataQwenFlashContextSlot*          slot,
+    const StrataQwenFlashSamplingParams* sampling,
+    id<MTLBuffer>                        logits_buf,
+    NSUInteger                           logits_off,
+    uint32_t                             M,
+    id<MTLBuffer>                        extra_toks_buf,
+    NSUInteger                           extra_toks_off,
+    uint32_t                             extra_mode,
+    uint32_t                             extra_count,
+    uint32_t                             shortlist_v_out = 0U
+) {
+    if (!sqf_penalties_active(sampling) || !eng->pso_apply_logit_penalties || !slot) return;
+    const uint32_t eff_window = (sampling->penalty_window == 0U)
+        ? 0U : std::max<uint32_t>(sampling->penalty_window, 8U);
+    sqf_slot_penalties_sync_window(eng, slot, eff_window);
+    if (!slot->b_pen_ids || !slot->b_pen_counts) return;
+
+    const uint32_t total_items = slot->pen_num_ids + extra_count;
+    if (total_items == 0U) return;
+
+    const bool use_sl = (shortlist_v_out > 0U) && (eng->b_frspec_full_to_short != nil);
+    SqfLogitPenaltyParamsHost pp{};
+    pp.M                  = M;
+    pp.vocab_size         = eng->cfg.vocab_size;
+    pp.logits_stride      = use_sl ? shortlist_v_out : eng->cfg.vocab_size;
+    pp.use_shortlist      = use_sl ? 1U : 0U;
+    pp.pad_sl             = 0U;
+    pp.num_hist_ids       = slot->pen_num_ids;
+    pp.extra_mode         = extra_mode;
+    pp.extra_count        = extra_count;
+    pp.presence_penalty   = sampling->presence_penalty;
+    pp.frequency_penalty  = sampling->frequency_penalty;
+    pp.repetition_penalty = sampling->repetition_penalty;
+    pp.pad0               = 0U;
+    for (uint32_t j = 0U; j < 8U; ++j) pp.drop_toks[j] = 0xFFFFFFFFU;
+    if (eff_window > 0U && extra_count > 0U) {
+        const uint32_t L = static_cast<uint32_t>(slot->pen_hist.size());
+        const uint32_t max_depth = (extra_mode == 2U) ? 3U : std::min<uint32_t>(extra_count, 8U);
+        for (uint32_t j = 0U; j < max_depth; ++j) {
+            if (L + j >= eff_window) {
+                const uint32_t evict_idx = L + j - eff_window;
+                if (evict_idx < L) pp.drop_toks[j] = slot->pen_hist[evict_idx];
+            }
+        }
+    }
+
+    [enc setComputePipelineState:eng->pso_apply_logit_penalties];
+    [enc setBuffer:logits_buf offset:logits_off atIndex:0];
+    [enc setBuffer:slot->b_pen_ids offset:0 atIndex:1];
+    [enc setBuffer:slot->b_pen_counts offset:0 atIndex:2];
+    [enc setBuffer:(extra_toks_buf ? extra_toks_buf : eng->b_token_ids)
+            offset:(extra_toks_buf ? extra_toks_off : 0U) atIndex:3];
+    [enc setBuffer:(use_sl ? eng->b_frspec_full_to_short : slot->b_pen_ids) offset:0 atIndex:4];
+    [enc setBytes:&pp length:sizeof(pp) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((total_items + 255U) / 256U, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void sqf_encode_sample_batch_ext(
+    id<MTLComputeCommandEncoder>         enc,
+    StrataQwenFlashGpuEngine*            eng,
+    const StrataQwenFlashSamplingParams* sampling,
+    uint32_t                             M,
+    id<MTLBuffer>                        logits_buf,
+    NSUInteger                           logits_off,
+    id<MTLBuffer>                        stage_v_buf,
+    NSUInteger                           stage_v_off,
+    id<MTLBuffer>                        stage_i_buf,
+    NSUInteger                           stage_i_off,
+    id<MTLBuffer>                        stage_lse_buf,
+    NSUInteger                           stage_lse_off,
+    id<MTLBuffer>                        out_tok_buf,
+    NSUInteger                           out_tok_off,
+    id<MTLBuffer>                        top_ids_buf,
+    NSUInteger                           top_ids_off,
+    id<MTLBuffer>                        top_probs_buf,
+    NSUInteger                           top_probs_off,
+    id<MTLBuffer>                        keep_k_buf,
+    NSUInteger                           keep_k_off,
+    bool                                 want_top2 = false,
+    uint32_t                             shortlist_v_out = 0U,
+    id<MTLBuffer>                        out_pmax_buf = nil,
+    NSUInteger                           out_pmax_off = 0U,
+    uint64_t*                            sample_step_io = nullptr,
+    bool                                 use_seed_override = false,
+    uint64_t                             seed_override = 0ULL
+) {
+    const bool use_map       = (shortlist_v_out > 0U) && (eng->b_frspec_ids != nil);
+    const bool do_pmax       = (out_pmax_buf != nil) && (stage_lse_buf != nil);
+    const bool do_write_dist = (top_ids_buf != nil) && (top_probs_buf != nil) && (keep_k_buf != nil);
+
+    SqfSampleParamsHost sp{};
+    sp.M             = M;
+    sp.vocab_size    = use_map ? shortlist_v_out : eng->cfg.vocab_size;
+    sp.use_token_map = use_map ? 1U : 0U;
+    sp.compute_pmax  = do_pmax ? 1U : 0U;
+    sp.write_dist    = do_write_dist ? 1U : 0U;
+
+    const bool is_greedy = (!sampling) || sampling->greedy || (sampling->temperature <= 0.0f);
+    if (is_greedy) {
+        sp.greedy   = 1U | (want_top2 ? 2U : 0U);
+        sp.inv_temp = 1.0f;
+        sp.top_k    = want_top2 ? 2U : 1U;
+        sp.top_p    = 1.0f;
+        sp.min_p    = 0.0f;
+        sp.rng_lo   = 0U;
+        sp.rng_hi   = 0U;
+    } else {
+        const float min_p = sqf_sanitize_min_p(sampling->min_p);
+        sp.greedy   = want_top2 ? 2U : 0U;
+        sp.inv_temp = 1.0f / std::max<float>(sampling->temperature, 1e-5f);
+        sp.top_k    = (sampling->top_k > 0U && sampling->top_k <= 64U)
+            ? sampling->top_k
+            : ((min_p > 0.0f) ? 64U : 20U);
+        sp.top_p    = sampling->top_p;
+        sp.min_p    = min_p;
+        uint64_t& step_ref = sample_step_io ? *sample_step_io : eng->sample_step;
+        const uint64_t seed = use_seed_override
+            ? seed_override
+            : (sampling->rng_seed ^ (step_ref * 0xD1342543DE82EF95ULL));
+        sp.rng_lo = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
+        sp.rng_hi = static_cast<uint32_t>(seed >> 32ULL);
+        if (!use_seed_override) step_ref += M;
+    }
+
+    [enc setComputePipelineState:eng->pso_sample_stage1];
+    [enc setBuffer:logits_buf offset:logits_off atIndex:0];
+    [enc setBuffer:stage_v_buf offset:stage_v_off atIndex:1];
+    [enc setBuffer:stage_i_buf offset:stage_i_off atIndex:2];
+    [enc setBuffer:(stage_lse_buf ? stage_lse_buf : stage_v_buf)
+            offset:(stage_lse_buf ? stage_lse_off : stage_v_off) atIndex:3];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(64, M, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    [enc setComputePipelineState:eng->pso_sample_stage2];
+    [enc setBuffer:stage_v_buf offset:stage_v_off atIndex:0];
+    [enc setBuffer:stage_i_buf offset:stage_i_off atIndex:1];
+    [enc setBuffer:out_tok_buf offset:out_tok_off atIndex:2];
+    [enc setBuffer:(top_ids_buf ? top_ids_buf : out_tok_buf)
+            offset:(top_ids_buf ? top_ids_off : out_tok_off) atIndex:3];
+    [enc setBuffer:(top_probs_buf ? top_probs_buf : logits_buf)
+            offset:(top_probs_buf ? top_probs_off : logits_off) atIndex:4];
+    [enc setBuffer:(keep_k_buf ? keep_k_buf : out_tok_buf)
+            offset:(keep_k_buf ? keep_k_off : out_tok_off) atIndex:5];
+    [enc setBuffer:(stage_lse_buf ? stage_lse_buf : stage_v_buf)
+            offset:(stage_lse_buf ? stage_lse_off : stage_v_off) atIndex:6];
+    [enc setBuffer:(use_map ? eng->b_frspec_ids : out_tok_buf) offset:0 atIndex:7];
+    [enc setBuffer:(do_pmax ? out_pmax_buf : stage_v_buf)
+            offset:(do_pmax ? out_pmax_off : stage_v_off) atIndex:8];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 void sqf_encode_sample_batch(
     id<MTLComputeCommandEncoder> enc,
     StrataQwenFlashGpuEngine* eng,
@@ -5042,16 +9837,20 @@ void sqf_encode_sample_batch(
     bool want_top2 = false,
     uint32_t shortlist_v_out = 0U,
     id<MTLBuffer> out_pmax_buf = nil,
-    NSUInteger out_pmax_off = 0U
+    NSUInteger out_pmax_off = 0U,
+    bool use_seed_override = false,
+    uint64_t seed_override = 0ULL
 ) {
-    const bool use_map  = (shortlist_v_out > 0U) && (eng->b_frspec_ids != nil);
-    const bool do_pmax  = (out_pmax_buf != nil) && (eng->b_sample_stage_lse != nil);
+    const bool use_map       = (shortlist_v_out > 0U) && (eng->b_frspec_ids != nil);
+    const bool do_pmax       = (out_pmax_buf != nil) && (eng->b_sample_stage_lse != nil);
+    const bool do_write_dist = (top_ids_buf != nil) && (top_probs_buf != nil) && (keep_k_buf != nil);
 
     SqfSampleParamsHost sp{};
     sp.M             = M;
     sp.vocab_size    = use_map ? shortlist_v_out : eng->cfg.vocab_size;
     sp.use_token_map = use_map ? 1U : 0U;
     sp.compute_pmax  = do_pmax ? 1U : 0U;
+    sp.write_dist    = do_write_dist ? 1U : 0U;
 
     const bool is_greedy = (!sampling) || sampling->greedy || (sampling->temperature <= 0.0f);
     if (is_greedy) {
@@ -5059,17 +9858,24 @@ void sqf_encode_sample_batch(
         sp.inv_temp = 1.0f;
         sp.top_k    = want_top2 ? 2U : 1U;
         sp.top_p    = 1.0f;
+        sp.min_p    = 0.0f;
         sp.rng_lo   = 0U;
         sp.rng_hi   = 0U;
     } else {
+        const float min_p = sqf_sanitize_min_p(sampling->min_p);
         sp.greedy   = want_top2 ? 2U : 0U;
         sp.inv_temp = 1.0f / std::max<float>(sampling->temperature, 1e-5f);
-        sp.top_k    = (sampling->top_k > 0U && sampling->top_k <= 64U) ? sampling->top_k : 20U;
+        sp.top_k    = (sampling->top_k > 0U && sampling->top_k <= 64U)
+            ? sampling->top_k
+            : ((min_p > 0.0f) ? 64U : 20U);
         sp.top_p    = sampling->top_p;
-        const uint64_t seed = sampling->rng_seed ^ (eng->sample_step * 0xD1342543DE82EF95ULL);
+        sp.min_p    = min_p;
+        const uint64_t seed = use_seed_override
+            ? seed_override
+            : (sampling->rng_seed ^ (eng->sample_step * 0xD1342543DE82EF95ULL));
         sp.rng_lo = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
         sp.rng_hi = static_cast<uint32_t>(seed >> 32ULL);
-        eng->sample_step += M;
+        if (!use_seed_override) eng->sample_step += M;
     }
 
     [enc setComputePipelineState:eng->pso_sample_stage1];
@@ -5085,9 +9891,12 @@ void sqf_encode_sample_batch(
     [enc setBuffer:eng->b_sample_stage_v offset:0 atIndex:0];
     [enc setBuffer:eng->b_sample_stage_i offset:0 atIndex:1];
     [enc setBuffer:out_tok_buf offset:out_tok_off atIndex:2];
-    [enc setBuffer:(top_ids_buf ? top_ids_buf : out_tok_buf) offset:top_ids_off atIndex:3];
-    [enc setBuffer:(top_probs_buf ? top_probs_buf : eng->b_logits) offset:top_probs_off atIndex:4];
-    [enc setBuffer:(keep_k_buf ? keep_k_buf : out_tok_buf) offset:keep_k_off atIndex:5];
+    [enc setBuffer:(top_ids_buf ? top_ids_buf : out_tok_buf)
+            offset:(top_ids_buf ? top_ids_off : out_tok_off) atIndex:3];
+    [enc setBuffer:(top_probs_buf ? top_probs_buf : eng->b_logits)
+            offset:(top_probs_buf ? top_probs_off : 0U) atIndex:4];
+    [enc setBuffer:(keep_k_buf ? keep_k_buf : out_tok_buf)
+            offset:(keep_k_buf ? keep_k_off : out_tok_off) atIndex:5];
     [enc setBuffer:(eng->b_sample_stage_lse ? eng->b_sample_stage_lse : eng->b_sample_stage_v) offset:0 atIndex:6];
     [enc setBuffer:(use_map ? eng->b_frspec_ids : out_tok_buf) offset:0 atIndex:7];
     [enc setBuffer:(do_pmax ? out_pmax_buf : eng->b_sample_stage_v) offset:(do_pmax ? out_pmax_off : 0U) atIndex:8];
@@ -5096,24 +9905,1531 @@ void sqf_encode_sample_batch(
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+// ---- Unified Multi-Row Exact Candidate LM Head (`M = 1..8`, ONE shared HI4 index pass) ----
+
+inline bool sqf_uh_h256_ok(const StrataQwenFlashGpuEngine* eng, uint32_t M) {
+    return eng->h256_ready && eng->pso_h256_prep && eng->b_h256_xh &&
+           ((M <= 3U) ? (eng->pso_h256_s1_simt_m[M - 1U] != nil) : (eng->pso_h256_s1_nax != nil));
+}
+
+inline bool sqf_uh_psos_ready(const StrataQwenFlashGpuEngine* eng, uint32_t M) {
+    if (!eng || M < 1U || M > kMaxSpecBatch) return false;
+    const bool idx_ok = sqf_uh_h256_ok(eng, M) ||
+                        (eng->bp_ready && eng->b_bp_hi4 && eng->b_bp_rnorm4 && eng->pso_uh_prep_x &&
+                         eng->pso_uh_stage1_hi4_m[M - 1U]);
+    return idx_ok && eng->b_uh_xprep && eng->b_uh_stage_v && eng->b_uh_stage_i &&
+           eng->b_uh_cand_ids && eng->b_uh_meta && eng->pso_uh_seed && eng->pso_uh_filter &&
+           eng->pso_uh_prep_indirect && eng->pso_uh_stage2 && sqf_qmat_is_q8(&eng->hdr1.lm_head) &&
+           ((eng->cfg.hidden_size % 256U) == 0U);
+}
+
+// Target verify eligibility: greedy (K = 1) or sparse-top-K Exact BV (K <= 64). Penalties must be
+// non-increasing (presence/frequency >= 0, repetition >= 1) for the seed-exclusion soundness proof.
+inline bool sqf_uh_target_eligible(
+    const StrataQwenFlashGpuEngine*      eng,
+    const StrataQwenFlashSamplingParams* sampling,
+    uint32_t                             M,
+    bool                                 is_greedy,
+    bool                                 use_bv,
+    bool                                 bv_full,
+    uint32_t*                            top_k_out
+) {
+    if (!eng || !eng->uh_target_enabled || M < 1U || !sqf_uh_psos_ready(eng, M)) return false;
+    if (M == 1U && !is_greedy) return false; // M=1 stochastic: full exact GEMV (no candidate gain at top-k=20)
+    if (sqf_penalties_active(sampling)) {
+        if (sampling->presence_penalty < 0.0f || sampling->frequency_penalty < 0.0f ||
+            (sampling->repetition_penalty > 0.0f && sampling->repetition_penalty < 1.0f)) {
+            return false;
+        }
+    }
+    uint32_t K = 0U;
+    if (is_greedy) {
+        K = 1U;
+    } else {
+        // Sparse-BV top-K (K = 20) survivors measured at 100K-230K rows/row with 3.00-bpw bounds => overflow;
+        // stochastic verify keeps the exact full GEMV (8 rows/TG). Greedy K = 1 sees 6..7K survivors max.
+        (void)use_bv;
+        (void)bv_full;
+        return false;
+    }
+    if (K == 0U || K > 64U) return false;
+    if (top_k_out) *top_k_out = K;
+    return true;
+}
+
+// Encodes the unified exact candidate head: writes exact logits (target `mode = 0` or DFlash2 draft
+// `mode = 1` arithmetic) for every row that can reach the exact top-K of its row and `-INF` elsewhere
+// into `logits_buf [M, V]`. `barriers = true` inserts buffer barriers (concurrent encoders).
+void sqf_encode_unified_head(
+    id<MTLComputeCommandEncoder>         enc,
+    StrataQwenFlashGpuEngine*            eng,
+    id<MTLBuffer>                        x_f16_buf,
+    NSUInteger                           x_off,
+    uint32_t                             M,
+    id<MTLBuffer>                        logits_buf,
+    uint32_t                             mode,
+    uint32_t                             top_k,
+    const StrataQwenFlashSamplingParams* pen_sampling,
+    id<MTLBuffer>                        excl_tok_buf,
+    uint32_t                             n_excl_tok,
+    bool                                 barriers,
+    uint32_t                             dbg_stop = 0xFFU,
+    bool                                 est_only = false
+) {
+    const uint32_t V = eng->cfg.vocab_size;
+    const uint32_t D = eng->cfg.hidden_size;
+    const bool pen_on = (mode == 0U) && sqf_penalties_active(pen_sampling) && eng->b_pen_ids && eng->b_pen_counts;
+    if (pen_on) {
+        const uint32_t eff_window = (pen_sampling->penalty_window == 0U)
+            ? 0U : std::max<uint32_t>(pen_sampling->penalty_window, 8U);
+        sqf_penalties_sync_window(eng, eff_window);
+    }
+
+    SqfUnifiedHeadParams up{};
+    up.V           = V;
+    up.D           = D;
+    up.M           = M;
+    up.top_k       = std::clamp<uint32_t>(top_k, 1U, 64U);
+    up.num_seeds   = std::min<uint32_t>(64U, std::max<uint32_t>(16U, up.top_k * 2U));
+    up.mode        = mode;
+    up.excl_pen    = pen_on ? 1U : 0U;
+    up.n_excl_tok  = pen_on ? std::min<uint32_t>(n_excl_tok, 8U) : 0U;
+    const bool use_h256 = sqf_uh_h256_ok(eng, M);
+    // Draft FP16-pipe arithmetic error bound: HI4 form `0.40 * sum_g s_g |x_g|_1`; H256 form `6.1 u_h ||w_r|| ||x||`.
+    up.arith_slack = (mode != 0U) ? (use_h256 ? (6.1f / 2048.0f) : 0.40f) : 0.0f;
+    const uint32_t v_pad32  = (V + 31U) & ~31U;
+    const uint32_t s1_blks  = use_h256 ? (v_pad32 / 256U) : SQF_UH_S1_BLKS;
+    up.pad0 = s1_blks;
+    up.pad1 = use_h256 ? kSqfUhStageStride : SQF_UH_S1_BLKS;
+    up.pad2 = (est_only && use_h256) ? 1U : 0U;
+    if (est_only && use_h256) dbg_stop = 2U; // estimate-only: H256 prep + stage 1 (no exact refinement)
+
+    auto bar = [&]() { if (barriers) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+    const NSUInteger set   = (mode != 0U) ? 1U : 0U;
+    const NSUInteger o_xp  = set * kSqfUhXprepSetBytes;
+    const NSUInteger o_st  = set * kSqfUhStageSetBytes;
+    const NSUInteger o_ci  = set * kSqfUhCandSetBytes;
+    const NSUInteger o_mt  = set * sizeof(SqfUhMetaHost);
+    const NSUInteger w_off = static_cast<NSUInteger>(eng->hdr1.lm_head.weight_off);
+    const NSUInteger s_off = static_cast<NSUInteger>(eng->hdr1.lm_head.scales_off);
+
+    if (use_h256) {
+        // 1+2. `H256` rotate x (rows M..7 zero-padded) -> ONE 3.00-bpw index scan (SIMT M<=3, NAX M>=4)
+        const NSUInteger o_xh = set * 8U * D * sizeof(uint16_t);
+        [enc setComputePipelineState:eng->pso_h256_prep];
+        [enc setBuffer:x_f16_buf offset:x_off atIndex:0];
+        [enc setBuffer:eng->b_h256_wbar offset:0 atIndex:1];
+        [enc setBuffer:eng->b_h256_wbq offset:0 atIndex:2];
+        [enc setBuffer:eng->b_h256_xh offset:o_xh atIndex:3];
+        [enc setBuffer:eng->b_uh_xprep offset:o_xp atIndex:4];
+        [enc setBuffer:eng->b_uh_meta offset:o_mt atIndex:5];
+        [enc setBytes:&up length:sizeof(up) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar();
+        [enc setComputePipelineState:((M <= 3U) ? eng->pso_h256_s1_simt_m[M - 1U] : eng->pso_h256_s1_nax)];
+        [enc setBuffer:eng->b_h256_pack offset:0 atIndex:0];
+        [enc setBuffer:eng->b_h256_rowsc offset:0 atIndex:1];
+        [enc setBuffer:eng->b_h256_rnorm4 offset:0 atIndex:2];
+        [enc setBuffer:eng->b_h256_xh offset:o_xh atIndex:3];
+        [enc setBuffer:eng->b_uh_xprep offset:o_xp atIndex:4];
+        [enc setBuffer:logits_buf offset:0 atIndex:5];
+        [enc setBuffer:eng->b_uh_stage_v offset:o_st atIndex:6];
+        [enc setBuffer:eng->b_uh_stage_i offset:o_st atIndex:7];
+        [enc setBytes:&up length:sizeof(up) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(s1_blks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar();
+    } else {
+        // 1. Per-row x prep + meta reset
+        [enc setComputePipelineState:eng->pso_uh_prep_x];
+        [enc setBuffer:x_f16_buf offset:x_off atIndex:0];
+        [enc setBuffer:eng->b_uh_xprep offset:o_xp atIndex:1];
+        [enc setBuffer:eng->b_uh_meta offset:o_mt atIndex:2];
+        [enc setBytes:&up length:sizeof(up) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar();
+
+        // 2. Stage 1: ONE HI4 index pass for all M rows -> ub[m][row] (into logits_buf) + block winners
+        [enc setComputePipelineState:eng->pso_uh_stage1_hi4_m[M - 1U]];
+        [enc setBuffer:eng->b_bp_hi4 offset:0 atIndex:0];
+        [enc setBuffer:eng->b_part1 offset:s_off atIndex:1];
+        [enc setBuffer:eng->b_bp_rnorm4 offset:0 atIndex:2];
+        [enc setBuffer:x_f16_buf offset:x_off atIndex:3];
+        [enc setBuffer:eng->b_uh_xprep offset:o_xp atIndex:4];
+        [enc setBuffer:logits_buf offset:0 atIndex:5];
+        [enc setBuffer:eng->b_uh_stage_v offset:o_st atIndex:6];
+        [enc setBuffer:eng->b_uh_stage_i offset:o_st atIndex:7];
+        [enc setBytes:&up length:sizeof(up) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(SQF_UH_S1_BLKS, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        bar();
+    }
+    if (dbg_stop <= 2U) return;
+
+    // 3. Exact seeds -> sound per-row threshold T[m]
+    [enc setComputePipelineState:eng->pso_uh_seed];
+    [enc setBuffer:eng->b_uh_stage_v offset:o_st atIndex:0];
+    [enc setBuffer:eng->b_uh_stage_i offset:o_st atIndex:1];
+    [enc setBuffer:eng->b_part1 offset:w_off atIndex:2];
+    [enc setBuffer:eng->b_part1 offset:s_off atIndex:3];
+    [enc setBuffer:x_f16_buf offset:x_off atIndex:4];
+    [enc setBuffer:eng->b_pen_counts offset:0 atIndex:5];
+    [enc setBuffer:(excl_tok_buf ? excl_tok_buf : eng->b_uh_cand_ids) offset:(excl_tok_buf ? 0U : o_ci) atIndex:6];
+    [enc setBuffer:eng->b_uh_meta offset:o_mt atIndex:7];
+    [enc setBytes:&up length:sizeof(up) atIndex:8];
+    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    bar();
+
+    // 4. Filter & compact survivors, `-INF` elsewhere
+    [enc setComputePipelineState:eng->pso_uh_filter];
+    [enc setBuffer:logits_buf offset:0 atIndex:0];
+    [enc setBuffer:eng->b_uh_cand_ids offset:o_ci atIndex:1];
+    [enc setBuffer:eng->b_uh_meta offset:o_mt atIndex:2];
+    [enc setBytes:&up length:sizeof(up) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(128, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    bar();
+    if (dbg_stop <= 4U) return;
+
+    // 5. Indirect args (normal stage 2 vs sound overflow fallback)
+    [enc setComputePipelineState:eng->pso_uh_prep_indirect];
+    [enc setBuffer:eng->b_uh_meta offset:o_mt atIndex:0];
+    [enc setBytes:&up length:sizeof(up) atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    bar();
+
+    // 6. Stage 2: exact logits for survivors (indirect)
+    [enc setComputePipelineState:eng->pso_uh_stage2];
+    [enc setBuffer:eng->b_part1 offset:w_off atIndex:0];
+    [enc setBuffer:eng->b_part1 offset:s_off atIndex:1];
+    [enc setBuffer:x_f16_buf offset:x_off atIndex:2];
+    [enc setBuffer:eng->b_uh_cand_ids offset:o_ci atIndex:3];
+    [enc setBuffer:logits_buf offset:0 atIndex:4];
+    [enc setBuffer:eng->b_uh_meta offset:o_mt atIndex:5];
+    [enc setBytes:&up length:sizeof(up) atIndex:6];
+    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_uh_meta
+                           indirectBufferOffset:(o_mt + offsetof(SqfUhMetaHost, ind_stage2))
+                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    // 7. Sound overflow fallback: exact full GEMV with the SAME arithmetic (0 TGs on the normal path)
+    if (mode == 0U) {
+        const bool use_g8 = (M > 4U) && eng->pso_q8_lm_head_gemv_batch8;
+        SqfGemvBatchParamsHost gp{M, V, D, kOutF32};
+        [enc setComputePipelineState:(use_g8 ? eng->pso_q8_lm_head_gemv_batch8 : eng->pso_q8_lm_head_gemv_batch)];
+        [enc setBuffer:eng->b_part1 offset:w_off atIndex:0];
+        [enc setBuffer:eng->b_part1 offset:s_off atIndex:1];
+        [enc setBuffer:x_f16_buf offset:x_off atIndex:2];
+        [enc setBuffer:x_f16_buf offset:x_off atIndex:3];
+        [enc setBuffer:logits_buf offset:0 atIndex:4];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+    } else {
+        SqfGemvBatchParamsHost gp{M, V, D, kOutF32};
+        [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_df2_q8_gemv_1r_h4_m[M - 1U], "sqf_df2_q8_gemv_1r_h4", M)];
+        [enc setBuffer:eng->b_part1 offset:w_off atIndex:0];
+        [enc setBuffer:eng->b_part1 offset:s_off atIndex:1];
+        [enc setBuffer:x_f16_buf offset:x_off atIndex:2];
+        [enc setBuffer:logits_buf offset:0 atIndex:3];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+    }
+    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_uh_meta
+                           indirectBufferOffset:(o_mt + offsetof(SqfUhMetaHost, ind_fb))
+                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+// Returns true iff 2-Stage Bitplane Exact Q8_0 LM Head can execute for this M=1 decode step (0 logit drift!)
+inline bool sqf_can_use_bitplane(
+    const StrataQwenFlashGpuEngine*      eng,
+    const StrataQwenFlashSamplingParams* sampling,
+    const float*                         logits_out
+) {
+    if (!eng || !eng->bitplane_head_enabled || !eng->bp_ready || logits_out != nullptr) return false;
+    if (!sqf_qmat_is_q8(&eng->hdr1.lm_head)) return false;
+    if (!eng->pso_bp_prep_x || !eng->pso_bp_stage1_hi4 || !eng->pso_bp_stage15_seed ||
+        !eng->pso_bp_filter_compact || !eng->pso_bp_prep_indirect ||
+        !eng->pso_bp_stage2_exact_cand || !eng->pso_bp_cand_sample_greedy ||
+        !eng->pso_bp_cand_sample_stoch_s1 || !eng->pso_bp_cand_sample_stoch_s2 ||
+        !eng->pso_q8_lm_head_gemv_batch) {
+        return false;
+    }
+    const bool is_greedy = (!sampling) || sampling->greedy || (sampling->temperature <= 0.0f);
+    if (is_greedy) return true;
+    // Stochastic Bitplane requires finite top-k <= 64 (full-vocab top_k == 0 uses exact full GEMV)
+    return (sampling->top_k > 0U && sampling->top_k <= 64U);
+}
+
+// Encodes 2-Stage Bitplane Exact Q8_0 LM Head + Sound Overflow Fallback (`-252.3 MB/tok` on M=1!)
+void sqf_encode_bitplane_unembed_sample(
+    id<MTLComputeCommandEncoder>         enc,
+    StrataQwenFlashGpuEngine*            eng,
+    id<MTLBuffer>                        x_f16_buf,
+    NSUInteger                           x_off,
+    const StrataQwenFlashSamplingParams* sampling,
+    id<MTLBuffer>                        out_tok_buf,
+    NSUInteger                           out_tok_off
+) {
+    const uint32_t V = eng->cfg.vocab_size;
+    const uint32_t D = eng->cfg.hidden_size;
+    const bool is_greedy = (!sampling) || sampling->greedy || (sampling->temperature <= 0.0f);
+    const bool pen_on    = sqf_penalties_active(sampling) && eng->b_pen_ids && eng->b_pen_counts;
+    if (pen_on) {
+        const uint32_t eff_window = (sampling->penalty_window == 0U)
+            ? 0U : std::max<uint32_t>(sampling->penalty_window, 8U);
+        sqf_penalties_sync_window(eng, eff_window);
+    }
+    const bool has_pen = pen_on && (eng->pen_num_ids > 0U);
+
+    SqfBitplaneHeadParams bp{};
+    bp.V         = V;
+    bp.D         = D;
+    bp.is_greedy = is_greedy ? 1U : 0U;
+    bp.top_k     = is_greedy ? 1U : ((sampling->top_k > 0U && sampling->top_k <= 64U) ? sampling->top_k : 20U);
+    bp.num_seeds = std::min<uint32_t>(64U, std::max<uint32_t>(16U, bp.top_k * 2U));
+    bp.has_pen   = has_pen ? 1U : 0U;
+    bp.pres_pen  = has_pen ? sampling->presence_penalty : 0.0f;
+    bp.freq_pen  = has_pen ? sampling->frequency_penalty : 0.0f;
+    bp.rep_pen   = has_pen ? sampling->repetition_penalty : 1.0f;
+    bp.pen_tgs   = has_pen ? ((eng->pen_num_ids + 255U) / 256U) : 0U;
+    bp.inv_temp  = is_greedy ? 1.0f : (1.0f / std::max<float>(sampling->temperature, 1e-5f));
+    bp.top_p     = is_greedy ? 1.0f : sampling->top_p;
+    bp.min_p     = is_greedy ? 0.0f : sqf_sanitize_min_p(sampling->min_p);
+    if (!is_greedy) {
+        const uint64_t seed = sampling->rng_seed ^ (eng->sample_step * 0xD1342543DE82EF95ULL);
+        bp.rng_lo = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
+        bp.rng_hi = static_cast<uint32_t>(seed >> 32ULL);
+        eng->sample_step += 1ULL;
+    }
+
+    const NSUInteger w_off = static_cast<NSUInteger>(eng->hdr1.lm_head.weight_off);
+    const NSUInteger s_off = static_cast<NSUInteger>(eng->hdr1.lm_head.scales_off);
+
+    // 1. Prep x (group L2 norms & scales) + reset SqfBpMeta
+    [enc setComputePipelineState:eng->pso_bp_prep_x];
+    [enc setBuffer:x_f16_buf offset:x_off atIndex:0];
+    [enc setBuffer:eng->b_bp_xprep offset:0 atIndex:1];
+    [enc setBuffer:eng->b_bp_meta offset:0 atIndex:2];
+    [enc setBytes:&bp length:sizeof(bp) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    // 2. Stage 1: HI4 upper-bound scan (512 TGs, reads only 50% of LM head!)
+    [enc setComputePipelineState:eng->pso_bp_stage1_hi4];
+    [enc setBuffer:eng->b_bp_hi4 offset:0 atIndex:0];
+    [enc setBuffer:eng->b_part1 offset:s_off atIndex:1];
+    [enc setBuffer:eng->b_bp_rnorm4 offset:0 atIndex:2];
+    [enc setBuffer:x_f16_buf offset:x_off atIndex:3];
+    [enc setBuffer:eng->b_bp_xprep offset:0 atIndex:4];
+    [enc setBuffer:eng->b_bp_ub offset:0 atIndex:5];
+    [enc setBuffer:eng->b_bp_stage_v offset:0 atIndex:6];
+    [enc setBuffer:eng->b_bp_stage_i offset:0 atIndex:7];
+    [enc setBytes:&bp length:sizeof(bp) atIndex:8];
+    [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    // 3. Stage 1.5: Exact score top seeds -> exact threshold T_raw / T_pen
+    [enc setComputePipelineState:eng->pso_bp_stage15_seed];
+    [enc setBuffer:eng->b_bp_stage_v offset:0 atIndex:0];
+    [enc setBuffer:eng->b_bp_stage_i offset:0 atIndex:1];
+    [enc setBuffer:eng->b_part1 offset:w_off atIndex:2];
+    [enc setBuffer:eng->b_part1 offset:s_off atIndex:3];
+    [enc setBuffer:x_f16_buf offset:x_off atIndex:4];
+    [enc setBuffer:eng->b_pen_counts offset:0 atIndex:5];
+    [enc setBuffer:eng->b_bp_meta offset:0 atIndex:6];
+    [enc setBytes:&bp length:sizeof(bp) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    // 4. Filter & compact surviving candidates (`ub >= T_pen`)
+    [enc setComputePipelineState:eng->pso_bp_filter_compact];
+    [enc setBuffer:eng->b_bp_ub offset:0 atIndex:0];
+    [enc setBuffer:eng->b_bp_cand_ids offset:0 atIndex:1];
+    [enc setBuffer:eng->b_bp_meta offset:0 atIndex:2];
+    [enc setBytes:&bp length:sizeof(bp) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    // 5. Populate GPU indirect dispatch descriptors (normal vs sound overflow fallback)
+    [enc setComputePipelineState:eng->pso_bp_prep_indirect];
+    [enc setBuffer:eng->b_bp_meta offset:0 atIndex:0];
+    [enc setBytes:&bp length:sizeof(bp) atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+
+    // 6. Stage 2: Exact Q8_0 dot product on surviving candidates (indirect!)
+    [enc setComputePipelineState:eng->pso_bp_stage2_exact_cand];
+    [enc setBuffer:eng->b_part1 offset:w_off atIndex:0];
+    [enc setBuffer:eng->b_part1 offset:s_off atIndex:1];
+    [enc setBuffer:x_f16_buf offset:x_off atIndex:2];
+    [enc setBuffer:eng->b_bp_cand_ids offset:0 atIndex:3];
+    [enc setBuffer:eng->b_pen_counts offset:0 atIndex:4];
+    [enc setBuffer:eng->b_bp_cand_logits offset:0 atIndex:5];
+    [enc setBuffer:eng->b_bp_meta offset:0 atIndex:6];
+    [enc setBytes:&bp length:sizeof(bp) atIndex:7];
+    [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_bp_meta
+                           indirectBufferOffset:offsetof(SqfBpMetaHost, ind_stage2)
+                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    // 7. Candidate sampling (greedy or stochastic top-k/top-p, indirect!)
+    if (is_greedy) {
+        [enc setComputePipelineState:eng->pso_bp_cand_sample_greedy];
+        [enc setBuffer:eng->b_bp_cand_ids offset:0 atIndex:0];
+        [enc setBuffer:eng->b_bp_cand_logits offset:0 atIndex:1];
+        [enc setBuffer:out_tok_buf offset:out_tok_off atIndex:2];
+        [enc setBuffer:eng->b_bp_meta offset:0 atIndex:3];
+        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_bp_meta
+                               indirectBufferOffset:offsetof(SqfBpMetaHost, ind_cand_s1)
+                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        [enc setComputePipelineState:eng->pso_bp_cand_sample_stoch_s1];
+        [enc setBuffer:eng->b_bp_cand_ids offset:0 atIndex:0];
+        [enc setBuffer:eng->b_bp_cand_logits offset:0 atIndex:1];
+        [enc setBuffer:eng->b_bp_stage_v offset:0 atIndex:2];
+        [enc setBuffer:eng->b_bp_stage_i offset:0 atIndex:3];
+        [enc setBuffer:eng->b_bp_meta offset:0 atIndex:4];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:5];
+        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_bp_meta
+                               indirectBufferOffset:offsetof(SqfBpMetaHost, ind_cand_s1)
+                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:eng->pso_bp_cand_sample_stoch_s2];
+        [enc setBuffer:eng->b_bp_stage_v offset:0 atIndex:0];
+        [enc setBuffer:eng->b_bp_stage_i offset:0 atIndex:1];
+        [enc setBuffer:out_tok_buf offset:out_tok_off atIndex:2];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:3];
+        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_bp_meta
+                               indirectBufferOffset:offsetof(SqfBpMetaHost, ind_cand_s2)
+                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    // 8. Sound overflow fallback (0 TGs on normal path, full exact Q8_0 GEMV + penalty + sampler on overflow!)
+    {
+        SqfGemvBatchParamsHost gp_fb{1U, V, D, kOutF32};
+        [enc setComputePipelineState:eng->pso_q8_lm_head_gemv_batch];
+        [enc setBuffer:eng->b_part1 offset:w_off atIndex:0];
+        [enc setBuffer:eng->b_part1 offset:s_off atIndex:1];
+        [enc setBuffer:x_f16_buf offset:x_off atIndex:2];
+        [enc setBuffer:x_f16_buf offset:0 atIndex:3];
+        [enc setBuffer:eng->b_logits offset:0 atIndex:4];
+        [enc setBytes:&gp_fb length:sizeof(gp_fb) atIndex:5];
+        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_bp_meta
+                               indirectBufferOffset:offsetof(SqfBpMetaHost, ind_fb_gemv)
+                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        if (has_pen && eng->pso_apply_logit_penalties) {
+            SqfLogitPenaltyParamsHost pp{};
+            pp.M                  = 1U;
+            pp.vocab_size         = V;
+            pp.logits_stride      = V;
+            pp.use_shortlist      = 0U;
+            pp.num_hist_ids       = eng->pen_num_ids;
+            pp.extra_mode         = 0U;
+            pp.extra_count        = 0U;
+            pp.presence_penalty   = sampling->presence_penalty;
+            pp.frequency_penalty  = sampling->frequency_penalty;
+            pp.repetition_penalty = sampling->repetition_penalty;
+            for (uint32_t j = 0U; j < 8U; ++j) pp.drop_toks[j] = 0xFFFFFFFFU;
+            [enc setComputePipelineState:eng->pso_apply_logit_penalties];
+            [enc setBuffer:eng->b_logits offset:0 atIndex:0];
+            [enc setBuffer:eng->b_pen_ids offset:0 atIndex:1];
+            [enc setBuffer:eng->b_pen_counts offset:0 atIndex:2];
+            [enc setBuffer:eng->b_token_ids offset:0 atIndex:3];
+            [enc setBuffer:eng->b_pen_ids offset:0 atIndex:4];
+            [enc setBytes:&pp length:sizeof(pp) atIndex:5];
+            [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_bp_meta
+                                   indirectBufferOffset:offsetof(SqfBpMetaHost, ind_fb_pen)
+                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        SqfSampleParamsHost sp{};
+        sp.M             = 1U;
+        sp.vocab_size    = V;
+        sp.use_token_map = 0U;
+        sp.compute_pmax  = 0U;
+        sp.greedy        = bp.is_greedy;
+        sp.inv_temp      = bp.inv_temp;
+        sp.top_k         = bp.top_k;
+        sp.top_p         = bp.top_p;
+        sp.min_p         = bp.min_p;
+        sp.rng_lo        = bp.rng_lo;
+        sp.rng_hi        = bp.rng_hi;
+
+        [enc setComputePipelineState:eng->pso_sample_stage1];
+        [enc setBuffer:eng->b_logits offset:0 atIndex:0];
+        [enc setBuffer:eng->b_sample_stage_v offset:0 atIndex:1];
+        [enc setBuffer:eng->b_sample_stage_i offset:0 atIndex:2];
+        [enc setBuffer:eng->b_sample_stage_lse offset:0 atIndex:3];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_bp_meta
+                               indirectBufferOffset:offsetof(SqfBpMetaHost, ind_fb_s1)
+                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:eng->pso_sample_stage2];
+        [enc setBuffer:eng->b_sample_stage_v offset:0 atIndex:0];
+        [enc setBuffer:eng->b_sample_stage_i offset:0 atIndex:1];
+        [enc setBuffer:out_tok_buf offset:out_tok_off atIndex:2];
+        [enc setBuffer:out_tok_buf offset:out_tok_off atIndex:3];
+        [enc setBuffer:eng->b_logits offset:0 atIndex:4];
+        [enc setBuffer:out_tok_buf offset:out_tok_off atIndex:5];
+        [enc setBuffer:eng->b_sample_stage_lse offset:0 atIndex:6];
+        [enc setBuffer:out_tok_buf offset:out_tok_off atIndex:7];
+        [enc setBuffer:eng->b_sample_stage_v offset:0 atIndex:8];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:9];
+        [enc dispatchThreadgroupsWithIndirectBuffer:eng->b_bp_meta
+                               indirectBufferOffset:offsetof(SqfBpMetaHost, ind_fb_s2)
+                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+// Encodes 1-dispatch GPU sparse top-K<=64 Exact BV law export (`130` u32 words/row)
+void sqf_encode_bv_export_sparse(
+    id<MTLComputeCommandEncoder> enc,
+    StrataQwenFlashGpuEngine*    eng,
+    id<MTLBuffer>                logits_buf,
+    NSUInteger                   logits_off,
+    uint32_t                     num_reqs,
+    float                        default_inv_temp,
+    float                        default_top_p,
+    uint32_t                     default_top_k,
+    float                        default_min_p,
+    id<MTLBuffer>                row_params_buf,
+    bool                         use_row_params,
+    id<MTLBuffer>                bv_laws_buf,
+    NSUInteger                   bv_laws_off,
+    id<MTLBuffer>                out_tok_buf,
+    NSUInteger                   out_tok_off,
+    uint32_t                     vocab_override = 0U
+) {
+    if (!eng || !eng->pso_bv_export_sparse_rows || num_reqs == 0U) return;
+    SqfBvLawExportParams p{};
+    p.num_reqs     = num_reqs;
+    p.vocab_size   = (vocab_override > 0U) ? vocab_override : eng->cfg.vocab_size;
+    p.top_k        = std::clamp<uint32_t>(default_top_k, 1U, 64U);
+    p.bv_law_words = STRATA_DFLASH2_BV_LAW_WORDS;
+    p.inv_temp     = default_inv_temp;
+    p.top_p        = default_top_p;
+    p.pad0         = use_row_params ? 1U : 0U;
+    p.min_p        = sqf_sanitize_min_p(default_min_p);
+
+    [enc setComputePipelineState:eng->pso_bv_export_sparse_rows];
+    [enc setBuffer:logits_buf offset:logits_off atIndex:0];
+    [enc setBuffer:bv_laws_buf offset:bv_laws_off atIndex:1];
+    [enc setBuffer:out_tok_buf offset:out_tok_off atIndex:2];
+    [enc setBuffer:(row_params_buf ? row_params_buf : eng->b_bv_row_params) offset:0 atIndex:3];
+    [enc setBytes:&p length:sizeof(p) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(num_reqs, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+// Encodes 1-dispatch GPU 17-outcome full-vocab Exact BV law export (`36` u32 words inside `130`-word stride)
+void sqf_encode_bv_export_full(
+    id<MTLComputeCommandEncoder> enc,
+    StrataQwenFlashGpuEngine*    eng,
+    id<MTLBuffer>                logits_buf,
+    NSUInteger                   logits_off,
+    id<MTLBuffer>                reqs_buf,
+    NSUInteger                   reqs_off,
+    uint32_t                     num_reqs,
+    id<MTLBuffer>                bv_laws_buf,
+    NSUInteger                   bv_laws_off,
+    id<MTLBuffer>                out_tok_buf,
+    NSUInteger                   out_tok_off,
+    uint32_t                     vocab_override = 0U
+) {
+    if (!eng || !eng->pso_bv_export_full_rows || num_reqs == 0U) return;
+    SqfBvLawExportParams p{};
+    p.num_reqs     = num_reqs;
+    p.vocab_size   = (vocab_override > 0U) ? vocab_override : eng->cfg.vocab_size;
+    p.top_k        = 0U;
+    p.bv_law_words = STRATA_DFLASH2_BV_LAW_WORDS;
+    p.inv_temp     = 1.0f;
+    p.top_p        = 1.0f;
+    p.pad0         = 0U;
+    p.min_p        = 0.0f;
+
+    [enc setComputePipelineState:eng->pso_bv_export_full_rows];
+    [enc setBuffer:logits_buf offset:logits_off atIndex:0];
+    [enc setBuffer:reqs_buf offset:reqs_off atIndex:1];
+    [enc setBuffer:bv_laws_buf offset:bv_laws_off atIndex:2];
+    [enc setBuffer:out_tok_buf offset:out_tok_off atIndex:3];
+    [enc setBytes:&p length:sizeof(p) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(num_reqs, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+/* ============================================================================
+ * Causal DFlash2 Sidecar GPU Helpers (`RadixArk/Qwen4-35B-A3B-Dflash2`)
+ * ============================================================================ */
+
+struct SqfDf2CaptureGuard {
+    StrataQwenFlashGpuEngine* eng;
+    bool                      prev;
+    SqfDf2CaptureGuard(StrataQwenFlashGpuEngine* e, bool enable) : eng(e), prev(e ? e->df2_capture_active : false) {
+        if (eng) eng->df2_capture_active = enable;
+    }
+    ~SqfDf2CaptureGuard() {
+        if (eng) eng->df2_capture_active = prev;
+    }
+};
+
+inline uint32_t sqf_df2_pad_m(uint32_t m, bool has_nax) {
+    if (!has_nax || m <= kMaxSpecBatch) return m;
+    if (m >= 24U) return (m + 31U) & ~31U;
+    return (m + 15U) & ~15U;
+}
+
+inline uint64_t sqf_df2_ring_bytes_for_hdr(const StrataDFlash2Header& dh) {
+    const uint64_t L   = std::max<uint64_t>(1ULL, dh.cfg.num_layers);
+    const uint64_t swa = std::max<uint64_t>(2048ULL, dh.cfg.sliding_window);
+    const uint64_t nkv = std::max<uint64_t>(1ULL, dh.cfg.num_key_value_heads);
+    const uint64_t hd  = std::max<uint64_t>(64ULL, dh.cfg.head_dim);
+    return L * 2ULL * swa * nkv * hd * sizeof(uint16_t);
+}
+
+bool sqf_ensure_slot_df2_ring(StrataQwenFlashGpuEngine* eng, StrataQwenFlashContextSlot* slot) {
+    if (!eng || !eng->dflash2_enabled || !slot) return false;
+    if (slot->b_df2_kv_ring != nil) return true;
+    const uint64_t rbytes = sqf_df2_ring_bytes_for_hdr(eng->dflash2_sidecar.hdr);
+    id<MTLBuffer> ring = sqf_alloc_private_aligned(eng->device, static_cast<size_t>(rbytes));
+    if (!ring) return false;
+    slot->b_df2_kv_ring  = ring;
+    slot->df2_ring_bytes = static_cast<uint64_t>([ring length]);
+    slot->df2_from_pos   = 0U;
+    slot->df2_end_pos    = 0U;
+    slot->bytes         += slot->df2_ring_bytes;
+    if (@available(macOS 15.0, *)) {
+        if (eng->slots_residency_set) {
+            [eng->slots_residency_set addAllocation:ring];
+            [eng->slots_residency_set commit];
+        }
+    }
+    return true;
+}
+
+inline void sqf_df2_slot_mark_ingested(
+    StrataQwenFlashContextSlot* slot,
+    uint32_t                    pos0,
+    uint32_t                    n_rows,
+    uint32_t                    swa
+) {
+    if (!slot || n_rows == 0U) return;
+    if (slot->df2_end_pos != pos0) {
+        slot->df2_from_pos = pos0;
+    }
+    slot->df2_end_pos = pos0 + n_rows;
+    if (slot->df2_end_pos > swa && slot->df2_from_pos < slot->df2_end_pos - swa) {
+        slot->df2_from_pos = slot->df2_end_pos - swa;
+    }
+}
+
+inline float sqf_vcap_blend_df2_chance(
+    const StrataDFlash2VcapCtxBank* bank,
+    const StrataDFlash2VcapPlanner* planner,
+    const StrataDFlash2SlotAccept*  slot,
+    bool                            sampled,
+    uint32_t                        pos,
+    float                           raw_chance
+) {
+    const double p_emp  = strata_dflash2_accept_chance(bank ? &bank->accept : nullptr, slot, pos);
+    if (!planner || !planner->use_calibration) {
+        return static_cast<float>(std::clamp(p_emp, 0.02, 0.98));
+    }
+    const double p_land = strata_dflash2_vcap_landing_chance(&planner->landing, sampled, static_cast<double>(raw_chance));
+    const double cycles = slot ? static_cast<double>(slot->cycles) : 0.0;
+    const double w_land = std::min(0.80, 0.65 + 0.15 * std::min(1.0, cycles / 16.0));
+    const double blend  = (1.0 - w_land) * p_emp + w_land * p_land;
+    return static_cast<float>(std::clamp(blend, 0.02, 0.98));
+}
+
+void sqf_encode_df2_q8_or_linear_serial(
+    id<MTLComputeCommandEncoder>       enc,
+    StrataQwenFlashGpuEngine*          eng,
+    const StrataDFlash2TensorSlice&    sl,
+    id<MTLBuffer>                      x_f16,
+    id<MTLBuffer>                      y_f32,
+    uint32_t                           mv,
+    uint32_t                           mp,
+    bool                               force_gemv
+) {
+    if (sl.dtype == STRATA_DFLASH2_DTYPE_Q8_0 && mv >= 1U && mv <= kMaxSpecBatch && (sl.shape1 % 64U) == 0U) {
+        uint64_t w_off = 0ULL, s_off = 0ULL, b_off = 0ULL;
+        strata_dflash2_slice_sub_offsets(&sl, &w_off, &s_off, &b_off);
+        const uint32_t rows    = sl.shape0;
+        const uint32_t cols    = sl.shape1;
+        const uint32_t tg_th   = (rows <= 2304U) ? 64U : 128U;
+        const uint32_t tg_rows = (tg_th == 64U) ? 4U : 8U;
+        SqfGemvBatchParamsHost gp{mv, rows, cols, kOutF32};
+        [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_df2_q8_gemv_1r_h4_m[mv - 1U], "sqf_df2_q8_gemv_1r_h4", mv)];
+        [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(w_off) atIndex:0];
+        [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(s_off) atIndex:1];
+        [enc setBuffer:x_f16 offset:0 atIndex:2];
+        [enc setBuffer:y_f32 offset:0 atIndex:3];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((rows + tg_rows - 1U) / tg_rows, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg_th, 1, 1)];
+        return;
+    }
+    sqf_encode_f16_linear(enc, eng, eng->b_dflash2, sqf_df2_slice_as_sqf(sl),
+                          x_f16, 0, nil, 0, y_f32, 0, mv, mp, kOutF32, force_gemv);
+}
+
+void sqf_encode_dflash2_ctx_ingest_single(
+    id<MTLComputeCommandEncoder> enc,
+    StrataQwenFlashGpuEngine*    eng,
+    id<MTLBuffer>                ring_buf,
+    id<MTLBuffer>                taps_f16_buf,
+    uint32_t                     row_offset,
+    uint32_t                     pos0,
+    uint32_t                     n_rows
+) {
+    if (!eng || !eng->dflash2_enabled || !ring_buf || !taps_f16_buf || n_rows == 0U) return;
+    const StrataDFlash2Header& dh = eng->dflash2_sidecar.hdr;
+    const uint32_t H    = dh.cfg.hidden_size;
+    const uint32_t nt   = dh.cfg.num_taps;
+    const uint32_t TnH  = nt * H;
+    const uint32_t n_ly = dh.cfg.num_layers;
+    const uint32_t n_kv = dh.cfg.num_key_value_heads;
+    const uint32_t swa  = dh.cfg.sliding_window;
+    const float    eps  = dh.cfg.rms_norm_eps;
+
+    const uint32_t skip  = (n_rows > swa) ? (n_rows - swa) : 0U;
+    uint32_t       rem   = n_rows - skip;
+    uint32_t       r_cur = row_offset + skip;
+    uint32_t       p_cur = pos0 + skip;
+
+    [enc useResource:ring_buf usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+
+    while (rem > 0U) {
+        const uint32_t n      = std::min<uint32_t>(rem, kSqfDf2IngestChunkMax);
+        const uint32_t n_pad  = sqf_df2_pad_m(n, eng->has_nax);
+        const bool     f_gemv = (n <= kMaxSpecBatch);
+
+        SqfDf2GatherTapsParamsHost gp{n, n_pad, TnH, 0U, r_cur, 0U, 0U, 0U};
+        [enc setComputePipelineState:eng->pso_df2_taps_gather_f16];
+        [enc setBuffer:taps_f16_buf offset:0 atIndex:0];
+        [enc setBuffer:eng->b_df2_taps_f16 offset:0 atIndex:1];
+        [enc setBuffer:eng->b_df2_ingest_meta offset:0 atIndex:2];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(((TnH / 4U) + 255U) / 256U, n_pad, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        sqf_encode_df2_q8_or_linear_serial(enc, eng, dh.fc, eng->b_df2_taps_f16, eng->b_df2_c1_f32, n, n_pad, f_gemv);
+
+        SqfDf2NormParamsHost np{n, n_pad, H, 0U, 1U, 0U, eps, 0U};
+        [enc setComputePipelineState:eng->pso_df2_rmsnorm];
+        [enc setBuffer:eng->b_df2_c1_f32 offset:0 atIndex:0];
+        [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(dh.hidden_norm.offset) atIndex:1];
+        [enc setBuffer:eng->b_df2_ctx_f16 offset:0 atIndex:2];
+        [enc setBuffer:eng->b_df2_c1_f32 offset:0 atIndex:3];
+        [enc setBytes:&np length:sizeof(np) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(n_pad, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        for (uint32_t l = 0U; l < n_ly; ++l) {
+            const StrataDFlash2LayerDesc& ld = dh.layers[l];
+            sqf_mtl4_conc_begin_opt(eng);
+            if (eng->df2_q4_attn_ready && eng->b_df2_q4 != nil) {
+                sqf_encode_q4_linear(enc, eng, eng->b_df2_q4, eng->df2_q4_k[l], eng->b_df2_ctx_f16, 0, nil, 0, eng->b_df2_k_raw, 0, n, n_pad, kOutF32, f_gemv);
+                sqf_encode_q4_linear(enc, eng, eng->b_df2_q4, eng->df2_q4_v[l], eng->b_df2_ctx_f16, 0, nil, 0, eng->b_df2_v_raw, 0, n, n_pad, kOutF32, f_gemv);
+            } else {
+                sqf_encode_df2_q8_or_linear_serial(enc, eng, ld.k_proj, eng->b_df2_ctx_f16, eng->b_df2_k_raw, n, n_pad, f_gemv);
+                sqf_encode_df2_q8_or_linear_serial(enc, eng, ld.v_proj, eng->b_df2_ctx_f16, eng->b_df2_v_raw, n, n_pad, f_gemv);
+            }
+            sqf_mtl4_conc_end_opt(eng);
+
+            SqfDf2CtxKvParamsHost cp{[ring_buf gpuAddress], n, l, n_kv, 0U, p_cur, eps, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_df2_ctx_kv_scatter];
+            [enc setBuffer:eng->b_df2_k_raw offset:0 atIndex:0];
+            [enc setBuffer:eng->b_df2_v_raw offset:0 atIndex:1];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(ld.k_norm.offset) atIndex:2];
+            [enc setBuffer:eng->b_df2_inv_freq offset:0 atIndex:3];
+            [enc setBuffer:eng->b_df2_ingest_meta offset:0 atIndex:4];
+            [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(n, n_kv, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+
+        r_cur += n;
+        p_cur += n;
+        rem   -= n;
+    }
+}
+
+void sqf_encode_dflash2_ctx_ingest_batched(
+    id<MTLComputeCommandEncoder>        enc,
+    StrataQwenFlashGpuEngine*           eng,
+    id<MTLBuffer>                       taps_f16_buf,
+    const SqfDf2IngestMetaHost*         meta_items,
+    uint32_t                            n_rows,
+    const std::vector<id<MTLResource>>& ring_resources
+) {
+    if (!eng || !eng->dflash2_enabled || !taps_f16_buf || !meta_items || n_rows == 0U) return;
+    const StrataDFlash2Header& dh = eng->dflash2_sidecar.hdr;
+    const uint32_t H    = dh.cfg.hidden_size;
+    const uint32_t nt   = dh.cfg.num_taps;
+    const uint32_t TnH  = nt * H;
+    const uint32_t n_ly = dh.cfg.num_layers;
+    const uint32_t n_kv = dh.cfg.num_key_value_heads;
+    const float    eps  = dh.cfg.rms_norm_eps;
+
+    // Ensure `b_df2_ingest_meta` holds all `n_rows` (can be up to `prefill_chunk_cap` in batched prefill!)
+    const size_t need_meta_b = static_cast<size_t>(n_rows) * sizeof(SqfDf2IngestMetaHost);
+    if (!eng->b_df2_ingest_meta || [eng->b_df2_ingest_meta length] < need_meta_b) {
+        id<MTLBuffer> nb = sqf_alloc_shared_prefaulted(eng->device, need_meta_b);
+        if (!nb) return;
+        if (@available(macOS 15.0, *)) {
+            if (eng->residency_set) {
+                if (eng->b_df2_ingest_meta) [eng->residency_set removeAllocation:eng->b_df2_ingest_meta];
+                [eng->residency_set addAllocation:nb];
+                [eng->residency_set commit];
+            }
+        }
+        eng->b_df2_ingest_meta = nb;
+    }
+    std::memcpy([eng->b_df2_ingest_meta contents], meta_items, need_meta_b);
+    if (!ring_resources.empty()) {
+        [enc useResources:ring_resources.data()
+                    count:ring_resources.size()
+                    usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+    }
+
+    for (uint32_t base = 0U; base < n_rows; base += kSqfDf2IngestChunkMax) {
+        const uint32_t   n        = std::min<uint32_t>(kSqfDf2IngestChunkMax, n_rows - base);
+        const uint32_t   n_pad    = sqf_df2_pad_m(n, eng->has_nax);
+        const bool       f_gemv   = (n <= kMaxSpecBatch);
+        const NSUInteger meta_off = static_cast<NSUInteger>(base) * sizeof(SqfDf2IngestMetaHost);
+
+        SqfDf2GatherTapsParamsHost gp{n, n_pad, TnH, 1U, 0U, 0U, 0U, 0U};
+        [enc setComputePipelineState:eng->pso_df2_taps_gather_f16];
+        [enc setBuffer:taps_f16_buf offset:0 atIndex:0];
+        [enc setBuffer:eng->b_df2_taps_f16 offset:0 atIndex:1];
+        [enc setBuffer:eng->b_df2_ingest_meta offset:meta_off atIndex:2];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(((TnH / 4U) + 255U) / 256U, n_pad, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        sqf_encode_df2_q8_or_linear_serial(enc, eng, dh.fc, eng->b_df2_taps_f16, eng->b_df2_c1_f32, n, n_pad, f_gemv);
+
+        SqfDf2NormParamsHost np{n, n_pad, H, 0U, 1U, 0U, eps, 0U};
+        [enc setComputePipelineState:eng->pso_df2_rmsnorm];
+        [enc setBuffer:eng->b_df2_c1_f32 offset:0 atIndex:0];
+        [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(dh.hidden_norm.offset) atIndex:1];
+        [enc setBuffer:eng->b_df2_ctx_f16 offset:0 atIndex:2];
+        [enc setBuffer:eng->b_df2_c1_f32 offset:0 atIndex:3];
+        [enc setBytes:&np length:sizeof(np) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(n_pad, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        for (uint32_t l = 0U; l < n_ly; ++l) {
+            const StrataDFlash2LayerDesc& ld = dh.layers[l];
+            sqf_mtl4_conc_begin_opt(eng);
+            if (eng->df2_q4_attn_ready && eng->b_df2_q4 != nil) {
+                sqf_encode_q4_linear(enc, eng, eng->b_df2_q4, eng->df2_q4_k[l], eng->b_df2_ctx_f16, 0, nil, 0, eng->b_df2_k_raw, 0, n, n_pad, kOutF32, f_gemv);
+                sqf_encode_q4_linear(enc, eng, eng->b_df2_q4, eng->df2_q4_v[l], eng->b_df2_ctx_f16, 0, nil, 0, eng->b_df2_v_raw, 0, n, n_pad, kOutF32, f_gemv);
+            } else {
+                sqf_encode_df2_q8_or_linear_serial(enc, eng, ld.k_proj, eng->b_df2_ctx_f16, eng->b_df2_k_raw, n, n_pad, f_gemv);
+                sqf_encode_df2_q8_or_linear_serial(enc, eng, ld.v_proj, eng->b_df2_ctx_f16, eng->b_df2_v_raw, n, n_pad, f_gemv);
+            }
+            sqf_mtl4_conc_end_opt(eng);
+
+            SqfDf2CtxKvParamsHost cp{0ULL, n, l, n_kv, 1U, 0U, eps, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_df2_ctx_kv_scatter];
+            [enc setBuffer:eng->b_df2_k_raw offset:0 atIndex:0];
+            [enc setBuffer:eng->b_df2_v_raw offset:0 atIndex:1];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(ld.k_norm.offset) atIndex:2];
+            [enc setBuffer:eng->b_df2_inv_freq offset:0 atIndex:3];
+            [enc setBuffer:eng->b_df2_ingest_meta offset:meta_off atIndex:4];
+            [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(n, n_kv, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+    }
+}
+
+// Encodes ONE causal DFlash2 Hold pass (`block_len in 2..8`, `B in 1..16`) on a CONCURRENT encoder!
+// Every dispatch inside concurrent groups is a single race-free kernel (`bar()` separates dependent stages).
+void sqf_encode_dflash2_hold_batch(
+    id<MTLComputeCommandEncoder>        enc,
+    StrataQwenFlashGpuEngine*           eng,
+    const SqfDf2HoldStreamMetaHost*     streams,
+    const SqfDf2DraftKeyHost*           keys,
+    uint32_t                            B,
+    uint32_t                            block_len,
+    const std::vector<id<MTLResource>>& ring_resources,
+    bool                                force_frspec = false,
+    bool                                write_last_f32   = false
+) {
+    if (!eng || !eng->dflash2_enabled || B == 0U || B > kSqfDf2MaxHoldB) return;
+
+    const StrataDFlash2Header& dh = eng->dflash2_sidecar.hdr;
+    const uint32_t max_blk  = std::clamp<uint32_t>(dh.cfg.block_size, 2U, STRATA_DFLASH2_BLOCK_SIZE);
+    const uint32_t blk      = std::clamp<uint32_t>(block_len, 2U, max_blk);
+    const uint32_t P        = blk - 1U; // 1..7 drafts per stream
+    const uint32_t H        = dh.cfg.hidden_size;
+    const uint32_t INTER    = dh.cfg.intermediate_size;
+    const uint32_t n_ly     = dh.cfg.num_layers;
+    const uint32_t n_q      = dh.cfg.num_attention_heads;
+    const uint32_t n_kv     = dh.cfg.num_key_value_heads;
+    const uint32_t q_dim    = n_q * dh.cfg.head_dim;
+    const uint32_t V        = eng->cfg.vocab_size;
+    const uint32_t M        = B * blk; // <= 128
+    const uint32_t M_pad    = sqf_df2_pad_m(M, eng->has_nax);
+    const uint32_t R        = B * P;   // <= 112
+    const uint32_t R_pad    = sqf_df2_pad_m(R, eng->has_nax);
+    const bool     use_i8_m = eng->has_nax && (M_pad >= 32U) && ((M_pad % 32U) == 0U) &&
+                              (eng->pso_q8_gemm_nax_i8_fp32_m32 != nil) && (eng->pso_quant_f16_to_i8_k64_xsum != nil);
+    const bool     use_i8_r = eng->has_nax && (R_pad >= 32U) && ((R_pad % 32U) == 0U) &&
+                              (eng->pso_q8_gemm_nax_i8_fp32_m32 != nil) && (eng->pso_quant_f16_to_i8_k64_xsum != nil);
+    const float    eps      = dh.cfg.rms_norm_eps;
+    const float    scale    = 1.0f / std::sqrt(static_cast<float>(dh.cfg.head_dim));
+    const uint32_t mask_id  = dh.cfg.mask_token_id;
+    const uint32_t swa      = dh.cfg.sliding_window;
+
+    uint32_t* tok_ptr = reinterpret_cast<uint32_t*>([eng->b_df2_tok_ids contents]);
+    uint32_t  max_T   = blk;
+    for (uint32_t s = 0U; s < B; ++s) {
+        tok_ptr[s * blk + 0U] = streams[s].anchor_id;
+        for (uint32_t j = 1U; j < blk; ++j) tok_ptr[s * blk + j] = mask_id;
+        const uint32_t cend = std::min<uint32_t>(streams[s].anchor_pos, streams[s].ctx_end);
+        uint32_t lo0 = (streams[s].anchor_pos >= (swa - 1U)) ? (streams[s].anchor_pos - (swa - 1U)) : 0U;
+        if (lo0 < streams[s].from_pos) lo0 = streams[s].from_pos;
+        const uint32_t n_ctx = (cend > lo0) ? (cend - lo0) : 0U;
+        if (n_ctx + blk > max_T) max_T = n_ctx + blk;
+    }
+
+    const uint32_t max_ch_buf    = std::max<uint32_t>(1U, kSqfDf2AttnPartRows / std::max<uint32_t>(1U, M));
+    const uint32_t max_ch_for_b  = std::clamp<uint32_t>((160U + (B * n_kv) - 1U) / (B * n_kv), 1U, std::min<uint32_t>(32U, max_ch_buf));
+    const uint32_t chunk_div     = (B == 1U) ? 64U : 128U;
+    const uint32_t n_attn_chunks = std::clamp<uint32_t>((max_T + chunk_div - 1U) / chunk_div, 1U, max_ch_for_b);
+
+    std::memcpy([eng->b_df2_hold_streams contents], streams, static_cast<size_t>(B) * sizeof(SqfDf2HoldStreamMetaHost));
+    std::memcpy([eng->b_df2_draft_keys contents],   keys,    static_cast<size_t>(B) * sizeof(SqfDf2DraftKeyHost));
+
+    if (!ring_resources.empty()) {
+        [enc useResources:ring_resources.data()
+                    count:ring_resources.size()
+                    usage:MTLResourceUsageRead];
+    }
+
+    auto bar = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+
+    auto df2_quant_i8 = [&](id<MTLBuffer> x_f16, uint32_t mv, uint32_t mp, uint32_t K) {
+        sqf_encode_quant_x_i8_k64(enc, eng, x_f16, 0U, mv, mp, K);
+        bar();
+    };
+
+    // Single-dispatch race-free Q8_0 / F16 linear (safe inside concurrent groups!)
+    auto df2_lin = [&](const StrataDFlash2TensorSlice& sl, id<MTLBuffer> x_f16, id<MTLBuffer> y_f32,
+                       uint32_t mv, uint32_t mp, bool x_is_quant_i8) {
+        const uint32_t rows = sl.shape0;
+        const uint32_t cols = sl.shape1;
+        uint64_t w_off = 0ULL, s_off = 0ULL, b_off = 0ULL;
+        strata_dflash2_slice_sub_offsets(&sl, &w_off, &s_off, &b_off);
+
+        if (sl.dtype == STRATA_DFLASH2_DTYPE_Q8_0) {
+            if (mv >= 1U && mv <= kMaxSpecBatch && (cols % 64U) == 0U) {
+                const uint32_t tg_th   = (rows <= 2304U) ? 64U : 128U;
+                const uint32_t tg_rows = (tg_th == 64U) ? 4U : 8U;
+                SqfGemvBatchParamsHost gp{mv, rows, cols, kOutF32};
+                [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_df2_q8_gemv_1r_h4_m[mv - 1U], "sqf_df2_q8_gemv_1r_h4", mv)];
+                [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(w_off) atIndex:0];
+                [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(s_off) atIndex:1];
+                [enc setBuffer:x_f16 offset:0 atIndex:2];
+                [enc setBuffer:y_f32 offset:0 atIndex:3];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((rows + tg_rows - 1U) / tg_rows, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(tg_th, 1, 1)];
+                return;
+            }
+            if (x_is_quant_i8 && (cols % 64U) == 0U && rows >= 64U) {
+                const uint32_t n_padded = (rows + 63U) & ~63U;
+                const bool     use_m128 = (mp >= 128U) && ((mp % 128U) == 0U) && ((n_padded / 64U) * (mp / 128U) >= 40U);
+                const bool     use_m64  = !use_m128 && ((mp % 64U) == 0U);
+                const uint32_t bm       = use_m128 ? 128U : (use_m64 ? 64U : 32U);
+                const uint32_t th       = use_m128 ? 256U : (use_m64 ? 128U : 64U);
+                id<MTLComputePipelineState> pso = use_m128 ? eng->pso_q8_gemm_nax_i8_fp32_m128
+                                                : (use_m64 ? eng->pso_q8_gemm_nax_i8_fp32_m64
+                                                           : eng->pso_q8_gemm_nax_i8_fp32_m32);
+                SqfNaxGemmParamsHost np{mv, mp, rows, n_padded, cols, kOutF32, 0U, 0U};
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(w_off) atIndex:0];
+                [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(s_off) atIndex:1];
+                [enc setBuffer:eng->b_x_i8 offset:0 atIndex:2];
+                [enc setBuffer:eng->b_x_sc offset:0 atIndex:3];
+                [enc setBuffer:x_f16 offset:0 atIndex:4];
+                [enc setBuffer:y_f32 offset:0 atIndex:5];
+                [enc setBytes:&np length:sizeof(np) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(n_padded / 64U, mp / bm, 1)
+                    threadsPerThreadgroup:MTLSizeMake(th, 1, 1)];
+                return;
+            }
+            if (eng->has_nax && mv > kMaxSpecBatch && (cols % 64U) == 0U) {
+                const uint32_t n_padded = (rows + 63U) & ~63U;
+                const uint32_t n_tiles  = n_padded / 64U;
+                uint32_t m_tile = 16U, n_th = 64U;
+                id<MTLComputePipelineState> pso = ((cols % 128U) == 0U) ? eng->pso_q8_gemm_nax_16x64_k128_sg2 : eng->pso_q8_gemm_nax_m16;
+                if ((cols % 128U) == 0U && mp >= 64U && n_tiles * (mp / 64U) >= 80U) {
+                    pso = eng->pso_q8_gemm_nax_64x64_k128_sg4; m_tile = 64U; n_th = 128U;
+                } else if ((cols % 128U) == 0U && mp >= 32U && n_tiles * (mp / 32U) >= 64U) {
+                    pso = eng->pso_q8_gemm_nax_32x64_k128_sg2; m_tile = 32U; n_th = 64U;
+                }
+                SqfNaxGemmParamsHost np{mv, mp, rows, n_padded, cols, kOutF32, 0U, 0U};
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(w_off) atIndex:0];
+                [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(s_off) atIndex:1];
+                [enc setBuffer:x_f16 offset:0 atIndex:2];
+                [enc setBuffer:x_f16 offset:0 atIndex:3];
+                [enc setBuffer:y_f32 offset:0 atIndex:4];
+                [enc setBytes:&np length:sizeof(np) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(n_tiles, (mp + m_tile - 1U) / m_tile, 1)
+                    threadsPerThreadgroup:MTLSizeMake(n_th, 1, 1)];
+                return;
+            }
+            for (uint32_t m0 = 0U; m0 < mv; m0 += kMaxSpecBatch) {
+                const uint32_t mb = std::min<uint32_t>(kMaxSpecBatch, mv - m0);
+                SqfGemvBatchParamsHost gp{mb, rows, cols, kOutF32};
+                [enc setComputePipelineState:eng->pso_q8_gemv_batch];
+                [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(w_off) atIndex:0];
+                [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(s_off) atIndex:1];
+                [enc setBuffer:x_f16 offset:(static_cast<NSUInteger>(m0) * cols * sizeof(uint16_t)) atIndex:2];
+                [enc setBuffer:x_f16 offset:0 atIndex:3];
+                [enc setBuffer:y_f32 offset:(static_cast<NSUInteger>(m0) * rows * sizeof(float)) atIndex:4];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((rows + 7U) / 8U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            return;
+        }
+        // F16 weight slice fallback (single-dispatch GEMV / NAX)
+        sqf_encode_f16_linear(enc, eng, eng->b_dflash2, sqf_df2_slice_as_sqf(sl),
+                              x_f16, 0, nil, 0, y_f32, 0, mv, mp, kOutF32, (mv <= kMaxSpecBatch));
+    };
+
+    // 1. Target Embeddings `[anchor, mask, ..., mask]` -> `b_df2_x_f32 [M, D]` (Qwen4 has NO embed_norm!)
+    sqf_encode_embed_lookup(enc, eng, eng->b_df2_tok_ids, 0U, eng->b_df2_x_f32, M, 1U);
+    bar();
+
+    // 2. Layer 0 Input RMSNorm (`b_df2_x_f32` -> `b_df2_h_f16`, `b_df2_h_f32`)
+    {
+        SqfDf2NormParamsHost np{M, M_pad, H, 0U, blk, 1U, eps, 0U};
+        [enc setComputePipelineState:eng->pso_df2_rmsnorm];
+        [enc setBuffer:eng->b_df2_x_f32 offset:0 atIndex:0];
+        [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(dh.layers[0].input_layernorm.offset) atIndex:1];
+        [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:2];
+        [enc setBuffer:eng->b_df2_h_f32 offset:0 atIndex:3];
+        [enc setBytes:&np length:sizeof(np) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    bar();
+
+    // 3. 5 Causal Decoder Layers (Dynamic Grouped Conv + Causal SWA-2048 GQA-8 NAX Attention + SwiGLU MLP)
+    for (uint32_t l = 0U; l < n_ly; ++l) {
+        const StrataDFlash2LayerDesc& ld = dh.layers[l];
+
+        if (use_i8_m) df2_quant_i8(eng->b_df2_h_f16, M, M_pad, H);
+        df2_lin(ld.attn_conv_proj, eng->b_df2_h_f16, eng->b_df2_dyn_f32, M, M_pad, use_i8_m);
+        bar();
+        {
+            SqfDf2ConvParamsHost cp{M, M_pad, H, blk, 0U, 0U, 1U, 0U};
+            [enc setComputePipelineState:eng->pso_df2_grouped_conv];
+            [enc setBuffer:eng->b_df2_h_f32 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_df2_dyn_f32 offset:0 atIndex:1];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(ld.attn_conv_base.offset) atIndex:2];
+            [enc setBuffer:eng->b_df2_hconv_f16 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_df2_proj_f32 offset:0 atIndex:4];
+            [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(4, M_pad, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+
+        const bool use_df2_q4_attn = eng->df2_q4_attn_ready && eng->b_df2_q4 != nil && !write_last_f32;
+        const bool use_df2_q4_mlp  = eng->df2_q4_mlp_ready  && eng->b_df2_q4 != nil && !write_last_f32;
+
+        if (use_df2_q4_attn) {
+            const bool fg = (M <= kMaxSpecBatch);
+            sqf_encode_q4_linear(enc, eng, eng->b_df2_q4, eng->df2_q4_q[l], eng->b_df2_hconv_f16, 0, nil, 0, eng->b_df2_q_raw, 0, M, M_pad, kOutF32, fg);
+            sqf_encode_q4_linear(enc, eng, eng->b_df2_q4, eng->df2_q4_k[l], eng->b_df2_hconv_f16, 0, nil, 0, eng->b_df2_k_raw, 0, M, M_pad, kOutF32, fg);
+            sqf_encode_q4_linear(enc, eng, eng->b_df2_q4, eng->df2_q4_v[l], eng->b_df2_hconv_f16, 0, nil, 0, eng->b_df2_v_raw, 0, M, M_pad, kOutF32, fg);
+        } else {
+        if (use_i8_m) df2_quant_i8(eng->b_df2_hconv_f16, M, M_pad, H);
+        // Single-dispatch fused Q+K+V for solo Q8_0 holds (`1` read of `hconv_f16`, cuts 10 dispatches/hold!)
+        if (eng->df2_fuse_enabled && !use_i8_m && M >= 1U && M <= kMaxSpecBatch &&
+            ld.q_proj.dtype == STRATA_DFLASH2_DTYPE_Q8_0 &&
+            ld.k_proj.dtype == STRATA_DFLASH2_DTYPE_Q8_0 &&
+            ld.v_proj.dtype == STRATA_DFLASH2_DTYPE_Q8_0 &&
+            (H % 64U) == 0U && ld.k_proj.shape0 == ld.v_proj.shape0) {
+            uint64_t qw = 0ULL, qs = 0ULL, qb = 0ULL;
+            uint64_t kw = 0ULL, ks = 0ULL, kb = 0ULL;
+            uint64_t vw = 0ULL, vs = 0ULL, vb = 0ULL;
+            strata_dflash2_slice_sub_offsets(&ld.q_proj, &qw, &qs, &qb);
+            strata_dflash2_slice_sub_offsets(&ld.k_proj, &kw, &ks, &kb);
+            strata_dflash2_slice_sub_offsets(&ld.v_proj, &vw, &vs, &vb);
+            const uint32_t tot_rows = ld.q_proj.shape0 + 2U * ld.k_proj.shape0;
+            SqfAttnQkvGemvParamsHost qp{M, ld.q_proj.shape0, ld.k_proj.shape0, H};
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_df2_q8_qkv_1r_h4_m[M - 1U], "sqf_df2_q8_qkv_1r_h4", M)];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(qw) atIndex:0];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(qs) atIndex:1];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(kw) atIndex:2];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(ks) atIndex:3];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(vw) atIndex:4];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(vs) atIndex:5];
+            [enc setBuffer:eng->b_df2_hconv_f16 offset:0 atIndex:6];
+            [enc setBuffer:eng->b_df2_q_raw offset:0 atIndex:7];
+            [enc setBuffer:eng->b_df2_k_raw offset:0 atIndex:8];
+            [enc setBuffer:eng->b_df2_v_raw offset:0 atIndex:9];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake((tot_rows + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            // Concurrent Q + K + V projections!
+            df2_lin(ld.q_proj, eng->b_df2_hconv_f16, eng->b_df2_q_raw, M, M_pad, use_i8_m);
+            df2_lin(ld.k_proj, eng->b_df2_hconv_f16, eng->b_df2_k_raw, M, M_pad, use_i8_m);
+            df2_lin(ld.v_proj, eng->b_df2_hconv_f16, eng->b_df2_v_raw, M, M_pad, use_i8_m);
+        }
+        }
+        bar();
+
+        {
+            SqfDf2BlockQkParamsHost qp{M, blk, n_q, n_kv, eps, 0U, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_df2_block_qk_prep];
+            [enc setBuffer:eng->b_df2_q_raw offset:0 atIndex:0];
+            [enc setBuffer:eng->b_df2_k_raw offset:0 atIndex:1];
+            [enc setBuffer:eng->b_df2_v_raw offset:0 atIndex:2];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(ld.q_norm.offset) atIndex:3];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(ld.k_norm.offset) atIndex:4];
+            [enc setBuffer:eng->b_df2_inv_freq offset:0 atIndex:5];
+            [enc setBuffer:eng->b_df2_hold_streams offset:0 atIndex:6];
+            [enc setBuffer:eng->b_df2_q_f32 offset:0 atIndex:7];
+            [enc setBuffer:eng->b_df2_kb_f16 offset:0 atIndex:8];
+            [enc setBuffer:eng->b_df2_vb_f16 offset:0 atIndex:9];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake(M, n_q + n_kv, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+        bar();
+
+        {
+            SqfDf2AttnParamsHost ap{B, M, M_pad, blk, l, n_attn_chunks, n_q, n_kv, dh.cfg.is_causal, scale, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_df2_attn_part_sh];
+            [enc setBuffer:eng->b_df2_q_f32 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_df2_kb_f16 offset:0 atIndex:1];
+            [enc setBuffer:eng->b_df2_vb_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_df2_hold_streams offset:0 atIndex:3];
+            [enc setBuffer:eng->b_df2_part_m offset:0 atIndex:4];
+            [enc setBuffer:eng->b_df2_part_l offset:0 atIndex:5];
+            [enc setBuffer:eng->b_df2_part_o offset:0 atIndex:6];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(B, n_kv, n_attn_chunks)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            bar();
+
+            [enc setComputePipelineState:eng->pso_df2_attn_merge];
+            [enc setBuffer:eng->b_df2_part_m offset:0 atIndex:0];
+            [enc setBuffer:eng->b_df2_part_l offset:0 atIndex:1];
+            [enc setBuffer:eng->b_df2_part_o offset:0 atIndex:2];
+            [enc setBuffer:eng->b_df2_att_f16 offset:0 atIndex:3];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(M_pad, n_q, 1)
+                threadsPerThreadgroup:MTLSizeMake(dh.cfg.head_dim, 1, 1)];
+        }
+        bar();
+
+        if (use_df2_q4_attn) {
+            sqf_encode_q4_linear(enc, eng, eng->b_df2_q4, eng->df2_q4_o[l], eng->b_df2_att_f16, 0, nil, 0, eng->b_df2_proj_f32, 0, M, M_pad, kOutF32, (M <= kMaxSpecBatch));
+        } else {
+            if (use_i8_m) df2_quant_i8(eng->b_df2_att_f16, M, M_pad, q_dim);
+            df2_lin(ld.o_proj, eng->b_df2_att_f16, eng->b_df2_proj_f32, M, M_pad, use_i8_m);
+        }
+        bar();
+
+        {
+            SqfDf2ConvNormParamsHost cnp{M, M, M_pad, H, blk, 1U, 0U, 1U, eps, 0U, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_df2_conv_res_rmsnorm];
+            [enc setBuffer:eng->b_df2_proj_f32 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_df2_dyn_f32 offset:0 atIndex:1];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(ld.attn_conv_base.offset) atIndex:2];
+            [enc setBuffer:eng->b_df2_x_f32 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(ld.post_attention_layernorm.offset) atIndex:4];
+            [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:5];
+            [enc setBuffer:eng->b_df2_h_f32 offset:0 atIndex:6];
+            [enc setBytes:&cnp length:sizeof(cnp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+
+        if (use_i8_m) df2_quant_i8(eng->b_df2_h_f16, M, M_pad, H);
+        df2_lin(ld.mlp_conv_proj, eng->b_df2_h_f16, eng->b_df2_dyn_f32, M, M_pad, use_i8_m);
+        bar();
+        {
+            SqfDf2ConvParamsHost cp{M, M_pad, H, blk, 0U, 0U, 1U, 0U};
+            [enc setComputePipelineState:eng->pso_df2_grouped_conv];
+            [enc setBuffer:eng->b_df2_h_f32 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_df2_dyn_f32 offset:0 atIndex:1];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(ld.mlp_conv_base.offset) atIndex:2];
+            [enc setBuffer:eng->b_df2_hconv_f16 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_df2_proj_f32 offset:0 atIndex:4];
+            [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(4, M_pad, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+
+        if (use_df2_q4_mlp && M >= 1U && M <= kMaxSpecBatch) {
+            const StrataQwenFlashQuantMatrix& qg = eng->df2_q4_gate[l];
+            const StrataQwenFlashQuantMatrix& qu = eng->df2_q4_up[l];
+            SqfGemvBatchParamsHost gp{M, INTER, H, kOutF16};
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q4_shared_gu_silu_m[M - 1U], "sqf_q4_shared_gate_up_silu_batch", M)];
+            [enc setBuffer:eng->b_df2_q4 offset:static_cast<NSUInteger>(qg.weight_off) atIndex:0];
+            [enc setBuffer:eng->b_df2_q4 offset:static_cast<NSUInteger>(qg.scales_off) atIndex:1];
+            [enc setBuffer:eng->b_df2_q4 offset:static_cast<NSUInteger>(qg.biases_off) atIndex:2];
+            [enc setBuffer:eng->b_df2_q4 offset:static_cast<NSUInteger>(qu.weight_off) atIndex:3];
+            [enc setBuffer:eng->b_df2_q4 offset:static_cast<NSUInteger>(qu.scales_off) atIndex:4];
+            [enc setBuffer:eng->b_df2_q4 offset:static_cast<NSUInteger>(qu.biases_off) atIndex:5];
+            [enc setBuffer:eng->b_df2_hconv_f16 offset:0 atIndex:6];
+            [enc setBuffer:eng->b_df2_act_f16 offset:0 atIndex:7];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((INTER + 3U) / 4U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            bar();
+        } else if (use_df2_q4_mlp) {
+            sqf_encode_q4_linear(enc, eng, eng->b_df2_q4, eng->df2_q4_gate[l], eng->b_df2_hconv_f16, 0, nil, 0, eng->b_df2_gate_f32, 0, M, M_pad, kOutF32, false);
+            sqf_encode_q4_linear(enc, eng, eng->b_df2_q4, eng->df2_q4_up[l],   eng->b_df2_hconv_f16, 0, nil, 0, eng->b_df2_up_f32,   0, M, M_pad, kOutF32, false);
+            bar();
+            SqfDf2SwigluParamsHost sp{M, M_pad, INTER, 0U};
+            [enc setComputePipelineState:eng->pso_df2_swiglu];
+            [enc setBuffer:eng->b_df2_gate_f32 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_df2_up_f32 offset:0 atIndex:1];
+            [enc setBuffer:eng->b_df2_act_f16 offset:0 atIndex:2];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(((INTER / 4U) + 255U) / 256U, M_pad, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar();
+        } else {
+        if (use_i8_m) df2_quant_i8(eng->b_df2_hconv_f16, M, M_pad, H);
+        if (eng->df2_fuse_enabled && !use_i8_m && M >= 1U && M <= kMaxSpecBatch &&
+            ld.gate_proj.dtype == STRATA_DFLASH2_DTYPE_Q8_0 &&
+            ld.up_proj.dtype == STRATA_DFLASH2_DTYPE_Q8_0 &&
+            (H % 64U) == 0U && ld.gate_proj.shape0 == INTER && ld.up_proj.shape0 == INTER) {
+            uint64_t gw = 0ULL, gs = 0ULL, gb = 0ULL;
+            uint64_t uw = 0ULL, us = 0ULL, ub = 0ULL;
+            strata_dflash2_slice_sub_offsets(&ld.gate_proj, &gw, &gs, &gb);
+            strata_dflash2_slice_sub_offsets(&ld.up_proj, &uw, &us, &ub);
+            SqfGemvBatchParamsHost gp{M, INTER, H, kOutF16};
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_df2_q8_gu_swiglu_1r_h4_m[M - 1U], "sqf_df2_q8_gu_swiglu_1r_h4", M)];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(gw) atIndex:0];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(gs) atIndex:1];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(uw) atIndex:2];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(us) atIndex:3];
+            [enc setBuffer:eng->b_df2_hconv_f16 offset:0 atIndex:4];
+            [enc setBuffer:eng->b_df2_act_f16 offset:0 atIndex:5];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((INTER + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            bar();
+        } else {
+            // Concurrent Gate + Up projections!
+            df2_lin(ld.gate_proj, eng->b_df2_hconv_f16, eng->b_df2_gate_f32, M, M_pad, use_i8_m);
+            df2_lin(ld.up_proj,   eng->b_df2_hconv_f16, eng->b_df2_up_f32,   M, M_pad, use_i8_m);
+            bar();
+
+            {
+                SqfDf2SwigluParamsHost sp{M, M_pad, INTER, 0U};
+                [enc setComputePipelineState:eng->pso_df2_swiglu];
+                [enc setBuffer:eng->b_df2_gate_f32 offset:0 atIndex:0];
+                [enc setBuffer:eng->b_df2_up_f32 offset:0 atIndex:1];
+                [enc setBuffer:eng->b_df2_act_f16 offset:0 atIndex:2];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(((INTER / 4U) + 255U) / 256U, M_pad, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            bar();
+        }
+        }
+
+        if (use_df2_q4_mlp) {
+            sqf_encode_q4_linear(enc, eng, eng->b_df2_q4, eng->df2_q4_down[l], eng->b_df2_act_f16, 0, nil, 0, eng->b_df2_proj_f32, 0, M, M_pad, kOutF32, (M <= kMaxSpecBatch));
+        } else {
+            if (use_i8_m) df2_quant_i8(eng->b_df2_act_f16, M, M_pad, INTER);
+            df2_lin(ld.down_proj, eng->b_df2_act_f16, eng->b_df2_proj_f32, M, M_pad, use_i8_m);
+        }
+        bar();
+
+        {
+            const bool     is_last_l = (l + 1U == n_ly);
+            const uint32_t dst_v     = is_last_l ? R : M;
+            const uint32_t dst_p     = is_last_l ? R_pad : M_pad;
+            const uint64_t nw_off    = is_last_l ? dh.final_norm.offset : dh.layers[l + 1U].input_layernorm.offset;
+            const uint32_t wf32      = is_last_l ? (write_last_f32 ? 1U : 0U) : 1U;
+            SqfDf2ConvNormParamsHost cnp{M, dst_v, dst_p, H, blk, 1U, is_last_l ? 1U : 0U, wf32, eps, 0U, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_df2_conv_res_rmsnorm];
+            [enc setBuffer:eng->b_df2_proj_f32 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_df2_dyn_f32 offset:0 atIndex:1];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(ld.mlp_conv_base.offset) atIndex:2];
+            [enc setBuffer:eng->b_df2_x_f32 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_dflash2 offset:static_cast<NSUInteger>(nw_off) atIndex:4];
+            [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:5];
+            [enc setBuffer:eng->b_df2_h_f32 offset:0 atIndex:6];
+            [enc setBytes:&cnp length:sizeof(cnp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(M + (dst_p - dst_v), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+    }
+
+    // 4 & 5. Concurrent Selector hidden_projection (`[256, D]`) + Draft LM Head:
+    //   - For `B == 1` (`R <= 7` solo holds): run full 248K LM head via fast `sqf_df2_q8_gemv_1r_h4`
+    //     (+0.64 ms once per block, +10..15% acceptance on Qwen4 code/prose!).
+    //   - For multi-stream holds (`B >= 2` or `R > 8`, e.g. Swarm x2/x4/x16): use 32K SLC-pinned FR-Spec (`37.75 MiB`)
+    //     so LM head + top-16 stay inside M5 Max's 48 MiB SLC and avoid 24-60 MiB logit buffer traffic!
+    const size_t full_logits_b = static_cast<size_t>(R) * eng->hdr1.lm_head.rows_logical * sizeof(float);
+    const size_t max_logits_b  = std::max<size_t>(
+        eng->b_df2_draft_logits ? [eng->b_df2_draft_logits length] : 0U,
+        eng->b_batch_logits ? [eng->b_batch_logits length] : 0U);
+    const bool can_frspec      = (eng->b_frspec_lm_head != nil) && (eng->frspec_shortlist_size == kFrSpecShortlistSize);
+    const bool large_batch_sl  = ((B >= 2U) || (R > kMaxSpecBatch)) && eng->frspec_enabled && !eng->frspec_widened;
+    const bool use_frspec      = can_frspec && (force_frspec || large_batch_sl || (full_logits_b > max_logits_b));
+    id<MTLBuffer> head_buf              = use_frspec ? eng->b_frspec_lm_head : eng->b_part1;
+    const StrataQwenFlashQuantMatrix& hm = use_frspec ? eng->frspec_lm_head_desc : eng->hdr1.lm_head;
+    const uint32_t head_cols            = hm.rows_logical;
+    const uint32_t n_chunks             = (head_cols + 4095U) / 4096U;
+    id<MTLBuffer>  d_logits             = eng->b_df2_draft_logits;
+    const size_t   need_logits_b        = static_cast<size_t>(R) * head_cols * sizeof(float);
+    if (!d_logits || [d_logits length] < need_logits_b) {
+        d_logits = (eng->b_batch_logits && [eng->b_batch_logits length] >= need_logits_b) ? eng->b_batch_logits : eng->b_logits;
+    }
+
+    if (use_i8_r) df2_quant_i8(eng->b_df2_h_f16, R, R_pad, H);
+    df2_lin(dh.selector_hidden_proj, eng->b_df2_h_f16, eng->b_df2_sel_g, R, R_pad, use_i8_r);
+
+    // Stage 3: 2-Stage H256 3.00-bpw (191 MiB) Top-64 -> Exact Q8_0 Rescore Top-16 for Solo B=1 Draft LM Head!
+    // Cuts 524.5 MB -> 191 MB (-334 MB/hold = -0.7 ms/st), 0 extra RAM, >99.9% top-16 exact recall!
+    const bool use_h256_draft_head =
+        eng->df2_h256_head_enabled && !use_frspec && !write_last_f32 &&
+        (R >= 1U) && (R <= kMaxSpecBatch) && (n_chunks <= 64U) &&
+        sqf_qmat_is_q8(&hm) && sqf_uh_h256_ok(eng, R) &&
+        (eng->b_uh_cand_ids != nil) && (eng->pso_df2_top64_from_parts != nil) &&
+        (eng->pso_df2_rescore_cand_q8 != nil);
+
+    if (use_h256_draft_head) {
+        sqf_encode_unified_head(enc, eng, eng->b_df2_h_f16, 0U, R, d_logits,
+                                /*mode=*/1U, /*top_k=*/16U, nullptr, nil, 0U,
+                                /*barriers=*/true, /*dbg_stop=*/0xFFU, /*est_only=*/true);
+        SqfDf2Top16ParamsHost tp{R, head_cols, n_chunks, 0U};
+        [enc setComputePipelineState:eng->pso_df2_top16_part_radix];
+        [enc setBuffer:d_logits offset:0 atIndex:0];
+        [enc setBuffer:eng->b_df2_top16_pv offset:0 atIndex:1];
+        [enc setBuffer:eng->b_df2_top16_pi offset:0 atIndex:2];
+        [enc setBytes:&tp length:sizeof(tp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(R, n_chunks, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar();
+
+        const NSUInteger cand_off = kSqfUhCandSetBytes;
+        [enc setComputePipelineState:eng->pso_df2_top64_from_parts];
+        [enc setBuffer:eng->b_df2_top16_pv offset:0 atIndex:0];
+        [enc setBuffer:eng->b_df2_top16_pi offset:0 atIndex:1];
+        [enc setBuffer:eng->b_uh_cand_ids offset:cand_off atIndex:2];
+        [enc setBytes:&tp length:sizeof(tp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar();
+
+        SqfGemvBatchParamsHost rp{R, hm.rows_logical, hm.cols, 64U};
+        [enc setComputePipelineState:eng->pso_df2_rescore_cand_q8];
+        [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.weight_off) atIndex:0];
+        [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.scales_off) atIndex:1];
+        [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:2];
+        [enc setBuffer:eng->b_uh_cand_ids offset:cand_off atIndex:3];
+        [enc setBuffer:eng->b_df2_top16_pv offset:0 atIndex:4];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(64, R, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        bar();
+
+        SqfDf2Top16ParamsHost mp{R, head_cols, 4U, 0U}; // 4 * 16 = 64 rescored exact candidates
+        [enc setComputePipelineState:eng->pso_df2_top16_merge];
+        [enc setBuffer:eng->b_df2_top16_pv offset:0 atIndex:0];
+        [enc setBuffer:eng->b_uh_cand_ids offset:cand_off atIndex:1];
+        [enc setBuffer:eng->b_frspec_ids offset:0 atIndex:2];
+        [enc setBuffer:eng->b_df2_cand offset:0 atIndex:3];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar();
+    } else {
+    // Single-dispatch LM Head running CONCURRENTLY with `selector_hidden_proj`!
+    if (sqf_qmat_is_q4a(&hm)) {
+        if (R <= kMaxSpecBatch) {
+            SqfGemvBatchParamsHost gp{R, hm.rows_logical, hm.cols, kOutF32};
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q4_gemv_m[R - 1U], "sqf_q4_gemv_batch", R)];
+            [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.weight_off) atIndex:0];
+            [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.scales_off) atIndex:1];
+            [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.biases_off) atIndex:2];
+            [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:3];
+            [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:4];
+            [enc setBuffer:d_logits offset:0 atIndex:5];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((hm.rows_logical + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (eng->has_nax) {
+            const uint32_t n_tiles = hm.rows_padded / 64U;
+            if (R_pad >= 64U && (R_pad % 64U) == 0U && eng->pso_q4a_gemm_nax_db_m64) {
+                const bool use_m128 = (R_pad >= 128U) && ((R_pad % 128U) == 0U) && eng->pso_q4a_gemm_nax_db_m128;
+                const uint32_t bm   = use_m128 ? 128U : 64U;
+                SqfNaxGemmParamsHost np{R, R_pad, hm.rows_logical, hm.rows_padded, hm.cols, kOutF32, 0U, 0U};
+                [enc setComputePipelineState:(use_m128 ? eng->pso_q4a_gemm_nax_db_m128 : eng->pso_q4a_gemm_nax_db_m64)];
+                [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.weight_off) atIndex:0];
+                [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.scales_off) atIndex:1];
+                [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.biases_off) atIndex:2];
+                [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:3];
+                [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:4];
+                [enc setBuffer:d_logits offset:0 atIndex:5];
+                [enc setBytes:&np length:sizeof(np) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(n_tiles, R_pad / bm, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                const bool use_m32 = (R_pad >= 32U);
+                const uint32_t bm  = use_m32 ? 32U : 16U;
+                id<MTLComputePipelineState> pso = use_m32 ? eng->pso_q4_gemm_nax_32x64_k128_sg2
+                                                          : eng->pso_q4_gemm_nax_16x64_k128_sg2;
+                SqfNaxGemmParamsHost np{R, R_pad, hm.rows_logical, hm.rows_padded, hm.cols, kOutF32, 0U, 0U};
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.weight_off) atIndex:0];
+                [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.scales_off) atIndex:1];
+                [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.biases_off) atIndex:2];
+                [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:3];
+                [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:4];
+                [enc setBuffer:d_logits offset:0 atIndex:5];
+                [enc setBytes:&np length:sizeof(np) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(n_tiles, (R_pad + bm - 1U) / bm, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+        } else {
+            for (uint32_t m0 = 0U; m0 < R; m0 += kMaxSpecBatch) {
+                const uint32_t mb = std::min<uint32_t>(kMaxSpecBatch, R - m0);
+                SqfGemvBatchParamsHost gp{mb, hm.rows_logical, hm.cols, kOutF32};
+                [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q4_gemv_m[mb - 1U], "sqf_q4_gemv_batch", mb)];
+                [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.weight_off) atIndex:0];
+                [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.scales_off) atIndex:1];
+                [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.biases_off) atIndex:2];
+                [enc setBuffer:eng->b_df2_h_f16 offset:(static_cast<NSUInteger>(m0) * hm.cols * sizeof(uint16_t)) atIndex:3];
+                [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:4];
+                [enc setBuffer:d_logits offset:(static_cast<NSUInteger>(m0) * hm.rows_logical * sizeof(float)) atIndex:5];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((hm.rows_logical + 7U) / 8U, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        }
+    } else {
+        // Full-vocab Q8_0 LM head (solo DFlash2 draft stays on exact FP16-pipe GEMV; H256 top-16 candidate
+        // bounds are measured too loose on Qwen4's flat vocab distribution).
+        if (R <= kMaxSpecBatch) {
+            SqfGemvBatchParamsHost gp{R, hm.rows_logical, hm.cols, kOutF32};
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_df2_q8_gemv_1r_h4_m[R - 1U], "sqf_df2_q8_gemv_1r_h4", R)];
+            [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.weight_off) atIndex:0];
+            [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.scales_off) atIndex:1];
+            [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:2];
+            [enc setBuffer:d_logits offset:0 atIndex:3];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((hm.rows_logical + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (use_i8_r) {
+            const uint32_t n_padded = (hm.rows_logical + 63U) & ~63U;
+            const bool     use_m128 = (R_pad >= 128U) && ((R_pad % 128U) == 0U);
+            const bool     use_m64  = !use_m128 && ((R_pad % 64U) == 0U);
+            const uint32_t bm       = use_m128 ? 128U : (use_m64 ? 64U : 32U);
+            const uint32_t th       = use_m128 ? 256U : (use_m64 ? 128U : 64U);
+            id<MTLComputePipelineState> pso = use_m128 ? eng->pso_q8_gemm_nax_i8_fp32_m128
+                                            : (use_m64 ? eng->pso_q8_gemm_nax_i8_fp32_m64
+                                                       : eng->pso_q8_gemm_nax_i8_fp32_m32);
+            SqfNaxGemmParamsHost np{R, R_pad, hm.rows_logical, n_padded, hm.cols, kOutF32, 0U, 0U};
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.weight_off) atIndex:0];
+            [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.scales_off) atIndex:1];
+            [enc setBuffer:eng->b_x_i8 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_x_sc offset:0 atIndex:3];
+            [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:4];
+            [enc setBuffer:d_logits offset:0 atIndex:5];
+            [enc setBytes:&np length:sizeof(np) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(n_padded / 64U, R_pad / bm, 1)
+                threadsPerThreadgroup:MTLSizeMake(th, 1, 1)];
+        } else {
+            const uint32_t n_padded = (hm.rows_logical + 63U) & ~63U;
+            SqfNaxGemmParamsHost np{R, R_pad, hm.rows_logical, n_padded, hm.cols, kOutF32, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_q8_gemm_nax_16x64_k128_sg2];
+            [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.weight_off) atIndex:0];
+            [enc setBuffer:head_buf offset:static_cast<NSUInteger>(hm.scales_off) atIndex:1];
+            [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_df2_h_f16 offset:0 atIndex:3];
+            [enc setBuffer:d_logits offset:0 atIndex:4];
+            [enc setBytes:&np length:sizeof(np) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(n_padded / 64U, (R_pad + 15U) / 16U, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+    }
+    bar();
+
+    // 6. Single-load 2-pass radix top-16 + merge (with optional FR-Spec token remap) -> `b_df2_cand [R, 32]`
+    {
+        SqfDf2Top16ParamsHost tp{R, head_cols, n_chunks, use_frspec ? 1U : 0U};
+        [enc setComputePipelineState:eng->pso_df2_top16_part_radix];
+        [enc setBuffer:d_logits offset:0 atIndex:0];
+        [enc setBuffer:eng->b_df2_top16_pv offset:0 atIndex:1];
+        [enc setBuffer:eng->b_df2_top16_pi offset:0 atIndex:2];
+        [enc setBytes:&tp length:sizeof(tp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(R, n_chunks, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar();
+
+        [enc setComputePipelineState:eng->pso_df2_top16_merge];
+        [enc setBuffer:eng->b_df2_top16_pv offset:0 atIndex:0];
+        [enc setBuffer:eng->b_df2_top16_pi offset:0 atIndex:1];
+        [enc setBuffer:eng->b_frspec_ids offset:0 atIndex:2];
+        [enc setBuffer:eng->b_df2_cand offset:0 atIndex:3];
+        [enc setBytes:&tp length:sizeof(tp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    bar();
+    } // end !use_h256_draft_head
+
+    // 7. Candidate Path Selector (`rank=256`, `top_k=16`, `num_drafts=P`, optional softcap) -> `b_df2_walk [B]`
+    {
+        uint64_t pw = 0ULL, ps = 0ULL, pb = 0ULL;
+        uint64_t sw = 0ULL, ss = 0ULL, sb = 0ULL;
+        strata_dflash2_slice_sub_offsets(&dh.selector_pred_codebook, &pw, &ps, &pb);
+        strata_dflash2_slice_sub_offsets(&dh.selector_succ_codebook, &sw, &ss, &sb);
+        const uint32_t cb_q8 = (dh.selector_pred_codebook.dtype == STRATA_DFLASH2_DTYPE_Q8_0) ? 1U : 0U;
+        SqfDf2SelectParamsHost sp{
+            B, V, P, cb_q8, dh.cfg.final_logit_softcapping, 0U,
+            pw, ps, sw, ss
+        };
+        [enc setComputePipelineState:eng->pso_df2_select];
+        [enc setBuffer:eng->b_dflash2 offset:0 atIndex:0];
+        [enc setBuffer:eng->b_df2_cand offset:0 atIndex:1];
+        [enc setBuffer:eng->b_df2_sel_g offset:0 atIndex:2];
+        [enc setBuffer:eng->b_df2_hold_streams offset:0 atIndex:3];
+        [enc setBuffer:eng->b_df2_draft_keys offset:0 atIndex:4];
+        [enc setBuffer:eng->b_df2_walk offset:0 atIndex:5];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
 } // namespace
 
 extern "C" {
 
-StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
-    StrataQwenFlashBundle* bundle,
-    uint32_t               max_seq_len
+static StrataQwenFlashGpuEngine* sqf_gpu_create_impl(
+    StrataQwenFlashBundle*              bundle,
+    uint32_t                            max_seq_len,
+    uint32_t                            kv_dtype,
+    uint32_t                            ple_mode,
+    const StrataQwenFlashMFlashKvOpts*  mf_opts
 ) {
     if (!bundle || !bundle->part0_base || !bundle->part1_base || !bundle->header0 || !bundle->header1) {
         return nullptr;
     }
 
-    /* Engine geometry validation (Round 6 rules F2–F9, Round 7 rules F10–F11) before shader compile / buffer allocation.
-     *   F10: `indexer_budget` is whole KV blocks and at most `STRATA_QWEN_FLASH_MAX_INDEXER_BUDGET`. While the context
-     *        is within the budget, attention is dense and reads every block through `block_loc` with no residency
-     *        sync; a budget larger than a paged pool would make it read evicted blocks at their logical index,
-     *        i.e. outside the pool.
-     *   F11: the router kernels keep `sel_ids[16]` and clamp `top_k` to 16. */
     static_assert(STRATA_QWEN_FLASH_COMPACT_MIN_POOL_TOKENS >= STRATA_QWEN_FLASH_MAX_INDEXER_BUDGET + 512U,
                   "paged KV pool minimum must cover the dense attention range");
     {
@@ -5180,36 +11496,89 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
             opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
         }
 
-        auto* eng    = new StrataQwenFlashGpuEngine();
-        eng->device  = dev;
-        eng->queue   = [dev newCommandQueue];
-        eng->has_nax = compiled_v4;
-        eng->bundle  = bundle;
-        eng->hdr0    = *bundle->header0;
-        eng->hdr1    = *bundle->header1;
-        eng->cfg     = bundle->cfg;
+        auto* eng             = new StrataQwenFlashGpuEngine();
+        eng->device           = dev;
+        eng->queue            = [dev newCommandQueue];
+        eng->has_nax          = compiled_v4;
+        eng->bundle           = bundle;
+        eng->hdr0             = *bundle->header0;
+        eng->hdr1             = *bundle->header1;
+        eng->cfg              = bundle->cfg;
+        eng->format_version   = eng->hdr0.version;
+        const bool is_qwen4   = strata_qwen_flash_is_qwen4_moe(&eng->cfg);
+        const bool lm_is_q8   = sqf_qmat_is_q8(&eng->hdr1.lm_head);
+        const bool use_mflash = (mf_opts != nullptr) && mf_opts->enabled;
+        eng->kv_dtype         = (use_mflash || kv_dtype == STRATA_QWEN_FLASH_KV_DTYPE_Q8_0)
+                                    ? STRATA_QWEN_FLASH_KV_DTYPE_Q8_0
+                                    : STRATA_QWEN_FLASH_KV_DTYPE_F16;
+        const bool kv_is_q8   = (eng->kv_dtype == STRATA_QWEN_FLASH_KV_DTYPE_Q8_0);
 
-        const uint32_t req_seq  = (max_seq_len > 0U) ? max_seq_len : STRATA_QWEN_FLASH_DEFAULT_MAX_SEQ_LEN;
+        // Hardware MTLSharedEvent Spin-Fence (~5 us wake, opt-out via STRATA_DISABLE_SPIN_FENCE=1)
+        eng->mtl_shared_event = [dev newSharedEvent];
+        eng->spin_fence_seq   = 0ULL;
+        {
+            const char* env_nosf = std::getenv("STRATA_DISABLE_SPIN_FENCE");
+            eng->spin_fence_disabled = (env_nosf != nullptr && std::atoi(env_nosf) != 0) || (eng->mtl_shared_event == nil);
+            const char* env_m4 = std::getenv("STRATA_SQF_MTL4");
+            eng->mtl4_enabled = (env_m4 == nullptr || std::atoi(env_m4) != 0);
+            const char* env_m4s = std::getenv("STRATA_SQF_MTL4_SPLIT");
+            eng->mtl4_split_2cb = (env_m4s == nullptr || std::atoi(env_m4s) != 0);
+            const char* env_zcr = std::getenv("STRATA_SQF_ZEROCOPY_REC");
+            eng->zero_copy_rec_enabled = (env_zcr == nullptr || std::atoi(env_zcr) != 0);
+            const char* env_m4c = std::getenv("STRATA_SQF_MTL4_CONC");
+            eng->mtl4_conc_enabled = (env_m4c == nullptr || std::atoi(env_m4c) != 0);
+            const char* env_fhc = std::getenv("STRATA_SQF_FAST_HC_DEC");
+            eng->fast_hc_dec_enabled = (env_fhc == nullptr || std::atoi(env_fhc) != 0);
+            const char* env_fq8 = std::getenv("STRATA_SQF_FAST_Q8_GEMV");
+            eng->fast_q8_gemv_enabled = (env_fq8 == nullptr || std::atoi(env_fq8) != 0);
+            const char* env_dfh = std::getenv("STRATA_DF2_H256_HEAD");
+            eng->df2_h256_head_enabled = (env_dfh == nullptr || std::atoi(env_dfh) != 0);
+            const char* env_dff = std::getenv("STRATA_DF2_FUSE");
+            eng->df2_fuse_enabled = (env_dff == nullptr || std::atoi(env_dff) != 0);
+            const char* env_dfq4 = std::getenv("STRATA_DF2_Q4_REPACK");
+            eng->df2_q4_repack_mode = (env_dfq4 != nullptr) ? std::atoi(env_dfq4) : 0;
+            const char* env_sam = std::getenv("STRATA_SQF_SAM");
+            eng->sam_enabled = (env_sam == nullptr || std::atoi(env_sam) != 0);
+            const char* env_saml = std::getenv("STRATA_SQF_SAM_MIN_LEN");
+            eng->sam_min_len = (env_saml != nullptr && std::atoi(env_saml) >= 3) ? static_cast<uint32_t>(std::atoi(env_saml)) : 8U;
+        }
+
+        const uint32_t req_seq = (max_seq_len > 0U) ? max_seq_len : STRATA_QWEN_FLASH_DEFAULT_MAX_SEQ_LEN;
         if (req_seq > STRATA_QWEN_FLASH_MAX_SEQ_LEN_CAP) {
             std::fprintf(stderr,
-                         "[strata_qwen_flash_gpu] max_seq_len=%u exceeds indexer sel_bits[4096] cap (%u)\n",
+                         "[strata_qwen_flash_gpu] max_seq_len=%u exceeds cap (%u)\n",
                          req_seq, STRATA_QWEN_FLASH_MAX_SEQ_LEN_CAP);
             delete eng;
             return nullptr;
         }
-        const uint32_t comp_rat = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
-        eng->max_seq_len        = req_seq;
-        eng->max_seq_alloc      = (std::max<uint32_t>(req_seq, 64U) + 63U) & ~63U;
-        eng->max_blocks_alloc   = std::max<uint32_t>(64U, ((eng->max_seq_alloc / comp_rat) + 63U) & ~63U);
-        eng->seq_pos            = 0U;
-        eng->mtp_seq_pos        = 0U;
-        eng->ple_prev_tokens[0] = eng->cfg.ple_eos_token_id;
-        eng->ple_prev_tokens[1] = eng->cfg.ple_eos_token_id;
-        eng->sample_step        = 0ULL;
-        eng->spec_tree_enabled  = false;
-        eng->mtp_kv_sync_enabled= true;
-        eng->prof_enabled       = (std::getenv("STRATA_PROFILE_FLASH") != nullptr);
-        eng->force_serial_dn    = (std::getenv("STRATA_SQF_SERIAL_DN") != nullptr);
+        const uint32_t comp_rat   = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
+        eng->max_seq_len          = req_seq;
+        eng->max_seq_alloc        = (std::max<uint32_t>(req_seq, 64U) + 63U) & ~63U;
+        eng->max_blocks_alloc     = std::max<uint32_t>(64U, ((eng->max_seq_alloc / comp_rat) + 63U) & ~63U);
+        // Chunk=2048 default on Qwen4-35B-A3B (64 tok/expert compute-bound MoE); chunk=1024 on 180B v1
+        eng->prefill_chunk_cap    = (eng->cfg.num_experts <= 256U && eng->cfg.hidden_size <= 2048U)
+                                        ? kMaxPrefillChunk : kDefaultChunkV1;
+        // Cap `b_idx_scores` to <= 128 MiB even at 1M context (`M_idx = 128` rows @ 262,144 blocks!)
+        {
+            const uint64_t row_bytes = static_cast<uint64_t>(eng->max_blocks_alloc) * sizeof(float);
+            const uint32_t fit_rows  = (row_bytes > 0ULL)
+                ? static_cast<uint32_t>((128ULL << 20) / row_bytes)
+                : eng->prefill_chunk_cap;
+            const uint32_t aligned   = (fit_rows >= 64U) ? (fit_rows & ~63U) : 64U;
+            eng->idx_score_max_rows  = std::min<uint32_t>(eng->prefill_chunk_cap, aligned);
+        }
+        eng->raw_k_ring_len       = (eng->format_version >= STRATA_QWEN_FLASH_FORMAT_VERSION_V2 ||
+                                     kv_is_q8 || eng->max_seq_alloc > 262144U)
+                                        ? kRawKRingLen : 0U;
+        eng->seq_pos              = 0U;
+        eng->mtp_seq_pos          = 0U;
+        eng->ple_prev_tokens[0]   = eng->cfg.ple_eos_token_id;
+        eng->ple_prev_tokens[1]   = eng->cfg.ple_eos_token_id;
+        eng->sample_step          = 0ULL;
+        eng->spec_tree_enabled    = false;
+        eng->mtp_kv_sync_enabled  = true;
+        eng->prof_enabled         = (std::getenv("STRATA_PROFILE_FLASH") != nullptr);
+        eng->force_serial_dn      = (std::getenv("STRATA_SQF_SERIAL_DN") != nullptr);
         {
             const char* env_i8 = std::getenv("STRATA_QWEN_FLASH_INT8_PREFILL");
             eng->int8_prefill_enabled = (env_i8 != nullptr && std::atoi(env_i8) != 0);
@@ -5218,9 +11587,58 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
             const char* env_no_fr = std::getenv("STRATA_QWEN_FLASH_NO_FRSPEC");
             eng->frspec_enabled = !(env_no_fr != nullptr && std::atoi(env_no_fr) != 0);
             eng->frspec_widened = false;
+            const char* env_no_bp = std::getenv("STRATA_DISABLE_BITPLANE_HEAD");
+            eng->bitplane_head_enabled = lm_is_q8 && !(env_no_bp != nullptr && std::atoi(env_no_bp) != 0);
+            // Unified multi-row exact candidate head (default ON; `STRATA_UH_HEAD=0` kill-switch)
+            const char* env_uh  = std::getenv("STRATA_UH_HEAD");
+            const char* env_g8  = std::getenv("STRATA_LM_GEMV8");
+            eng->uh_env_allowed    = !(env_uh != nullptr && std::atoi(env_uh) == 0);
+            eng->uh_target_enabled = lm_is_q8 && eng->uh_env_allowed && eng->bitplane_head_enabled;
+            eng->lm_gemv8_enabled  = !(env_g8 != nullptr && std::atoi(env_g8) == 0);
+            const char* env_fdn = std::getenv("STRATA_MOE_FUSED_DN");
+            eng->moe_fused_dn_enabled = !(env_fdn != nullptr && std::atoi(env_fdn) == 0);
+            const char* env_q8_rn = std::getenv("STRATA_Q8_MOE_REGNAX");
+            eng->q8_moe_regnax_enabled = !(env_q8_rn != nullptr && std::atoi(env_q8_rn) == 0);
+            const char* env_q8_rni8 = std::getenv("STRATA_Q8_MOE_REGNAX_I8");
+            eng->q8_moe_regnax_i8 = !(env_q8_rni8 != nullptr && std::atoi(env_q8_rni8) == 0);
+            const char* env_q8_drn = std::getenv("STRATA_Q8_DENSE_REGNAX");
+            eng->q8_dense_regnax_enabled = !(env_q8_drn != nullptr && std::atoi(env_q8_drn) == 0);
+            const char* env_fhc = std::getenv("STRATA_FUSED_HC_PREFILL");
+            eng->fused_hc_prefill_enabled = !(env_fhc != nullptr && std::atoi(env_fhc) == 0);
+            const char* env_hcr = std::getenv("STRATA_Q8_HC_REGNAX");
+            eng->q8_hc_regnax_enabled = (env_hcr != nullptr && std::atoi(env_hcr) != 0);
+            const char* env_no_vcap = std::getenv("STRATA_DISABLE_VCAP");
+            eng->vcap_enabled = !(env_no_vcap != nullptr && std::atoi(env_no_vcap) != 0);
+            const char* env_no_bv = std::getenv("STRATA_DISABLE_BV");
+            eng->bv_enabled = !(env_no_bv != nullptr && std::atoi(env_no_bv) != 0);
         }
-        eng->progress_cb        = nullptr;
-        eng->progress_user_ctx  = nullptr;
+
+        // Resolve Dual-Mode PLE Residency (`AUTO` -> UMA if host RAM >= 64 GiB && ple_file <= 22 GiB, else NVMe)
+        uint32_t eff_ple_mode = ple_mode;
+        if (const char* env_pm = std::getenv("STRATA_QWEN_FLASH_PLE_MODE")) {
+            if (std::strcmp(env_pm, "uma") == 0 || std::strcmp(env_pm, "1") == 0) {
+                eff_ple_mode = STRATA_QWEN_FLASH_PLE_MODE_UMA;
+            } else if (std::strcmp(env_pm, "nvme") == 0 || std::strcmp(env_pm, "2") == 0) {
+                eff_ple_mode = STRATA_QWEN_FLASH_PLE_MODE_NVME;
+            }
+        }
+        if (eng->cfg.has_ple == 0U || bundle->ple_file_bytes == 0ULL) {
+            eng->ple_mode = STRATA_QWEN_FLASH_PLE_MODE_NVME;
+        } else if (eff_ple_mode == STRATA_QWEN_FLASH_PLE_MODE_UMA) {
+            eng->ple_mode = STRATA_QWEN_FLASH_PLE_MODE_UMA;
+        } else if (eff_ple_mode == STRATA_QWEN_FLASH_PLE_MODE_NVME) {
+            eng->ple_mode = STRATA_QWEN_FLASH_PLE_MODE_NVME;
+        } else {
+            const uint64_t host_mem = sqf_query_host_memsize();
+            const bool fit_uma = (host_mem >= (64ULL << 30)) && (bundle->ple_file_bytes <= (22ULL << 30));
+            eng->ple_mode = fit_uma ? STRATA_QWEN_FLASH_PLE_MODE_UMA : STRATA_QWEN_FLASH_PLE_MODE_NVME;
+        }
+
+        eng->spec_ctl.calibrate(eng->hdr0.active_bytes_per_tok, is_qwen4);
+        sqf_vcap_init_banks(eng);
+
+        eng->progress_cb       = nullptr;
+        eng->progress_user_ctx = nullptr;
         std::memset(&eng->counters, 0, sizeof(eng->counters));
 
         std::snprintf(eng->device_name, sizeof(eng->device_name), "%s", [[dev name] UTF8String]);
@@ -5258,7 +11676,7 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
                 eng->library = lib;
 
                 StrataMetalPsoCache* pso_cache = strata_metal_cache_open_with_opts(
-                    dev, lib, "qwen_flash", msl_ptr, msl_len, opts);
+                    dev, lib, "qwen4", msl_ptr, msl_len, opts);
 
                 auto make_pso_const = [&](const char* fn_name, uint32_t m_const) -> id<MTLComputePipelineState> {
                     NSError* p_err = nil;
@@ -5297,6 +11715,8 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
                     {"sqf_copy_u32",                      0U, &eng->pso_copy_u32},
                     {"sqf_f32_to_f16_pad",                0U, &eng->pso_f32_to_f16_pad},
                     {"sqf_embed_lookup_q4",               0U, &eng->pso_embed_q4},
+                    {"sqf_embed_lookup_q8",               0U, &eng->pso_embed_q8},
+                    {"sqf_embed_splice_to_hc",            0U, &eng->pso_embed_splice_to_hc},
                     {"sqf_f16_small_n_prefill",           0U, &eng->pso_f16_small_n_prefill},
                     {"sqf_f16_gemv_8lane",                0U, &eng->pso_f16_gemv_8lane},
                     {"sqf_hc_down_inj_act_batch",         0U, &eng->pso_hc_down_inj_act},
@@ -5347,10 +11767,14 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
                     {"sqf_deltanet_wy_prep_hv_chunk32",   0U, &eng->pso_deltanet_wy_prep_hv},
                     {"sqf_deltanet_wy_recur_chunk32",     0U, &eng->pso_deltanet_wy_recur},
                     {"sqf_qsa_qkv_prep",                  0U, &eng->pso_qsa_qkv_prep},
+                    {"sqf_qsa_qkv_prep_mrope",            0U, &eng->pso_qsa_qkv_prep_mrope},
                     {"sqf_qsa_indexer_prep",              0U, &eng->pso_qsa_idx_prep},
                     {"sqf_qsa_indexer_prep_prefill",      0U, &eng->pso_qsa_idx_prep_prefill},
                     {"sqf_qsa_indexer_build_blocks",      0U, &eng->pso_qsa_idx_blocks},
                     {"sqf_qsa_indexer_build_branch_b_block", 0U, &eng->pso_qsa_idx_branch_b_blk},
+                    {"sqf_qsa_indexer_prep_mrope",        0U, &eng->pso_qsa_idx_prep_mrope},
+                    {"sqf_qsa_indexer_prep_prefill_mrope",0U, &eng->pso_qsa_idx_prep_prefill_mrope},
+                    {"sqf_qsa_indexer_build_blocks_mrope",0U, &eng->pso_qsa_idx_blocks_mrope},
                     {"sqf_qsa_indexer_score",             0U, &eng->pso_qsa_idx_score},
                     {"sqf_qsa_indexer_score_batch",       0U, &eng->pso_qsa_idx_score_batch},
                     {"sqf_qsa_indexer_score_tiled",       0U, &eng->pso_qsa_idx_score_tiled},
@@ -5384,6 +11808,7 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
                     {"sqf_moe_prefill_dn_nax_m128",       0U, &eng->pso_moe_prefill_dn_nax_m128},
                     {"sqf_moe_combine_hc_res",            0U, &eng->pso_moe_combine},
                     {"sqf_moe_combine_hc_res_f16",        0U, &eng->pso_moe_combine_f16},
+                    {"sqf_moe_w2_combine_q8",             0U, &eng->pso_moe_w2_combine_q8},
                     {"sqf_mtp_ungrouped_norm_split",      0U, &eng->pso_mtp_norm_split},
                     {"sqf_mtp_add_broadcast",             0U, &eng->pso_mtp_add_bcast},
                     {"sqf_sample_vocab_batch",            0U, &eng->pso_sample_vocab},
@@ -5405,27 +11830,176 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
                     {"sqf_i8_hc_up_blend_nax_m32",        0U, &eng->pso_i8_hc_up_blend_nax_m32},
                     {"sqf_i8_shared_gu_silu_nax_m64",     0U, &eng->pso_i8_shared_gu_silu_nax_m64},
                     {"sqf_i8_shared_gu_silu_nax_m32",     0U, &eng->pso_i8_shared_gu_silu_nax_m32},
+                    // ---- v2 Metal 4.1 Phase 1-4 Kernels (@qwen4-metal #342 manifest) ----
+                    {"sqf_ple_hash_gather_dequant_q4a",          0U, &eng->pso_ple_hash_gather_q4a},
+                    {"sqf_ple_hash_gather_dequant_q8",           0U, &eng->pso_ple_hash_gather_q8},
+                    {"sqf_ple_prev_rollback",                    0U, &eng->pso_ple_prev_rollback},
+                    {"sqf_ple_dilated_conv1d_add_ragged",        0U, &eng->pso_ple_dilated_conv1d_add_ragged},
+                    {"sqf_q4a_gemm_nax_db_m128",                 0U, &eng->pso_q4a_gemm_nax_db_m128},
+                    {"sqf_q4a_gemm_nax_db_m64",                  0U, &eng->pso_q4a_gemm_nax_db_m64},
+                    {"sqf_q8_gemm_nax_db_m128",                  0U, &eng->pso_q8_gemm_nax_db_m128},
+                    {"sqf_q8_gemm_nax_db_m64",                   0U, &eng->pso_q8_gemm_nax_db_m64},
+                    {"sqf_quant_f16_to_i8_k64_xsum",             0U, &eng->pso_quant_f16_to_i8_k64_xsum},
+                    {"sqf_quant_f16_to_i8_k128",                 0U, &eng->pso_quant_f16_to_i8_k128},
+                    {"sqf_q4a_gemm_nax_i8_q8m_m128",             0U, &eng->pso_q4a_gemm_nax_i8_q8m_m128},
+                    {"sqf_q4a_gemm_nax_i8_q8m_m64",              0U, &eng->pso_q4a_gemm_nax_i8_q8m_m64},
+                    {"sqf_q4a_gemm_nax_i8_q8m_m32",              0U, &eng->pso_q4a_gemm_nax_i8_q8m_m32},
+                    {"sqf_q8_gemm_nax_i8_fp32_m128",             0U, &eng->pso_q8_gemm_nax_i8_fp32_m128},
+                    {"sqf_q8_gemm_nax_i8_fp32_m64",              0U, &eng->pso_q8_gemm_nax_i8_fp32_m64},
+                    {"sqf_q8_gemm_nax_i8_fp32_m32",              0U, &eng->pso_q8_gemm_nax_i8_fp32_m32},
+                    {"sqf_moe_decode_w13_nvfp4",                 0U, &eng->pso_moe_decode_w13_nvfp4},
+                    {"sqf_moe_decode_w2_nvfp4",                  0U, &eng->pso_moe_decode_w2_nvfp4},
+                    {"sqf_moe_bin_tokens_quad_nvfp4",            0U, &eng->pso_moe_bin_tokens_quad_nvfp4},
+                    {"sqf_moe_gather_x_i8_k128",                 0U, &eng->pso_moe_gather_x_i8_k128},
+                    {"sqf_moe_prefill_w13_nvfp4_fp16_m16",       0U, &eng->pso_moe_prefill_w13_nvfp4_fp16_m16},
+                    {"sqf_moe_prefill_w13_nvfp4_fp16_m64",       0U, &eng->pso_moe_prefill_w13_nvfp4_fp16_m64},
+                    {"sqf_moe_prefill_w13_nvfp4_fp16_m128",      0U, &eng->pso_moe_prefill_w13_nvfp4_fp16_m128},
+                    {"sqf_moe_prefill_w2_nvfp4_fp16_m16",        0U, &eng->pso_moe_prefill_w2_nvfp4_fp16_m16},
+                    {"sqf_moe_prefill_w2_nvfp4_fp16_m64",        0U, &eng->pso_moe_prefill_w2_nvfp4_fp16_m64},
+                    {"sqf_moe_prefill_w2_nvfp4_fp16_m128",       0U, &eng->pso_moe_prefill_w2_nvfp4_fp16_m128},
+                    {"sqf_moe_prefill_w13_nvfp4_i8_fq128_m16",   0U, &eng->pso_moe_prefill_w13_nvfp4_i8_fq128_m16},
+                    {"sqf_moe_prefill_w13_nvfp4_i8_fq128_m64",   0U, &eng->pso_moe_prefill_w13_nvfp4_i8_fq128_m64},
+                    {"sqf_moe_prefill_w13_nvfp4_i8_fq128_m128",  0U, &eng->pso_moe_prefill_w13_nvfp4_i8_fq128_m128},
+                    {"sqf_moe_prefill_w2_nvfp4_i8_m16",          0U, &eng->pso_moe_prefill_w2_nvfp4_i8_m16},
+                    {"sqf_moe_prefill_w2_nvfp4_i8_m64",          0U, &eng->pso_moe_prefill_w2_nvfp4_i8_m64},
+                    {"sqf_moe_prefill_w2_nvfp4_i8_m128",         0U, &eng->pso_moe_prefill_w2_nvfp4_i8_m128},
+                    {"sqf_moe_decode_w13_q8",                    0U, &eng->pso_moe_decode_w13_q8},
+                    {"sqf_moe_decode_w2_q8",                     0U, &eng->pso_moe_decode_w2_q8},
+                    {"sqf_moe_gather_x_i8_k64",                  0U, &eng->pso_moe_gather_x_i8_k64},
+                    {"sqf_moe_prefill_w13_q8_fp16_m16",          0U, &eng->pso_moe_prefill_w13_q8_fp16_m16},
+                    {"sqf_moe_prefill_w13_q8_fp16_m64",          0U, &eng->pso_moe_prefill_w13_q8_fp16_m64},
+                    {"sqf_moe_prefill_w13_q8_fp16_m128",         0U, &eng->pso_moe_prefill_w13_q8_fp16_m128},
+                    {"sqf_moe_prefill_w2_q8_fp16_m16",           0U, &eng->pso_moe_prefill_w2_q8_fp16_m16},
+                    {"sqf_moe_prefill_w2_q8_fp16_m64",           0U, &eng->pso_moe_prefill_w2_q8_fp16_m64},
+                    {"sqf_moe_prefill_w2_q8_fp16_m128",          0U, &eng->pso_moe_prefill_w2_q8_fp16_m128},
+                    {"sqf_moe_prefill_w13_q8_i8_fq64_m16",       0U, &eng->pso_moe_prefill_w13_q8_i8_fq64_m16},
+                    {"sqf_moe_prefill_w13_q8_i8_fq64_m64",       0U, &eng->pso_moe_prefill_w13_q8_i8_fq64_m64},
+                    {"sqf_moe_prefill_w13_q8_i8_fq64_m128",      0U, &eng->pso_moe_prefill_w13_q8_i8_fq64_m128},
+                    {"sqf_moe_prefill_w2_q8_i8_m16",             0U, &eng->pso_moe_prefill_w2_q8_i8_m16},
+                    {"sqf_moe_prefill_w2_q8_i8_m64",             0U, &eng->pso_moe_prefill_w2_q8_i8_m64},
+                    {"sqf_moe_prefill_w2_q8_i8_m128",            0U, &eng->pso_moe_prefill_w2_q8_i8_m128},
+                    {"sqf_moe_bin_tokens_adapt128_q8",           0U, &eng->pso_moe_bin_tokens_adapt128_q8},
+                    {"sqf_moe_prefill_w13_q8_reg_nax_adapt128",  0U, &eng->pso_moe_prefill_w13_q8_reg_nax_adapt128},
+                    {"sqf_moe_prefill_w2_q8_reg_nax_adapt128_ctg",0U,&eng->pso_moe_prefill_w2_q8_reg_nax_adapt128_ctg},
+                    {"sqf_moe_combine_hc_res_f16_inv",           0U, &eng->pso_moe_combine_f16_inv},
+                    {"sqf_q8_gemm_reg_nax_m64",                  0U, &eng->pso_q8_gemm_reg_nax_m64},
+                    {"sqf_q8_gemm_reg_nax_m128",                 0U, &eng->pso_q8_gemm_reg_nax_m128},
+                    {"sqf_q8_shared_gu_silu_reg_nax_m64",        0U, &eng->pso_q8_shared_gu_silu_reg_nax_m64},
+                    {"sqf_q8_shared_gu_silu_reg_nax_m32",        0U, &eng->pso_q8_shared_gu_silu_reg_nax_m32},
+                    {"sqf_f16_lin_ab_nax_prefill",               0U, &eng->pso_f16_lin_ab_nax_prefill},
+                    {"sqf_q8_hc_down_act_reg_nax_m128",          0U, &eng->pso_q8_hc_down_act_reg_nax_m128},
+                    {"sqf_q8_hc_down_act_reg_nax_m64",           0U, &eng->pso_q8_hc_down_act_reg_nax_m64},
+                    {"sqf_q8_hc_down_act_reg_nax_m32",           0U, &eng->pso_q8_hc_down_act_reg_nax_m32},
+                    {"sqf_q8_hc_up_blend_reg_nax_m64",           0U, &eng->pso_q8_hc_up_blend_reg_nax_m64},
+                    {"sqf_q8_hc_up_blend_reg_nax_m32",           0U, &eng->pso_q8_hc_up_blend_reg_nax_m32},
+                    {"sqf_grouped_rmsnorm_inj_prefill",          0U, &eng->pso_grouped_rmsnorm_inj_prefill},
+                    {"sqf_hc_res_add_rmsnorm_inj_prefill",       0U, &eng->pso_hc_res_add_rmsnorm_inj_prefill},
+                    {"sqf_moe_combine_hc_res_rmsnorm_inj_f16_inv",0U,&eng->pso_moe_combine_hc_res_rmsnorm_inj_f16_inv},
+                    {"sqf_qsa_kv_write_q8",                      0U, &eng->pso_qsa_kv_write_q8},
+                    {"sqf_qsa_kv_write_q8_mrope",                0U, &eng->pso_qsa_kv_write_q8_mrope},
+                    {"sqf_qsa_indexer_build_blocks_q8",          0U, &eng->pso_qsa_idx_build_blocks_q8},
+                    {"sqf_qsa_indexer_build_blocks_q8_mrope",    0U, &eng->pso_qsa_idx_build_blocks_q8_mrope},
+                    {"sqf_qsa_indexer_save_ring",                0U, &eng->pso_qsa_idx_save_ring},
+                    {"sqf_qsa_indexer_score_nax_q8",             0U, &eng->pso_qsa_idx_score_nax_q8},
+                    {"sqf_qsa_indexer_score_decode_q8",          0U, &eng->pso_qsa_idx_score_decode_q8},
+                    {"sqf_qsa_indexer_topk_1m",                  0U, &eng->pso_qsa_idx_topk_1m},
+                    {"sqf_qsa_decode_splitkv_gqa8_hd256_f16",    0U, &eng->pso_qsa_decode_split_gqa8_f16},
+                    {"sqf_qsa_decode_splitkv_gqa8_hd256_q8",     0U, &eng->pso_qsa_decode_split_gqa8_q8},
+                    {"sqf_qsa_decode_splitkv_gqa8_hd256_q8_ragged", 0U, &eng->pso_qsa_decode_split_gqa8_q8_ragged},
+                    {"sqf_qsa_decode_reduce_ragged",             0U, &eng->pso_qsa_decode_reduce_ragged},
+                    {"sqf_qsa_dense_prefill_nax_q8",             0U, &eng->pso_qsa_dense_prefill_nax_q8},
+                    {"sqf_qsa_sparse_prefill_nax_q8",            0U, &eng->pso_qsa_sparse_prefill_nax_q8},
+                    {"sqf_qsa_sparse_prefill_nax_q8_gqa8",       0U, &eng->pso_qsa_sparse_prefill_nax_q8_gqa8},
+                    {"sqf_deltanet_conv1d_silu_ragged",          0U, &eng->pso_deltanet_conv1d_ragged},
+                    {"sqf_deltanet_rec_2tile_f4",                0U, &eng->pso_deltanet_rec_2tile_f4},
+                    {"sqf_deltanet_rec_2tile_f4_slots",          0U, &eng->pso_deltanet_rec_2tile_f4_slots},
+                    {"sqf_deltanet_rec_2tile_f4_ragged",         0U, &eng->pso_deltanet_rec_2tile_f4_ragged},
+                    {"sqf_deltanet_wy_qk_chunk32_ragged",        0U, &eng->pso_deltanet_wy_qk_ragged},
+                    {"sqf_deltanet_wy_prep_hv_chunk32_ragged",   0U, &eng->pso_deltanet_wy_prep_hv_ragged},
+                    {"sqf_deltanet_wy_recur_chunk32_ragged",     0U, &eng->pso_deltanet_wy_recur_ragged},
+                    {"sqf_hc_res_add_rmsnorm_2d",                0U, &eng->pso_hc_res_add_rmsnorm_2d},
+                    {"sqf_hc_res_add_steer_rmsnorm",             0U, &eng->pso_hc_res_add_steer_rmsnorm},
+                    {"sqf_hc_steer_erasure_inplace",             0U, &eng->pso_hc_steer_erasure_inplace},
+                    {"sqf_q8_hc_up_blend_2d",                    0U, &eng->pso_q8_hc_up_blend_2d},
+                    {"sqf_q8_lm_head_gemv_batch",                0U, &eng->pso_q8_lm_head_gemv_batch},
+                    {"sqf_bp_repack_q8_to_hi4",                  0U, &eng->pso_bp_repack_q8_to_hi4},
+                    {"sqf_bp_prep_x",                            0U, &eng->pso_bp_prep_x},
+                    {"sqf_bp_stage1_hi4",                        0U, &eng->pso_bp_stage1_hi4},
+                    {"sqf_bp_stage15_seed",                      0U, &eng->pso_bp_stage15_seed},
+                    {"sqf_bp_filter_compact",                    0U, &eng->pso_bp_filter_compact},
+                    {"sqf_bp_prep_indirect",                     0U, &eng->pso_bp_prep_indirect},
+                    {"sqf_bp_stage2_exact_cand",                 0U, &eng->pso_bp_stage2_exact_cand},
+                    {"sqf_bp_cand_sample_greedy",                0U, &eng->pso_bp_cand_sample_greedy},
+                    {"sqf_bp_cand_sample_stoch_s1",              0U, &eng->pso_bp_cand_sample_stoch_s1},
+                    {"sqf_bp_cand_sample_stoch_s2",              0U, &eng->pso_bp_cand_sample_stoch_s2},
+                    {"sqf_q8_lm_head_gemv_batch8",               0U, &eng->pso_q8_lm_head_gemv_batch8},
+                    {"sqf_uh_prep_x",                            0U, &eng->pso_uh_prep_x},
+                    {"sqf_uh_seed",                              0U, &eng->pso_uh_seed},
+                    {"sqf_uh_filter",                            0U, &eng->pso_uh_filter},
+                    {"sqf_uh_prep_indirect",                     0U, &eng->pso_uh_prep_indirect},
+                    {"sqf_uh_stage2",                            0U, &eng->pso_uh_stage2},
+                    {"sqf_h256_compute_wbar_q8",                 0U, &eng->pso_h256_wbar},
+                    {"sqf_h256_compute_wb_qnorm",                0U, &eng->pso_h256_wbq},
+                    {"sqf_h256_prep",                            0U, &eng->pso_h256_prep},
+                    {"sqf_bv_export_sparse_rows",                0U, &eng->pso_bv_export_sparse_rows},
+                    {"sqf_bv_export_full_rows",                  0U, &eng->pso_bv_export_full_rows},
+                    // ---- Causal DFlash2 Sidecar Kernels (`RadixArk/Qwen4-35B-A3B-Dflash2`) ----
+                    {"sqf_df2_capture_tap_f16",                  0U, &eng->pso_df2_capture_tap_f16},
+                    {"sqf_df2_taps_gather_f16",                  0U, &eng->pso_df2_taps_gather_f16},
+                    {"sqf_df2_rmsnorm",                          0U, &eng->pso_df2_rmsnorm},
+                    {"sqf_df2_ctx_kv_scatter",                   0U, &eng->pso_df2_ctx_kv_scatter},
+                    {"sqf_df2_grouped_conv",                     0U, &eng->pso_df2_grouped_conv},
+                    {"sqf_df2_conv_res_rmsnorm",                 0U, &eng->pso_df2_conv_res_rmsnorm},
+                    {"sqf_df2_swiglu",                           0U, &eng->pso_df2_swiglu},
+                    {"sqf_df2_block_qk_prep",                    0U, &eng->pso_df2_block_qk_prep},
+                    {"sqf_df2_attn_part_sh",                     0U, &eng->pso_df2_attn_part_sh},
+                    {"sqf_df2_attn_merge",                       0U, &eng->pso_df2_attn_merge},
+                    {"sqf_df2_top16_part_radix",                 0U, &eng->pso_df2_top16_part_radix},
+                    {"sqf_df2_top16_merge",                      0U, &eng->pso_df2_top16_merge},
+                    {"sqf_df2_top64_from_parts",                 0U, &eng->pso_df2_top64_from_parts},
+                    {"sqf_df2_rescore_cand_q8",                  0U, &eng->pso_df2_rescore_cand_q8},
+                    {"sqf_repack_q8_to_q4a",                     0U, &eng->pso_repack_q8_to_q4a},
+                    {"sqf_df2_select",                           0U, &eng->pso_df2_select},
                 };
-                // Precompile ALL `SQF_CONST_M` shapes (`M=1..8`, `max_b=4,5,6,8`, `shortlist=1,2`) in parallel during weight page-in
-                // so EVERY decode/prefill/N-gram/tree/`cb_fix` shape has 0 mid-session shader compiles and `Steady MajFlt == 0`!
                 for (uint32_t m = 1U; m <= kMaxSpecBatch; ++m) {
                     pso_vec.push_back({"sqf_q4_gemv_batch",                 m, &eng->pso_q4_gemv_m[m - 1U]});
                     pso_vec.push_back({"sqf_q4_gemv_8lane",                 m, &eng->pso_q4_gemv_8lane_m[m - 1U]});
                     pso_vec.push_back({"sqf_q4_gemv_lin_qz_batch",          m, &eng->pso_q4_gemv_lin_qz_m[m - 1U]});
                     pso_vec.push_back({"sqf_q4_gemv_attn_qkv_batch",        m, &eng->pso_q4_gemv_attn_qkv_m[m - 1U]});
+                    pso_vec.push_back({"sqf_q8_gemv_lin_qz_batch",          m, &eng->pso_q8_gemv_lin_qz_m[m - 1U]});
+                    pso_vec.push_back({"sqf_q8_gemv_attn_qkv_batch",        m, &eng->pso_q8_gemv_attn_qkv_m[m - 1U]});
                     pso_vec.push_back({"sqf_f16_gemv_batch",                m, &eng->pso_f16_gemv_m[m - 1U]});
                     pso_vec.push_back({"sqf_f16_gemv_row_tg128",            m, &eng->pso_f16_gemv_row_tg128_m[m - 1U]});
                     pso_vec.push_back({"sqf_f16_lin_ab_batch",              m, &eng->pso_f16_lin_ab_m[m - 1U]});
                     pso_vec.push_back({"sqf_q8_hc_down_inj_act_batch",      m, &eng->pso_q8_hc_down_inj_act_m[m - 1U]});
+                    pso_vec.push_back({"sqf_q8_hc_down_inj_1sg_batch",      m, &eng->pso_q8_hc_down_inj_1sg_m[m - 1U]});
+                    pso_vec.push_back({"sqf_q8_gemv_dense_16l_h4",          m, &eng->pso_q8_gemv_dense_16l_h4_m[m - 1U]});
+                    pso_vec.push_back({"sqf_q8_gemv_dense_4l_h4",           m, &eng->pso_q8_gemv_dense_4l_h4_m[m - 1U]});
                     pso_vec.push_back({"sqf_q8_hc_up_blend",                m, &eng->pso_q8_hc_up_blend_m[m - 1U]});
                     pso_vec.push_back({"sqf_q4_shared_gate_up_silu_batch",  m, &eng->pso_q4_shared_gu_silu_m[m - 1U]});
+                    pso_vec.push_back({"sqf_q8_shared_gate_up_silu_batch",  m, &eng->pso_q8_shared_gu_silu_m[m - 1U]});
+                    pso_vec.push_back({"sqf_df2_q8_gemv_1r_h4",             m, &eng->pso_df2_q8_gemv_1r_h4_m[m - 1U]});
+                    pso_vec.push_back({"sqf_df2_q8_qkv_1r_h4",              m, &eng->pso_df2_q8_qkv_1r_h4_m[m - 1U]});
+                    pso_vec.push_back({"sqf_df2_q8_gu_swiglu_1r_h4",        m, &eng->pso_df2_q8_gu_swiglu_1r_h4_m[m - 1U]});
+                    pso_vec.push_back({"sqf_uh_stage1_hi4",                 m, &eng->pso_uh_stage1_hi4_m[m - 1U]});
                 }
                 pso_vec.push_back({"sqf_q4_lm_head_shortlist",     1U, &eng->pso_q4_lm_head_shortlist_m[0]});
+                for (uint32_t m = 1U; m <= 3U; ++m) {
+                    pso_vec.push_back({"sqf_h256_stage1_simt", m, &eng->pso_h256_s1_simt_m[m - 1U]});
+                }
+                if (eng->has_nax) {
+                    pso_vec.push_back({"sqf_h256_build_index_q8", 0U, &eng->pso_h256_build});
+                    pso_vec.push_back({"sqf_h256_stage1_nax",     0U, &eng->pso_h256_s1_nax});
+                }
                 pso_vec.push_back({"sqf_q4_lm_head_shortlist",     2U, &eng->pso_q4_lm_head_shortlist_m[1]});
                 constexpr uint32_t kMoeCaps[4] = {4U, 5U, 6U, 8U};
                 for (uint32_t bi = 0U; bi < 4U; ++bi) {
                     pso_vec.push_back({"sqf_moe_grouped_gate_up_silu", kMoeCaps[bi], &eng->pso_moe_grouped_gu_b[bi]});
                     pso_vec.push_back({"sqf_moe_grouped_down",         kMoeCaps[bi], &eng->pso_moe_grouped_dn_b[bi]});
+                    pso_vec.push_back({"sqf_moe_grouped_w13_nvfp4",    kMoeCaps[bi], &eng->pso_moe_grouped_w13_nvfp4_b[bi]});
+                    pso_vec.push_back({"sqf_moe_grouped_w2_nvfp4",     kMoeCaps[bi], &eng->pso_moe_grouped_w2_nvfp4_b[bi]});
+                    pso_vec.push_back({"sqf_moe_grouped_w13_q8",       kMoeCaps[bi], &eng->pso_moe_grouped_w13_q8_b[bi]});
+                    pso_vec.push_back({"sqf_moe_grouped_w2_q8",        kMoeCaps[bi], &eng->pso_moe_grouped_w2_q8_b[bi]});
                 }
 
                 const size_t n_psos = pso_vec.size();
@@ -5450,6 +12024,7 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
                         break;
                     }
                 }
+                eng->v2_kernels_ready = shader_ok;
             }
         });
 
@@ -5497,7 +12072,65 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
         eng->part0_mapped_bytes = static_cast<uint64_t>(bundle->part0_bytes);
         eng->part1_mapped_bytes = static_cast<uint64_t>(bundle->part1_bytes);
 
-        // 2. Persistent State & KV/Indexer Caches
+        // 1b. Optional Zero-Copy GPU-Resident UMA PLE (`ple_ngram.strata` -> `b_ple_table` + `SqfPleGpuMeta`)
+        if (eng->cfg.has_ple && eng->ple_mode == STRATA_QWEN_FLASH_PLE_MODE_UMA) {
+            const uint8_t* ple_ptr   = nullptr;
+            size_t         ple_bytes = 0U;
+            if (bundle->ple_uma_base && bundle->ple_uma_bytes >= bundle->ple_file_bytes) {
+                ple_ptr   = bundle->ple_uma_base;
+                ple_bytes = bundle->ple_uma_bytes;
+            } else if (bundle->ple_path[0] != '\0' && bundle->ple_file_bytes > 0ULL) {
+                const int pfd = ::open(bundle->ple_path, O_RDONLY);
+                if (pfd >= 0) {
+                    const size_t map_len = static_cast<size_t>(bundle->ple_file_bytes);
+                    void* mp = ::mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, pfd, 0);
+                    if (mp != MAP_FAILED) {
+                        (void)posix_madvise(mp, map_len, POSIX_MADV_WILLNEED);
+                        eng->ple_uma_owned      = true;
+                        eng->ple_uma_fd         = pfd;
+                        eng->ple_uma_mmap       = mp;
+                        eng->ple_uma_mmap_bytes = map_len;
+                        ple_ptr                 = static_cast<const uint8_t*>(mp);
+                        ple_bytes               = map_len;
+                    } else {
+                        ::close(pfd);
+                    }
+                }
+            }
+            if (ple_ptr && ple_bytes > 0U &&
+                (reinterpret_cast<uintptr_t>(ple_ptr) % STRATA_QWEN_FLASH_PAGE_BYTES) == 0U &&
+                (ple_bytes % STRATA_QWEN_FLASH_PAGE_BYTES) == 0U) {
+                eng->b_ple_table = [dev newBufferWithBytesNoCopy:const_cast<uint8_t*>(ple_ptr)
+                                                          length:ple_bytes
+                                                         options:MTLResourceStorageModeShared
+                                                     deallocator:nil];
+            }
+            if (eng->b_ple_table) {
+                eng->ple_uma_mapped_bytes = static_cast<uint64_t>(ple_bytes);
+                strata_qwen_flash_ple_build_gpu_meta(&bundle->ple_header, eng->cfg.ple_embed_dim, &eng->ple_gpu_meta);
+                eng->b_ple_meta = sqf_alloc_shared_prefaulted(dev, sqf_align_up_u64(sizeof(SqfPleGpuMeta), 256ULL));
+                if (eng->b_ple_meta) {
+                    std::memcpy([eng->b_ple_meta contents], &eng->ple_gpu_meta, sizeof(SqfPleGpuMeta));
+                }
+            } else {
+                // Cleanly fall back to NVMe F_NOCACHE PLE if UMA map failed
+                if (eng->ple_uma_owned) {
+                    if (eng->ple_uma_mmap && eng->ple_uma_mmap_bytes > 0U) {
+                        ::munmap(eng->ple_uma_mmap, eng->ple_uma_mmap_bytes);
+                    }
+                    if (eng->ple_uma_fd >= 0) ::close(eng->ple_uma_fd);
+                    eng->ple_uma_owned      = false;
+                    eng->ple_uma_fd         = -1;
+                    eng->ple_uma_mmap       = nullptr;
+                    eng->ple_uma_mmap_bytes = 0U;
+                }
+                eng->ple_mode             = STRATA_QWEN_FLASH_PLE_MODE_NVME;
+                eng->ple_uma_mapped_bytes = 0ULL;
+            }
+        }
+
+        // 2. Persistent State & KV/Indexer Caches (`F16` OR compact `Q8_0` KV + `Q8_0` block_k + 16-tok raw_k ring!)
+        const uint32_t P          = eng->prefill_chunk_cap;
         const uint32_t D          = eng->cfg.hidden_size;
         const uint32_t H          = eng->cfg.hc_count;
         const uint32_t hc_dim     = H * D;
@@ -5528,34 +12161,102 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
         const uint32_t ple_dim    = std::max<uint32_t>(64U, eng->cfg.ple_embed_dim);
         const uint32_t ple_slen   = 3U * std::max<uint32_t>(1U, eng->cfg.ngram_size);
 
-        eng->conv_layer_stride    = 3ULL * conv_dim * sizeof(uint16_t);
-        eng->rec_layer_stride     = static_cast<uint64_t>(n_v) * 128ULL * 128ULL * sizeof(float);
-        eng->kv_layer_stride      = static_cast<uint64_t>(n_kv) * eng->max_seq_alloc * head_dim * sizeof(uint16_t);
-        eng->idx_raw_layer_stride = static_cast<uint64_t>(eng->max_seq_alloc) * idx_hd * sizeof(uint16_t);
-        eng->idx_blk_layer_stride = static_cast<uint64_t>(eng->max_blocks_alloc) * idx_hd * sizeof(uint16_t);
+        const uint64_t kv_elem_b           = kv_is_q8 ? 1ULL : sizeof(uint16_t);
+        const uint32_t raw_k_slots         = (eng->raw_k_ring_len > 0U) ? eng->raw_k_ring_len : eng->max_seq_alloc;
+        eng->conv_layer_stride             = 3ULL * conv_dim * sizeof(uint16_t);
+        eng->rec_layer_stride              = static_cast<uint64_t>(n_v) * 128ULL * 128ULL * sizeof(float);
+        eng->kv_layer_stride               = static_cast<uint64_t>(n_kv) * eng->max_seq_alloc * head_dim * kv_elem_b;
+        eng->kv_scale_layer_stride         = kv_is_q8
+            ? (static_cast<uint64_t>(n_kv) * eng->max_seq_alloc * sizeof(uint16_t)) : 0ULL;
+        eng->idx_raw_layer_stride          = static_cast<uint64_t>(raw_k_slots) * idx_hd * sizeof(uint16_t);
+        eng->idx_blk_layer_stride          = static_cast<uint64_t>(eng->max_blocks_alloc) * idx_hd * kv_elem_b;
+        eng->idx_blk_scale_layer_stride    = kv_is_q8
+            ? (static_cast<uint64_t>(eng->max_blocks_alloc) * sizeof(uint16_t)) : 0ULL;
 
         eng->conv_state_bytes = static_cast<uint64_t>(num_lin) * eng->conv_layer_stride;
         eng->rec_state_bytes  = static_cast<uint64_t>(num_lin) * eng->rec_layer_stride;
         eng->ple_state_bytes  = eng->cfg.has_ple ? (static_cast<uint64_t>(ple_slen) * hc_dim * sizeof(float)) : 0ULL;
 
-        const uint64_t kv_single = static_cast<uint64_t>(full_slots) * eng->kv_layer_stride;
-        const uint64_t idx_raw_b = static_cast<uint64_t>(full_slots) * eng->idx_raw_layer_stride;
-        const uint64_t idx_blk_b = static_cast<uint64_t>(full_slots) * eng->idx_blk_layer_stride;
+        const uint64_t kv_single       = static_cast<uint64_t>(full_slots) * eng->kv_layer_stride;
+        const uint64_t kv_sc_single    = static_cast<uint64_t>(full_slots) * eng->kv_scale_layer_stride;
+        const uint64_t idx_raw_b       = static_cast<uint64_t>(full_slots) * eng->idx_raw_layer_stride;
+        const uint64_t idx_blk_b       = static_cast<uint64_t>(full_slots) * eng->idx_blk_layer_stride;
+        const uint64_t idx_blk_sc_b    = static_cast<uint64_t>(full_slots) * eng->idx_blk_scale_layer_stride;
 
-        eng->kv_cache_bytes_allocated = 2ULL * kv_single + idx_raw_b + idx_blk_b;
-        eng->kv_cache_bytes_per_token = static_cast<uint64_t>(num_full) *
-            (2ULL * n_kv * head_dim * sizeof(uint16_t) +
-             idx_hd * sizeof(uint16_t) +
-             (idx_hd * sizeof(uint16_t)) / comp_rat);
+        eng->kv_cache_bytes_allocated = 2ULL * (kv_single + kv_sc_single) + idx_raw_b + idx_blk_b + idx_blk_sc_b;
+        if (kv_is_q8) {
+            eng->kv_cache_bytes_per_token = static_cast<uint64_t>(num_full) *
+                (2ULL * n_kv * (head_dim + sizeof(uint16_t)) +
+                 (idx_hd + sizeof(uint16_t)) / comp_rat);
+        } else {
+            eng->kv_cache_bytes_per_token = static_cast<uint64_t>(num_full) *
+                (2ULL * n_kv * head_dim * sizeof(uint16_t) +
+                 ((eng->raw_k_ring_len == 0U) ? (idx_hd * sizeof(uint16_t)) : 0ULL) +
+                 (idx_hd * sizeof(uint16_t)) / comp_rat);
+        }
+        eng->slot_mem_bytes = static_cast<size_t>(
+            eng->conv_state_bytes + eng->rec_state_bytes +
+            std::max<uint64_t>(4096ULL, eng->ple_state_bytes) +
+            static_cast<uint64_t>(hc_dim) * sizeof(float) +
+            eng->kv_cache_bytes_allocated);
 
         eng->b_conv_state     = sqf_alloc_private_aligned(dev, eng->conv_state_bytes);
         eng->b_rec_state      = sqf_alloc_private_aligned(dev, eng->rec_state_bytes);
         eng->b_ple_conv_state = sqf_alloc_private_aligned(dev, std::max<size_t>(4096U, eng->ple_state_bytes));
-        eng->b_k_cache        = sqf_alloc_private_aligned(dev, kv_single);
-        eng->b_v_cache        = sqf_alloc_private_aligned(dev, kv_single);
+        if (use_mflash) {
+            const uint32_t min_pool_blks = std::max<uint32_t>(STRATA_MFLASHKV_MIN_POOL_BLOCKS, blk_topk + 128U);
+            const uint64_t disk_blk_b    = 2ULL * n_kv * STRATA_MFLASHKV_BLOCK_TOKENS * head_dim;
+            const uint64_t min_pool_b    = static_cast<uint64_t>(min_pool_blks) * disk_blk_b;
+            const uint64_t req_pool_b    = (mf_opts->pool_bytes > 0ULL)
+                ? std::max<uint64_t>(mf_opts->pool_bytes, min_pool_b)
+                : (static_cast<uint64_t>(STRATA_MFLASHKV_DEFAULT_POOL_MIB) << 20);
+            StrataMFlashKvConfig mcfg{};
+            mcfg.pool_bytes          = req_pool_b;
+            mcfg.n_kv_heads          = n_kv;
+            mcfg.head_dim            = head_dim;
+            mcfg.paged_layers        = full_slots;
+            mcfg.max_blocks_per_slot = eng->max_blocks_alloc;
+            mcfg.storage_dir         = mf_opts->storage_dir;
+            mcfg.max_disk_bytes      = mf_opts->max_disk_bytes;
+            eng->mflashkv_pool = strata_mflashkv_pool_create((__bridge void*)dev, &mcfg);
+            if (!eng->mflashkv_pool) {
+                std::fprintf(stderr, "[strata_qwen_flash_gpu] Failed to create MFlashKV global shared pool\n");
+                dispatch_group_wait(compile_grp, DISPATCH_TIME_FOREVER);
+                strata_qwen_flash_gpu_destroy(eng);
+                return nullptr;
+            }
+            eng->mflashkv_vault        = strata_mflashkv_vault_open(mf_opts->storage_dir, mf_opts->max_disk_bytes);
+            eng->mflashkv_enabled      = true;
+            eng->kv_layer_stride       = 0ULL;
+            eng->kv_scale_layer_stride = 0ULL;
+            eng->b_k_cache             = (__bridge id<MTLBuffer>)strata_mflashkv_pool_k_q8_buf(eng->mflashkv_pool);
+            eng->b_v_cache             = (__bridge id<MTLBuffer>)strata_mflashkv_pool_v_q8_buf(eng->mflashkv_pool);
+            eng->b_k_scales            = (__bridge id<MTLBuffer>)strata_mflashkv_pool_k_scales_buf(eng->mflashkv_pool);
+            eng->b_v_scales            = (__bridge id<MTLBuffer>)strata_mflashkv_pool_v_scales_buf(eng->mflashkv_pool);
+            eng->b_idx_block_k         = sqf_alloc_shared_prefaulted(dev, idx_blk_b);
+            eng->b_idx_block_k_scales  = sqf_alloc_shared_prefaulted(dev, idx_blk_sc_b);
+            const size_t loc_bytes     = static_cast<size_t>(full_slots) * eng->max_blocks_alloc * sizeof(uint32_t);
+            eng->kv_cache_bytes_allocated = strata_mflashkv_pool_bytes(eng->mflashkv_pool) +
+                                            idx_raw_b + idx_blk_b + idx_blk_sc_b;
+            eng->slot_mem_bytes = static_cast<size_t>(
+                eng->conv_state_bytes + eng->rec_state_bytes +
+                std::max<uint64_t>(4096ULL, eng->ple_state_bytes) +
+                static_cast<uint64_t>(hc_dim) * sizeof(float) +
+                idx_raw_b + idx_blk_b + idx_blk_sc_b + loc_bytes);
+        } else {
+            eng->b_k_cache        = sqf_alloc_private_aligned(dev, kv_single);
+            eng->b_v_cache        = sqf_alloc_private_aligned(dev, kv_single);
+            if (kv_is_q8) {
+                eng->b_k_scales           = sqf_alloc_private_aligned(dev, kv_sc_single);
+                eng->b_v_scales           = sqf_alloc_private_aligned(dev, kv_sc_single);
+                eng->b_idx_block_k_scales = sqf_alloc_private_aligned(dev, idx_blk_sc_b);
+            }
+            eng->b_idx_block_k    = sqf_alloc_private_aligned(dev, idx_blk_b);
+        }
         eng->b_idx_raw_k      = sqf_alloc_private_aligned(dev, idx_raw_b);
-        eng->b_idx_block_k    = sqf_alloc_private_aligned(dev, idx_blk_b);
         eng->b_mtp_hc_prev    = sqf_alloc_private_aligned(dev, static_cast<size_t>(hc_dim) * sizeof(float));
+        eng->b_ple_prev       = sqf_alloc_shared_prefaulted(dev, 256U);
+        eng->b_ple_prev_snaps = sqf_alloc_shared_prefaulted(dev, 256U);
 
         // 3. Speculative Rollback Zero-Copy Ring Snapshot Slots (`kMaxSpecSnapSlots = 6`)
         size_t rollback_bytes = 0U;
@@ -5572,82 +12273,150 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
             }
             rollback_bytes = static_cast<size_t>(kMaxSpecSnapSlots) *
                              (eng->rec_state_bytes + eng->conv_state_bytes + p_sz);
+            if (!eng->zero_copy_rec_enabled && (is_qwen4 || eng->format_version >= STRATA_QWEN_FLASH_FORMAT_VERSION_V2)) {
+                const size_t contig_sz = static_cast<size_t>(kMaxSpecSnapSlots) * eng->rec_state_bytes;
+                eng->b_rec_snaps_contig = sqf_alloc_private_aligned(dev, contig_sz);
+                if (!eng->b_rec_snaps_contig) snap_slots_ok = false;
+                rollback_bytes += contig_sz;
+            }
         }
 
-        // 4. Scratch Workspaces (`kMaxPrefillChunk = 256`)
+        // 4. Scratch Workspaces (`P = 2048` on Qwen4-35B-A3B / `1024` on v1 Qwen3.8, `0` runtime allocations!)
         auto track_priv = [&](size_t sz, size_t* acc) -> id<MTLBuffer> {
             *acc += sz;
             return sqf_alloc_private_aligned(dev, sz);
         };
         size_t ws = rollback_bytes;
 
-        eng->b_hc          = track_priv(static_cast<size_t>(kMaxPrefillChunk) * hc_dim * sizeof(float), &ws);
-        eng->b_mtp_hc      = track_priv(static_cast<size_t>(kMaxPrefillChunk) * hc_dim * sizeof(float), &ws);
-        eng->b_hc_norm_f32 = track_priv(static_cast<size_t>(kMaxPrefillChunk) * hc_dim * sizeof(float), &ws);
-        eng->b_hc_norm_f16 = track_priv(static_cast<size_t>(kMaxPrefillChunk) * hc_dim * sizeof(uint16_t), &ws);
-        eng->b_hc_down_f32 = track_priv(static_cast<size_t>(kMaxPrefillChunk) * R * sizeof(float), &ws);
-        /* `+ 128`: the Q8 up-blend NAX kernel walks `R` in 128-column static slices (`kt_cnt = ceil(R / 128)`), so for
-         * `R % 128 != 0` (stock `R = 320`) the last tile of the last row reads up to 127 halves past `[chunk, R]`.
-         * Those columns meet zero weights; the zero-filled tail keeps the read inside this buffer. */
-        eng->b_hc_u_f16    = track_priv((static_cast<size_t>(kMaxPrefillChunk) * R + 128ULL) * sizeof(uint16_t), &ws);
-        eng->b_hc_up_f32   = track_priv(static_cast<size_t>(kMaxPrefillChunk) * hc_dim * sizeof(float), &ws);
-        eng->b_hc_inj_f32  = track_priv(static_cast<size_t>(kMaxPrefillChunk) * H * sizeof(float), &ws);
-        eng->b_x_in_f16    = track_priv(static_cast<size_t>(kMaxPrefillChunk) * D * sizeof(uint16_t), &ws);
-        eng->b_x_in_f32    = track_priv(static_cast<size_t>(kMaxPrefillChunk) * D * sizeof(float), &ws);
-        eng->b_block_y_f32 = track_priv(static_cast<size_t>(kMaxPrefillChunk) * D * sizeof(float), &ws);
-        eng->b_ple_emb_f16 = track_priv(static_cast<size_t>(kMaxPrefillChunk) * ple_dim * sizeof(uint16_t), &ws);
-        eng->b_ple_gvn_f32 = track_priv(static_cast<size_t>(kMaxPrefillChunk) * hc_dim * sizeof(float), &ws);
+        eng->b_hc          = track_priv(static_cast<size_t>(P) * hc_dim * sizeof(float), &ws);
+        eng->b_mtp_hc      = track_priv(static_cast<size_t>(P) * hc_dim * sizeof(float), &ws);
+        eng->b_hc_norm_f32 = track_priv(static_cast<size_t>(P) * hc_dim * sizeof(float), &ws);
+        eng->b_hc_norm_f16 = track_priv(static_cast<size_t>(P) * hc_dim * sizeof(uint16_t), &ws);
+        eng->b_hc_down_f32 = track_priv(static_cast<size_t>(P) * R * sizeof(float), &ws);
+        eng->b_hc_u_f16    = track_priv((static_cast<size_t>(P) * R + 128ULL) * sizeof(uint16_t), &ws);
+        eng->b_hc_up_f32   = track_priv(static_cast<size_t>(P) * hc_dim * sizeof(float), &ws);
+        eng->b_hc_inj_f32  = track_priv(static_cast<size_t>(P) * H * sizeof(float), &ws);
+        eng->b_x_in_f16    = track_priv(static_cast<size_t>(P) * D * sizeof(uint16_t), &ws);
+        eng->b_x_in_f32    = track_priv(static_cast<size_t>(P) * D * sizeof(float), &ws);
+        eng->b_block_y_f32 = track_priv(static_cast<size_t>(P) * D * sizeof(float), &ws);
+        eng->b_ple_emb_f16 = track_priv(static_cast<size_t>(P) * ple_dim * sizeof(uint16_t), &ws);
+        eng->b_ple_gvn_f32 = track_priv(static_cast<size_t>(P) * hc_dim * sizeof(float), &ws);
 
-        eng->b_qkv         = track_priv(static_cast<size_t>(kMaxPrefillChunk) * std::max(conv_dim, q_out) * sizeof(uint16_t), &ws);
-        eng->b_qkv_conv    = track_priv(static_cast<size_t>(kMaxPrefillChunk) * conv_dim * sizeof(uint16_t), &ws);
-        eng->b_z           = track_priv(static_cast<size_t>(kMaxPrefillChunk) * v_dim * sizeof(uint16_t), &ws);
-        eng->b_a           = track_priv(static_cast<size_t>(kMaxPrefillChunk) * n_v * sizeof(float), &ws);
-        eng->b_b           = track_priv(static_cast<size_t>(kMaxPrefillChunk) * n_v * sizeof(float), &ws);
-        eng->b_dn_qk_hat   = track_priv(static_cast<size_t>(kMaxPrefillChunk) * 2ULL * k_dim * sizeof(float), &ws);
-        eng->b_dn_gates    = track_priv(static_cast<size_t>(kMaxPrefillChunk) * 2ULL * n_v * sizeof(float), &ws);
-        eng->b_dn_raw_out  = track_priv(static_cast<size_t>(kMaxPrefillChunk) * v_dim * sizeof(float), &ws);
-        eng->b_k_raw       = track_priv(static_cast<size_t>(kMaxPrefillChunk) * kv_out * sizeof(uint16_t), &ws);
-        eng->b_v_raw       = track_priv(static_cast<size_t>(kMaxPrefillChunk) * kv_out * sizeof(uint16_t), &ws);
-        eng->b_q_rope      = track_priv(static_cast<size_t>(n_q) * kMaxPrefillChunk * head_dim * sizeof(uint16_t), &ws);
-        eng->b_attn_out    = track_priv(static_cast<size_t>(kMaxPrefillChunk) * std::max(v_dim, o_in) * sizeof(uint16_t), &ws);
-        eng->b_idx_qk_f32       = track_priv(static_cast<size_t>(kMaxPrefillChunk) * idx_out * sizeof(float), &ws);
-        eng->b_idx_q_rot        = track_priv(static_cast<size_t>(kMaxPrefillChunk) * idx_nh * idx_hd * sizeof(float), &ws);
+        eng->b_qkv         = track_priv(static_cast<size_t>(P) * std::max(conv_dim, q_out) * sizeof(uint16_t), &ws);
+        eng->b_qkv_conv    = track_priv(static_cast<size_t>(P) * conv_dim * sizeof(uint16_t), &ws);
+        eng->b_z           = track_priv(static_cast<size_t>(P) * v_dim * sizeof(uint16_t), &ws);
+        eng->b_a           = track_priv(static_cast<size_t>(P) * n_v * sizeof(float), &ws);
+        eng->b_b           = track_priv(static_cast<size_t>(P) * n_v * sizeof(float), &ws);
+        eng->b_dn_qk_hat   = track_priv(static_cast<size_t>(P) * 2ULL * k_dim * sizeof(float), &ws);
+        eng->b_dn_gates    = track_priv(static_cast<size_t>(P) * 2ULL * n_v * sizeof(float), &ws);
+        eng->b_dn_raw_out  = track_priv(static_cast<size_t>(P) * v_dim * sizeof(float), &ws);
+        eng->b_k_raw       = track_priv(static_cast<size_t>(P) * kv_out * sizeof(uint16_t), &ws);
+        eng->b_v_raw       = track_priv(static_cast<size_t>(P) * kv_out * sizeof(uint16_t), &ws);
+        eng->b_q_rope      = track_priv(static_cast<size_t>(n_q) * P * head_dim * sizeof(uint16_t), &ws);
+        eng->b_attn_out    = track_priv(static_cast<size_t>(P) * std::max(v_dim, o_in) * sizeof(uint16_t), &ws);
+        eng->b_idx_qk_f32       = track_priv(static_cast<size_t>(P) * idx_out * sizeof(float), &ws);
+        eng->b_idx_q_rot        = track_priv(static_cast<size_t>(P) * idx_nh * idx_hd * sizeof(float), &ws);
+        eng->b_idx_raw_k_chunk  = track_priv(static_cast<size_t>(P) * idx_hd * sizeof(uint16_t), &ws);
         eng->b_idx_blk_branch_b = track_priv(4096U, &ws);
-        // Shared (UMA host-visible) so the Step 4 paged-KV exact selected-block check can read top-512 + scores
-        eng->b_idx_scores  = sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(kMaxPrefillChunk) * eng->max_blocks_alloc * sizeof(float));
-        eng->b_idx_sel_blocks = sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(kMaxPrefillChunk) * blk_topk * sizeof(uint32_t));
-        ws += static_cast<size_t>(kMaxPrefillChunk) * (eng->max_blocks_alloc * sizeof(float) + blk_topk * sizeof(uint32_t));
+        eng->b_idx_blk_branch_b_sc = track_priv(256U, &ws);
+        // Sub-batched `b_idx_scores` capped at <= 128 MiB even at 1M context!
+        const size_t idx_scores_sz = static_cast<size_t>(eng->idx_score_max_rows) * eng->max_blocks_alloc * sizeof(float);
+        const size_t idx_sel_sz    = static_cast<size_t>(P) * blk_topk * sizeof(uint32_t);
+        eng->b_idx_scores     = sqf_alloc_shared_prefaulted(dev, idx_scores_sz);
+        eng->b_idx_sel_blocks = sqf_alloc_shared_prefaulted(dev, idx_sel_sz);
+        ws += idx_scores_sz + idx_sel_sz;
+
+        // P1 Bug Fix (#333): generalize GQA guard `(n_q % n_kv) == 0 && (n_q / n_kv) >= 1` -> eliminates 128x `b_part_o` bloat!
         const bool has_sparse_nax_shape =
-            eng->has_nax && (head_dim == 256U) && (n_kv > 0U) && (n_q == 12U * n_kv) && (comp_rat == 4U);
-        const uint32_t part_rows = has_sparse_nax_shape ? kMaxSpecBatch : kMaxPrefillChunk;
+            eng->has_nax && (head_dim == 256U) && (n_kv > 0U) &&
+            ((n_q % n_kv) == 0U) && ((n_q / n_kv) >= 1U) && (comp_rat == 4U);
+        const uint32_t part_rows = has_sparse_nax_shape ? kMaxSwarmBatch : P;
         eng->b_part_m      = track_priv(static_cast<size_t>(part_rows) * kMaxDecodeSplits * n_q * sizeof(float), &ws);
         eng->b_part_l      = track_priv(static_cast<size_t>(part_rows) * kMaxDecodeSplits * n_q * sizeof(float), &ws);
         eng->b_part_o      = track_priv(static_cast<size_t>(part_rows) * kMaxDecodeSplits * n_q * head_dim * sizeof(float), &ws);
 
-        eng->b_router_logits    = track_priv(static_cast<size_t>(kMaxPrefillChunk) * E * sizeof(float), &ws);
-        eng->b_topk_idx         = track_priv(static_cast<size_t>(kMaxPrefillChunk) * top_k * sizeof(uint32_t), &ws);
-        eng->b_topk_w           = track_priv(static_cast<size_t>(kMaxPrefillChunk) * top_k * sizeof(float), &ws);
-        eng->b_moe_mid_f16      = track_priv((static_cast<size_t>(kMaxPrefillChunk) * top_k + 128ULL) * moe_dff * sizeof(uint16_t), &ws);
+        eng->b_router_logits    = track_priv(static_cast<size_t>(P) * E * sizeof(float), &ws);
+        eng->b_topk_idx         = track_priv(static_cast<size_t>(P) * top_k * sizeof(uint32_t), &ws);
+        eng->b_topk_w           = track_priv(static_cast<size_t>(P) * top_k * sizeof(float), &ws);
+        eng->b_moe_mid_f16      = track_priv((static_cast<size_t>(P) * top_k + 128ULL) * moe_dff * sizeof(uint16_t), &ws);
         const size_t moe_dn_sz  = std::max<size_t>(
-            static_cast<size_t>(kMaxPrefillChunk) * top_k * D * sizeof(float),
-            (static_cast<size_t>(kMaxPrefillChunk) * top_k + 128ULL) * D * sizeof(uint16_t));
+            static_cast<size_t>(P) * top_k * D * sizeof(float),
+            (static_cast<size_t>(P) * top_k + 128ULL) * D * sizeof(uint16_t));
         eng->b_moe_down_part    = track_priv(moe_dn_sz, &ws);
-        eng->b_moe_sorted_pairs = track_priv(static_cast<size_t>(kMaxPrefillChunk) * top_k * sizeof(uint32_t), &ws);
-        const size_t moe_tiles_cap = std::max<size_t>(2048ULL, static_cast<size_t>(kMaxPrefillChunk) * top_k + E);
+        eng->b_moe_sorted_pairs = track_priv(static_cast<size_t>(P) * top_k * sizeof(uint32_t), &ws);
+        const size_t moe_tiles_cap = std::max<size_t>(
+            static_cast<size_t>(4U * kNvfp4BinStride),
+            static_cast<size_t>(P) * top_k + E);
         eng->b_moe_work_tiles   = track_priv(moe_tiles_cap * 16ULL, &ws);
         eng->b_moe_num_tiles    = track_priv(64U, &ws);
         eng->b_moe_indirect_args= track_priv(256U, &ws);
-        eng->ple_all_rows.resize(static_cast<size_t>(kMaxPrefillChunk) * STRATA_QWEN_FLASH_MAX_NGRAM_HEADS, 0ULL);
-        eng->b_shared_gate_f32  = track_priv(static_cast<size_t>(kMaxPrefillChunk) * sh_dff * sizeof(float), &ws);
-        eng->b_shared_up_f32    = track_priv(static_cast<size_t>(kMaxPrefillChunk) * sh_dff * sizeof(float), &ws);
-        eng->b_shared_mid_f16   = track_priv(static_cast<size_t>(kMaxPrefillChunk) * sh_dff * sizeof(uint16_t), &ws);
-        eng->b_shared_out_f32   = track_priv(static_cast<size_t>(kMaxPrefillChunk) * D * sizeof(float), &ws);
-        eng->b_shared_scalar    = track_priv(static_cast<size_t>(kMaxPrefillChunk) * sizeof(float), &ws);
+        eng->ple_all_rows.resize(static_cast<size_t>(P) * STRATA_QWEN_FLASH_MAX_NGRAM_HEADS, 0ULL);
+        eng->b_shared_gate_f32  = track_priv(static_cast<size_t>(P) * sh_dff * sizeof(float), &ws);
+        eng->b_shared_up_f32    = track_priv(static_cast<size_t>(P) * sh_dff * sizeof(float), &ws);
+        eng->b_shared_mid_f16   = track_priv(static_cast<size_t>(P) * sh_dff * sizeof(uint16_t), &ws);
+        eng->b_shared_out_f32   = track_priv(static_cast<size_t>(P) * D * sizeof(float), &ws);
+        eng->b_shared_scalar    = track_priv(static_cast<size_t>(P) * sizeof(float), &ws);
         eng->b_sample_stage_v   = track_priv(static_cast<size_t>(kMaxSpecBatch) * 64ULL * 64ULL * sizeof(float), &ws);
         eng->b_sample_stage_i   = track_priv(static_cast<size_t>(kMaxSpecBatch) * 64ULL * 64ULL * sizeof(uint32_t), &ws);
         eng->b_sample_stage_lse = track_priv(static_cast<size_t>(kMaxSpecBatch) * 64ULL * sizeof(float), &ws);
 
-        // 32K SLC-Pinned FR-Spec Draft `lm_head` (`45.0 MiB < 48 MiB` M5 Max SLC!)
+        // 1-Pass INT8 Prefill & NVFP4 INT8 `fq128` MoE Scratch
+        {
+            const uint32_t max_k_i8   = std::max<uint32_t>(std::max<uint32_t>(D, hc_dim), std::max<uint32_t>(v_dim, o_in));
+            const uint32_t max_k64    = (max_k_i8 + 63U) / 64U;
+            const uint32_t max_k64_a  = (max_k64 + 63U) & ~63U;
+            const size_t   pairs_pad  = static_cast<size_t>(P) * top_k + 128ULL;
+            eng->b_x_i8       = track_priv(static_cast<size_t>(P) * max_k_i8, &ws);
+            eng->b_x_sc       = track_priv(static_cast<size_t>(P) * max_k64 * sizeof(float), &ws);
+            eng->b_x_sum_f16  = track_priv(static_cast<size_t>(P) * max_k64_a * sizeof(uint16_t), &ws);
+            eng->b_moe_x_sc   = track_priv(pairs_pad * std::max<size_t>(1U, D / 64U) * sizeof(float), &ws);
+            eng->b_moe_mid_i8 = track_priv(pairs_pad * moe_dff, &ws);
+            eng->b_moe_mid_sc = track_priv(pairs_pad * std::max<size_t>(1U, moe_dff / 64U) * sizeof(float), &ws);
+        }
+
+        // 2-Stage Bitplane Exact Q8_0 LM Head Buffers (allocated iff `lm_head` is `Q8_0`)
+        const bool can_alloc_bp = lm_is_q8 && ((D % 256U) == 0U);
+        // `H256 + 4D-SignSym` 3.00-bpw index (NAX hardware) supersedes the 4.00-bpw HI4 plane (-63 MiB UMA);
+        // `STRATA_H256_HEAD=0` restores the legacy HI4 bitplane head for A/B.
+        const char* env_h256  = std::getenv("STRATA_H256_HEAD");
+        const bool  want_h256 = can_alloc_bp && eng->has_nax && (D <= 4096U) &&
+                                !(env_h256 != nullptr && std::atoi(env_h256) == 0);
+        if (can_alloc_bp) {
+            if (want_h256) {
+                const size_t v_pad32 = (static_cast<size_t>(V) + 31U) & ~static_cast<size_t>(31U);
+                eng->b_h256_pack   = track_priv((v_pad32 / 32U) * (D / 64U) * 48ULL * 16ULL, &ws);
+                eng->b_h256_rowsc  = track_priv(v_pad32 * sizeof(uint16_t), &ws);
+                eng->b_h256_rnorm4 = track_priv(v_pad32 * 4ULL * sizeof(uint16_t), &ws);
+                eng->b_h256_wbar   = track_priv(static_cast<size_t>(D) * sizeof(float), &ws);
+                eng->b_h256_wbq    = track_priv(8ULL * sizeof(float), &ws);
+                eng->b_h256_xh     = track_priv(2ULL * 8ULL * D * sizeof(uint16_t), &ws);
+            } else {
+                eng->b_bp_hi4      = track_priv(static_cast<size_t>(V) * (D / 2U), &ws);
+                eng->b_bp_rnorm4   = track_priv(static_cast<size_t>(V) * 4ULL * sizeof(uint16_t), &ws);
+            }
+            eng->b_bp_xprep       = track_priv(256U, &ws);
+            eng->b_bp_ub          = track_priv(static_cast<size_t>(V) * sizeof(float), &ws);
+            eng->b_bp_stage_v     = track_priv(512ULL * 64ULL * sizeof(float), &ws);
+            eng->b_bp_stage_i     = track_priv(512ULL * 64ULL * sizeof(uint32_t), &ws);
+            eng->b_bp_cand_ids    = track_priv(static_cast<size_t>(V) * sizeof(uint32_t), &ws);
+            eng->b_bp_cand_logits = track_priv(static_cast<size_t>(V) * sizeof(float), &ws);
+            eng->b_bp_meta        = sqf_alloc_shared_prefaulted(dev, 256U);
+            ws += 256U;
+            // 2 independent scratch sets (set 0 = target verify, set 1 = DFlash2 draft) so in-flight CBs never alias
+            eng->b_uh_xprep       = track_priv(2ULL * kSqfUhXprepSetBytes, &ws);
+            eng->b_uh_stage_v     = track_priv(2ULL * kSqfUhStageSetBytes, &ws);
+            eng->b_uh_stage_i     = track_priv(2ULL * kSqfUhStageSetBytes, &ws);
+            eng->b_uh_cand_ids    = track_priv(2ULL * kSqfUhCandSetBytes, &ws);
+            eng->b_uh_meta        = sqf_alloc_shared_prefaulted(dev, 2ULL * sizeof(SqfUhMetaHost));
+            ws += 2ULL * sizeof(SqfUhMetaHost);
+            if (!eng->b_uh_xprep || !eng->b_uh_stage_v || !eng->b_uh_stage_i || !eng->b_uh_cand_ids || !eng->b_uh_meta) {
+                eng->uh_target_enabled = false;
+            }
+        } else {
+            eng->uh_target_enabled = false;
+        }
+
+        // 32K SLC-Pinned FR-Spec Draft `lm_head` (`37.75 MiB` Qwen4 / `45.0 MiB` Qwen3.8 < `48 MiB` M5 Max SLC!)
         const bool build_frspec = (eng->cfg.has_mtp != 0U) && (eng->hdr1.mtp.enabled != 0U) &&
                                   (V > kFrSpecShortlistSize) && ((eng->hdr1.lm_head.cols % 64U) == 0U);
         if (build_frspec) {
@@ -5655,12 +12424,19 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
             const uint64_t w_b     = sqf_align_up_u64(static_cast<uint64_t>(kFrSpecShortlistSize) * (sl_cols / 2U), 4096ULL);
             const uint64_t s_b     = sqf_align_up_u64(static_cast<uint64_t>(kFrSpecShortlistSize) * (sl_cols / 64U) * sizeof(uint16_t), 4096ULL);
             const uint64_t tot_b   = w_b + 2ULL * s_b;
-            eng->b_frspec_lm_head  = track_priv(static_cast<size_t>(tot_b), &ws);
+            // Use shared buffer when `lm_head` is `Q8_0` so CPU `Q8_0 -> Q4_A` repack & patching has 0 extra staging!
+            eng->b_frspec_lm_head  = lm_is_q8
+                ? sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(tot_b))
+                : track_priv(static_cast<size_t>(tot_b), &ws);
+            if (lm_is_q8) ws += static_cast<size_t>(tot_b);
             eng->b_frspec_ids      = sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(kFrSpecShortlistSize) * sizeof(uint32_t));
             eng->b_frspec_full_to_short = sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(V) * sizeof(uint32_t));
             eng->frspec_lm_head_desc.weight_off   = 0ULL;
             eng->frspec_lm_head_desc.scales_off   = w_b;
             eng->frspec_lm_head_desc.biases_off   = w_b + s_b;
+            eng->frspec_lm_head_desc.weight_bytes = w_b;
+            eng->frspec_lm_head_desc.scales_bytes = s_b;
+            eng->frspec_lm_head_desc.biases_bytes = s_b;
             eng->frspec_lm_head_desc.rows_logical = kFrSpecShortlistSize;
             eng->frspec_lm_head_desc.rows_padded  = kFrSpecShortlistSize;
             eng->frspec_lm_head_desc.cols         = sl_cols;
@@ -5673,20 +12449,16 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
                 for (uint32_t i = 0U; i < V; ++i) f2s[i] = 0xFFFFFFFFU;
                 const uint32_t tail_s = (V > kMtpShortlistTailStart) ? kMtpShortlistTailStart : V;
                 const uint32_t n_tail = (V > tail_s) ? std::min<uint32_t>(V - tail_s, kFrSpecStaticRows / 4U) : 0U;
-                const uint32_t n_static_head = kFrSpecStaticRows - n_tail; // 31,468 immutable top-BPE rows
-                // Immutable static head [0 .. n_static_head - 1]
+                const uint32_t n_static_head = kFrSpecStaticRows - n_tail;
                 for (uint32_t i = 0U; i < n_static_head; ++i) {
                     ids[i] = i;
                     f2s[i] = i;
                 }
-                // Immutable special tail [n_static_head .. kFrSpecStaticRows - 1] (NEVER evicted!)
                 for (uint32_t i = 0U; i < n_tail; ++i) {
                     const uint32_t tid = tail_s + i;
                     ids[n_static_head + i] = tid;
                     f2s[tid]               = n_static_head + i;
                 }
-                // Dynamic context-token ring [kFrSpecStaticRows .. kFrSpecShortlistSize - 1] (1,024 slots):
-                // seeded initially with the next 1,024 BPE frequency tokens so all 32,768 rows start valid & unique!
                 for (uint32_t i = 0U; i < kFrSpecDynSlots; ++i) {
                     const uint32_t tid  = n_static_head + i;
                     const uint32_t slot = kFrSpecStaticRows + i;
@@ -5701,25 +12473,44 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
             eng->b_frspec_ids           = sqf_alloc_shared_prefaulted(dev, 4096U);
             eng->b_frspec_full_to_short = sqf_alloc_shared_prefaulted(dev, 4096U);
         }
-        eng->ple_async_queue    = dispatch_queue_create("strata.sqf.ple_async", DISPATCH_QUEUE_SERIAL);
-        eng->ple_async_group    = dispatch_group_create();
+        eng->ple_async_queue = dispatch_queue_create("strata.sqf.ple_async", DISPATCH_QUEUE_SERIAL);
+        eng->ple_async_group = dispatch_group_create();
 
         const size_t sz_logits = static_cast<size_t>(kMaxSpecBatch) * V * sizeof(float);
-        const size_t sz_ple_sh = static_cast<size_t>(kMaxPrefillChunk) * ple_dim * sizeof(float);
+        const size_t sz_ple_sh = static_cast<size_t>(P) * ple_dim * sizeof(float);
         eng->b_ple_emb_f32      = sqf_alloc_shared_prefaulted(dev, sz_ple_sh);
         eng->b_ple_emb_f32_alt  = sqf_alloc_shared_prefaulted(dev, sz_ple_sh);
         eng->b_inv_freq         = sqf_alloc_shared_prefaulted(dev, 64ULL * sizeof(float));
-        eng->b_token_ids        = sqf_alloc_shared_prefaulted(dev, kMaxPrefillChunk * sizeof(uint32_t));
-        eng->b_mtp_token_ids    = sqf_alloc_shared_prefaulted(dev, kMaxPrefillChunk * sizeof(uint32_t));
+        eng->b_token_ids        = sqf_alloc_shared_prefaulted(dev, std::max<size_t>(4096U, P) * sizeof(uint32_t));
+        eng->b_mtp_token_ids    = sqf_alloc_shared_prefaulted(dev, std::max<size_t>(4096U, P) * sizeof(uint32_t));
         eng->b_logits           = sqf_alloc_shared_prefaulted(dev, sz_logits);
-        eng->b_next_tokens      = sqf_alloc_shared_prefaulted(dev, kMaxSpecBatch * sizeof(uint32_t));
+        eng->b_next_tokens      = sqf_alloc_shared_prefaulted(dev, kMaxSwarmBatch * sizeof(uint32_t));
         eng->b_sample_top_ids   = sqf_alloc_shared_prefaulted(dev, kMaxSpecBatch * 64ULL * sizeof(uint32_t));
         eng->b_sample_top_probs = sqf_alloc_shared_prefaulted(dev, kMaxSpecBatch * 64ULL * sizeof(float));
         eng->b_sample_keep_k    = sqf_alloc_shared_prefaulted(dev, kMaxSpecBatch * sizeof(uint32_t));
-        eng->b_draft_top_ids    = sqf_alloc_shared_prefaulted(dev, kMaxSpecBatch * 64ULL * sizeof(uint32_t));
-        eng->b_draft_top_probs  = sqf_alloc_shared_prefaulted(dev, kMaxSpecBatch * 64ULL * sizeof(float));
-        eng->b_draft_keep_k     = sqf_alloc_shared_prefaulted(dev, kMaxSpecBatch * sizeof(uint32_t));
-        eng->b_draft_pmax       = sqf_alloc_shared_prefaulted(dev, kMaxSpecBatch * sizeof(float));
+        eng->b_draft_top_ids    = sqf_alloc_shared_prefaulted(dev, kMaxSwarmSpecRows * 64ULL * sizeof(uint32_t));
+        eng->b_draft_top_probs  = sqf_alloc_shared_prefaulted(dev, kMaxSwarmSpecRows * 64ULL * sizeof(float));
+        eng->b_draft_keep_k     = sqf_alloc_shared_prefaulted(dev, kMaxSwarmSpecRows * sizeof(uint32_t));
+        eng->b_draft_pmax       = sqf_alloc_shared_prefaulted(dev, kMaxSwarmSpecRows * sizeof(float));
+
+        // Exact BV & Swarm descriptor buffers (tiny, shared UMA)
+        eng->b_ple_prev_tmp         = sqf_alloc_shared_prefaulted(dev, kMaxSwarmBatch * 2ULL * sizeof(uint32_t));
+        eng->b_ple_snap_idx_tmp     = sqf_alloc_shared_prefaulted(dev, kMaxSwarmBatch * sizeof(uint32_t));
+        eng->b_bv_laws              = sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(kMaxSwarmSpecRows) * STRATA_DFLASH2_BV_LAW_WORDS * sizeof(uint32_t));
+        eng->b_bv_full_reqs         = sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(kMaxSwarmSpecRows) * sizeof(SqfBvFullRowReq));
+        eng->b_bv_row_params        = sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(kMaxSwarmSpecRows) * 4ULL * sizeof(float));
+        eng->b_ragged_descs         = sqf_alloc_shared_prefaulted(dev, 4096ULL * sizeof(SqfRaggedTokenDesc));
+        eng->b_qsa_ragged_slots     = sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(full_slots) * kMaxSwarmBatch * sizeof(SqfQsaRaggedSlotHost));
+        eng->b_qsa_ragged_tiles     = sqf_alloc_shared_prefaulted(dev, 2048ULL * sizeof(SqfQsaRaggedTileHost));
+        eng->b_idx_ragged_slots     = sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(full_slots) * kMaxSwarmBatch * sizeof(SqfIdxRaggedSlotHost));
+        eng->b_delta_ragged_slots   = sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(std::max<uint32_t>(1U, num_lin)) * kMaxSwarmBatch * sizeof(SqfDeltaRaggedSlotHost));
+        eng->b_delta_chunk_map      = sqf_alloc_shared_prefaulted(dev, 512ULL * 2ULL * sizeof(uint32_t));
+        eng->b_ple_ragged_slots     = sqf_alloc_shared_prefaulted(dev, kMaxSwarmBatch * sizeof(SqfPleRaggedSlotHost));
+        eng->b_batch_ple_prev       = sqf_alloc_shared_prefaulted(dev, kMaxSwarmBatch * 2ULL * sizeof(uint32_t));
+        eng->b_batch_ple_prev_snaps = sqf_alloc_shared_prefaulted(dev, kMaxSwarmSpecBatch * 8ULL * 2ULL * sizeof(uint32_t));
+        eng->b_batch_next_tokens    = sqf_alloc_shared_prefaulted(dev, kMaxSwarmBatch * sizeof(uint32_t));
+        eng->b_pos_ids_3d           = sqf_alloc_shared_prefaulted(dev, (static_cast<size_t>(kMaxPrefillChunk) + 4U) * 4U * sizeof(uint32_t));
+        eng->b_blk_pos_ids_3d       = sqf_alloc_shared_prefaulted(dev, 2U * (static_cast<size_t>(kMaxPrefillChunk) + 8U) * 4U * sizeof(uint32_t));
 
         eng->b_block_loc_dummy  = sqf_alloc_shared_prefaulted(dev, 4096U);
         eng->b_probe_x          = sqf_alloc_shared_prefaulted(dev, static_cast<size_t>(full_slots) * D * sizeof(uint16_t));
@@ -5731,32 +12522,47 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
         eng->pen_window_start   = 0U;
         eng->pen_window_end     = 0U;
         eng->b_block_loc        = eng->b_block_loc_dummy;
-        eng->kv_stride_tokens   = eng->max_seq_alloc;
-        eng->kv_paged           = false;
+        eng->kv_stride_tokens   = use_mflash ? strata_mflashkv_pool_stride_tokens(eng->mflashkv_pool) : eng->max_seq_alloc;
+        eng->kv_paged           = use_mflash;
 
-        eng->workspace_bytes = ws + sz_logits + 2ULL * sz_ple_sh + 16384ULL;
+        eng->workspace_bytes = ws + sz_logits + 2ULL * sz_ple_sh + 65536ULL;
 
         if (!eng->b_conv_state || !eng->b_rec_state || !eng->b_ple_conv_state ||
             !eng->b_k_cache || !eng->b_v_cache || !eng->b_idx_raw_k || !eng->b_idx_block_k ||
-            !eng->b_mtp_hc_prev || !eng->b_hc || !eng->b_mtp_hc || !eng->b_hc_norm_f32 ||
+            (kv_is_q8 && (!eng->b_k_scales || !eng->b_v_scales || !eng->b_idx_block_k_scales)) ||
+            !eng->b_mtp_hc_prev || !eng->b_ple_prev || !eng->b_ple_prev_snaps ||
+            !eng->b_hc || !eng->b_mtp_hc || !eng->b_hc_norm_f32 ||
             !eng->b_hc_norm_f16 || !eng->b_hc_down_f32 || !eng->b_hc_u_f16 || !eng->b_hc_up_f32 ||
             !eng->b_hc_inj_f32 || !eng->b_x_in_f16 || !eng->b_x_in_f32 || !eng->b_block_y_f32 ||
             !eng->b_ple_emb_f16 || !eng->b_ple_gvn_f32 || !eng->b_qkv || !eng->b_qkv_conv ||
             !eng->b_z || !eng->b_a || !eng->b_b || !eng->b_dn_qk_hat || !eng->b_dn_gates ||
             !eng->b_dn_raw_out || !eng->b_k_raw || !eng->b_v_raw || !eng->b_q_rope ||
-            !eng->b_attn_out || !eng->b_idx_qk_f32 || !eng->b_idx_q_rot || !eng->b_idx_blk_branch_b || !eng->b_idx_scores ||
+            !eng->b_attn_out || !eng->b_idx_qk_f32 || !eng->b_idx_q_rot || !eng->b_idx_raw_k_chunk ||
+            !eng->b_idx_blk_branch_b || !eng->b_idx_blk_branch_b_sc || !eng->b_idx_scores ||
             !eng->b_idx_sel_blocks || !eng->b_part_m || !eng->b_part_l || !eng->b_part_o ||
             !eng->b_router_logits || !eng->b_topk_idx || !eng->b_topk_w || !eng->b_moe_mid_f16 ||
             !eng->b_moe_down_part || !eng->b_moe_sorted_pairs || !eng->b_moe_work_tiles ||
             !eng->b_moe_num_tiles || !eng->b_moe_indirect_args || !eng->b_shared_gate_f32 || !eng->b_shared_up_f32 ||
             !eng->b_shared_mid_f16 || !eng->b_shared_out_f32 || !eng->b_shared_scalar ||
             !eng->b_sample_stage_v || !eng->b_sample_stage_i || !eng->b_sample_stage_lse ||
+            !eng->b_x_i8 || !eng->b_x_sc || !eng->b_x_sum_f16 || !eng->b_moe_x_sc || !eng->b_moe_mid_i8 || !eng->b_moe_mid_sc ||
+            (can_alloc_bp && (!((eng->b_bp_hi4 && eng->b_bp_rnorm4) ||
+                                (eng->b_h256_pack && eng->b_h256_rowsc && eng->b_h256_rnorm4 &&
+                                 eng->b_h256_wbar && eng->b_h256_wbq && eng->b_h256_xh)) ||
+                              !eng->b_bp_xprep || !eng->b_bp_ub ||
+                              !eng->b_bp_stage_v || !eng->b_bp_stage_i || !eng->b_bp_cand_ids ||
+                              !eng->b_bp_cand_logits || !eng->b_bp_meta)) ||
             !eng->b_frspec_ids || !eng->b_frspec_full_to_short || (build_frspec && !eng->b_frspec_lm_head) ||
             !eng->b_ple_emb_f32 || !eng->b_ple_emb_f32_alt || !eng->b_inv_freq || !eng->b_token_ids || !eng->b_mtp_token_ids ||
             !eng->b_logits || !eng->b_next_tokens || !eng->b_sample_top_ids ||
             !eng->b_sample_top_probs || !eng->b_sample_keep_k || !eng->b_draft_top_ids ||
-            !eng->b_draft_top_probs || !eng->b_draft_keep_k || !eng->b_draft_pmax || !eng->b_block_loc_dummy || !eng->b_probe_x ||
-            !eng->b_pen_ids || !eng->b_pen_counts ||
+            !eng->b_draft_top_probs || !eng->b_draft_keep_k || !eng->b_draft_pmax ||
+            !eng->b_ple_prev_tmp || !eng->b_ple_snap_idx_tmp || !eng->b_bv_laws || !eng->b_bv_full_reqs ||
+            !eng->b_bv_row_params || !eng->b_ragged_descs || !eng->b_qsa_ragged_slots || !eng->b_qsa_ragged_tiles ||
+            !eng->b_idx_ragged_slots || !eng->b_delta_ragged_slots || !eng->b_delta_chunk_map || !eng->b_ple_ragged_slots ||
+            !eng->b_batch_ple_prev || !eng->b_batch_ple_prev_snaps || !eng->b_batch_next_tokens ||
+            !eng->b_pos_ids_3d || !eng->b_blk_pos_ids_3d ||
+            !eng->b_block_loc_dummy || !eng->b_probe_x || !eng->b_pen_ids || !eng->b_pen_counts ||
             (eng->cfg.has_mtp && !snap_slots_ok)) {
             std::fprintf(stderr, "[strata_qwen_flash_gpu] Failed to allocate GPU state or workspace buffers\n");
             dispatch_group_wait(compile_grp, DISPATCH_TIME_FOREVER);
@@ -5775,12 +12581,11 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
             }
         }
 
-        // 5. Wire ALL Weight, KV/Indexer & Workspace Allocations into `MTLResidencySet`.
-        //    Each swappable `{b_conv_state, b_rec_state, b_ple_conv_state}` triple carries its own paired
-        //    `MTLResidencySet` (`rec_rset` / `ring_rec_rsets[s]`) so O(1) pointer swaps work safely across ALL slots!
+        // 5. Wire ALL Weight, UMA PLE, KV/Indexer & Workspace Allocations into `MTLResidencySet`
         NSMutableArray<id<MTLBuffer>>* all_bufs = [NSMutableArray arrayWithObjects:
             eng->b_part0, eng->b_part1,
             eng->b_k_cache, eng->b_v_cache, eng->b_idx_raw_k, eng->b_idx_block_k, eng->b_mtp_hc_prev,
+            eng->b_ple_prev, eng->b_ple_prev_snaps,
             eng->b_hc, eng->b_mtp_hc, eng->b_hc_norm_f32, eng->b_hc_norm_f16,
             eng->b_hc_down_f32, eng->b_hc_u_f16, eng->b_hc_up_f32, eng->b_hc_inj_f32,
             eng->b_x_in_f16, eng->b_x_in_f32, eng->b_block_y_f32,
@@ -5788,7 +12593,8 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
             eng->b_qkv, eng->b_qkv_conv, eng->b_z, eng->b_a, eng->b_b,
             eng->b_dn_qk_hat, eng->b_dn_gates, eng->b_dn_raw_out,
             eng->b_k_raw, eng->b_v_raw, eng->b_q_rope, eng->b_attn_out,
-            eng->b_idx_qk_f32, eng->b_idx_q_rot, eng->b_idx_blk_branch_b, eng->b_idx_scores, eng->b_idx_sel_blocks,
+            eng->b_idx_qk_f32, eng->b_idx_q_rot, eng->b_idx_raw_k_chunk,
+            eng->b_idx_blk_branch_b, eng->b_idx_blk_branch_b_sc, eng->b_idx_scores, eng->b_idx_sel_blocks,
             eng->b_part_m, eng->b_part_l, eng->b_part_o,
             eng->b_router_logits, eng->b_topk_idx, eng->b_topk_w,
             eng->b_moe_mid_f16, eng->b_moe_down_part, eng->b_moe_sorted_pairs,
@@ -5796,31 +12602,106 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
             eng->b_shared_gate_f32, eng->b_shared_up_f32, eng->b_shared_mid_f16,
             eng->b_shared_out_f32, eng->b_shared_scalar,
             eng->b_sample_stage_v, eng->b_sample_stage_i, eng->b_sample_stage_lse,
+            eng->b_x_i8, eng->b_x_sc, eng->b_x_sum_f16, eng->b_moe_x_sc, eng->b_moe_mid_i8, eng->b_moe_mid_sc,
             eng->b_frspec_ids, eng->b_frspec_full_to_short,
             eng->b_ple_emb_f32, eng->b_ple_emb_f32_alt, eng->b_inv_freq, eng->b_token_ids, eng->b_mtp_token_ids,
             eng->b_logits, eng->b_next_tokens, eng->b_sample_top_ids,
             eng->b_sample_top_probs, eng->b_sample_keep_k,
             eng->b_draft_top_ids, eng->b_draft_top_probs, eng->b_draft_keep_k, eng->b_draft_pmax,
+            eng->b_ple_prev_tmp, eng->b_ple_snap_idx_tmp, eng->b_bv_laws, eng->b_bv_full_reqs, eng->b_bv_row_params,
+            eng->b_ragged_descs, eng->b_qsa_ragged_slots, eng->b_qsa_ragged_tiles,
+            eng->b_idx_ragged_slots, eng->b_delta_ragged_slots, eng->b_delta_chunk_map, eng->b_ple_ragged_slots,
+            eng->b_batch_ple_prev, eng->b_batch_ple_prev_snaps, eng->b_batch_next_tokens,
+            eng->b_pos_ids_3d, eng->b_blk_pos_ids_3d,
             eng->b_block_loc_dummy, eng->b_probe_x, eng->b_pen_ids, eng->b_pen_counts,
             nil];
-        if (eng->b_frspec_lm_head) [all_bufs addObject:eng->b_frspec_lm_head];
+        if (eng->b_frspec_lm_head)       [all_bufs addObject:eng->b_frspec_lm_head];
+        if (eng->b_ple_table)            [all_bufs addObject:eng->b_ple_table];
+        if (eng->b_ple_meta)             [all_bufs addObject:eng->b_ple_meta];
+        if (eng->b_k_scales)             [all_bufs addObject:eng->b_k_scales];
+        if (eng->b_v_scales)             [all_bufs addObject:eng->b_v_scales];
+        if (eng->b_idx_block_k_scales)   [all_bufs addObject:eng->b_idx_block_k_scales];
+        if (eng->b_rec_snaps_contig)     [all_bufs addObject:eng->b_rec_snaps_contig];
+        if (eng->b_bp_hi4)               [all_bufs addObject:eng->b_bp_hi4];
+        if (eng->b_bp_rnorm4)            [all_bufs addObject:eng->b_bp_rnorm4];
+        if (eng->b_bp_xprep)             [all_bufs addObject:eng->b_bp_xprep];
+        if (eng->b_bp_ub)                [all_bufs addObject:eng->b_bp_ub];
+        if (eng->b_bp_stage_v)           [all_bufs addObject:eng->b_bp_stage_v];
+        if (eng->b_bp_stage_i)           [all_bufs addObject:eng->b_bp_stage_i];
+        if (eng->b_bp_cand_ids)          [all_bufs addObject:eng->b_bp_cand_ids];
+        if (eng->b_bp_cand_logits)       [all_bufs addObject:eng->b_bp_cand_logits];
+        if (eng->b_bp_meta)              [all_bufs addObject:eng->b_bp_meta];
+        if (eng->b_uh_xprep)             [all_bufs addObject:eng->b_uh_xprep];
+        if (eng->b_uh_stage_v)           [all_bufs addObject:eng->b_uh_stage_v];
+        if (eng->b_uh_stage_i)           [all_bufs addObject:eng->b_uh_stage_i];
+        if (eng->b_uh_cand_ids)          [all_bufs addObject:eng->b_uh_cand_ids];
+        if (eng->b_uh_meta)              [all_bufs addObject:eng->b_uh_meta];
+        if (eng->b_h256_pack)            [all_bufs addObject:eng->b_h256_pack];
+        if (eng->b_h256_rowsc)           [all_bufs addObject:eng->b_h256_rowsc];
+        if (eng->b_h256_rnorm4)          [all_bufs addObject:eng->b_h256_rnorm4];
+        if (eng->b_h256_wbar)            [all_bufs addObject:eng->b_h256_wbar];
+        if (eng->b_h256_wbq)             [all_bufs addObject:eng->b_h256_wbq];
+        if (eng->b_h256_xh)              [all_bufs addObject:eng->b_h256_xh];
 
+        if (eng->mtl4_enabled) {
+            eng->b_mtl4_bump = sqf_alloc_shared_prefaulted(dev, 4ULL * 512ULL * 1024ULL);
+            if (eng->b_mtl4_bump) [all_bufs addObject:eng->b_mtl4_bump];
+        }
         eng->residency_set = sqf_create_residency_set(dev, eng->queue, all_bufs);
-        id<MTLResidencySet> def_rec_rset = sqf_create_residency_set(dev, eng->queue, @[
-            eng->b_conv_state, eng->b_rec_state, eng->b_ple_conv_state
-        ]);
+        // Single shared `slots_residency_set` holds default slot rec/conv/ple_conv + ring snap slots + ALL dynamic slots!
+        // Total `MTLResidencySet`s on `eng->queue` stays == 2 even at `--max-batch 64` (Metal hard limit is 32!).
+        NSMutableArray<id<MTLBuffer>>* slot_bufs = [NSMutableArray arrayWithObjects:
+            eng->b_conv_state, eng->b_rec_state, eng->b_ple_conv_state, nil];
         for (uint32_t s = 0U; s < kMaxSpecSnapSlots; ++s) {
-            if (eng->b_rec_slots[s] && eng->b_conv_slots[s] && eng->b_ple_conv_slots[s]) {
-                eng->ring_rec_rsets[s] = sqf_create_residency_set(dev, eng->queue, @[
-                    eng->b_conv_slots[s], eng->b_rec_slots[s], eng->b_ple_conv_slots[s]
-                ]);
+            if (eng->b_conv_slots[s])     [slot_bufs addObject:eng->b_conv_slots[s]];
+            if (eng->b_rec_slots[s])      [slot_bufs addObject:eng->b_rec_slots[s]];
+            if (eng->b_ple_conv_slots[s]) [slot_bufs addObject:eng->b_ple_conv_slots[s]];
+        }
+        eng->slots_residency_set = sqf_create_residency_set(dev, eng->queue, slot_bufs, 256U);
+
+        // Native Metal 4 (`MTL4CommandQueue` + `MTL4ArgumentTable` + 4-slot allocator ring)
+        if (eng->mtl4_enabled && eng->residency_set != nil && eng->slots_residency_set != nil && eng->b_mtl4_bump != nil) {
+            if (@available(macOS 26.0, *)) {
+                id<MTL4CommandQueue>     q4 = [dev newMTL4CommandQueue];
+                id<MTL4CommandAllocator> a0 = [dev newCommandAllocator];
+                id<MTL4CommandAllocator> a1 = [dev newCommandAllocator];
+                id<MTL4CommandAllocator> a2 = [dev newCommandAllocator];
+                id<MTL4CommandAllocator> a3 = [dev newCommandAllocator];
+                id<MTL4CommandBuffer>    c0 = [dev newCommandBuffer];
+                id<MTL4CommandBuffer>    c1 = [dev newCommandBuffer];
+                id<MTL4CommandBuffer>    c2 = [dev newCommandBuffer];
+                id<MTL4CommandBuffer>    c3 = [dev newCommandBuffer];
+                MTL4ArgumentTableDescriptor* adesc = [[MTL4ArgumentTableDescriptor alloc] init];
+                adesc.maxBufferBindCount = 32U;
+                adesc.initializeBindings = NO;
+                NSError* aerr = nil;
+                id<MTL4ArgumentTable> arg = [dev newArgumentTableWithDescriptor:adesc error:&aerr];
+                if (q4 && a0 && a1 && a2 && a3 && c0 && c1 && c2 && c3 && arg) {
+                    [q4 addResidencySet:eng->residency_set];
+                    [q4 addResidencySet:eng->slots_residency_set];
+                    SqfMtl4ComputeAdapter* ad = [[SqfMtl4ComputeAdapter alloc] init];
+                    [ad attachArgTable:arg
+                               bumpCpu:reinterpret_cast<uint8_t*>([eng->b_mtl4_bump contents])
+                               bumpGpu:static_cast<uint64_t>([eng->b_mtl4_bump gpuAddress])];
+                    eng->mtl4_queue    = q4;
+                    eng->mtl4_alloc[0] = a0;
+                    eng->mtl4_alloc[1] = a1;
+                    eng->mtl4_alloc[2] = a2;
+                    eng->mtl4_alloc[3] = a3;
+                    eng->mtl4_cb[0]    = c0;
+                    eng->mtl4_cb[1]    = c1;
+                    eng->mtl4_cb[2]    = c2;
+                    eng->mtl4_cb[3]    = c3;
+                    eng->mtl4_arg      = arg;
+                    eng->mtl4_adapter  = ad;
+                    eng->mtl4_ready    = true;
+                }
             }
         }
 
         // 6. Join concurrent shader compilation & zero-init states on GPU
         dispatch_group_wait(compile_grp, DISPATCH_TIME_FOREVER);
         if (!shader_ok) {
-            sqf_detach_residency_set(eng->queue, def_rec_rset);
             strata_qwen_flash_gpu_destroy(eng);
             return nullptr;
         }
@@ -5828,47 +12709,161 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
         // Built-in default context slot wraps the engine-created linear KV / state buffers (Tier 1 binding)
         {
             auto* ds = new StrataQwenFlashContextSlot();
-            ds->eng              = eng;
-            ds->is_default       = true;
-            ds->b_conv_state     = eng->b_conv_state;
-            ds->b_rec_state      = eng->b_rec_state;
-            ds->b_ple_conv_state = eng->b_ple_conv_state;
-            ds->rec_rset         = def_rec_rset;
-            ds->b_k_cache        = eng->b_k_cache;
-            ds->b_v_cache        = eng->b_v_cache;
-            ds->b_idx_raw_k      = eng->b_idx_raw_k;
-            ds->b_idx_block_k    = eng->b_idx_block_k;
-            ds->b_mtp_hc_prev    = eng->b_mtp_hc_prev;
-            ds->b_block_loc      = eng->b_block_loc_dummy;
-            ds->kv_stride_tokens = eng->max_seq_alloc;
-            ds->kv_layer_stride  = eng->kv_layer_stride;
-            ds->n_layers         = full_slots;
-            ds->paged_layers     = full_slots;
-            ds->max_blocks       = eng->max_blocks_alloc;
-            ds->bytes            = eng->conv_state_bytes + eng->rec_state_bytes + eng->ple_state_bytes + eng->kv_cache_bytes_allocated;
-            eng->default_slot    = ds;
-            eng->bound_slot      = ds;
+            ds->eng                   = eng;
+            ds->is_default            = true;
+            ds->kv_dtype              = eng->kv_dtype;
+            ds->b_conv_state          = eng->b_conv_state;
+            ds->b_rec_state           = eng->b_rec_state;
+            ds->b_ple_conv_state      = eng->b_ple_conv_state;
+            ds->b_k_cache             = eng->b_k_cache;
+            ds->b_v_cache             = eng->b_v_cache;
+            ds->b_k_scales            = eng->b_k_scales;
+            ds->b_v_scales            = eng->b_v_scales;
+            ds->b_idx_raw_k           = eng->b_idx_raw_k;
+            ds->b_idx_block_k         = eng->b_idx_block_k;
+            ds->b_idx_block_k_scales  = eng->b_idx_block_k_scales;
+            ds->b_mtp_hc_prev         = eng->b_mtp_hc_prev;
+            ds->b_block_loc           = eng->b_block_loc_dummy;
+            ds->b_ple_prev            = eng->b_ple_prev;
+            ds->b_ple_prev_snaps      = eng->b_ple_prev_snaps;
+            ds->kv_stride_tokens      = eng->kv_stride_tokens;
+            ds->kv_layer_stride       = eng->kv_layer_stride;
+            ds->kv_scale_layer_stride = eng->kv_scale_layer_stride;
+            ds->n_layers              = full_slots;
+            ds->paged_layers          = full_slots;
+            ds->max_blocks            = eng->max_blocks_alloc;
+            ds->mtp_synced            = false;
+            ds->bytes                 = eng->slot_mem_bytes;
+            if (use_mflash) {
+                const size_t loc_bytes = static_cast<size_t>(full_slots) * eng->max_blocks_alloc * sizeof(uint32_t);
+                ds->b_block_loc        = sqf_alloc_shared_prefaulted(dev, loc_bytes);
+                if (!ds->b_block_loc) {
+                    delete ds;
+                    strata_qwen_flash_gpu_destroy(eng);
+                    return nullptr;
+                }
+                ds->mf_slot = strata_mflashkv_slot_attach(
+                    eng->mflashkv_pool, (__bridge void*)ds->b_block_loc, eng->max_blocks_alloc);
+                if (!ds->mf_slot) {
+                    delete ds;
+                    strata_qwen_flash_gpu_destroy(eng);
+                    return nullptr;
+                }
+                ds->paged          = true;
+                ds->mflashkv       = true;
+                ds->mtp_unpaged    = false;
+                ds->pool_tokens    = strata_mflashkv_pool_stride_tokens(eng->mflashkv_pool);
+                ds->pool_blocks    = strata_mflashkv_pool_total_blocks(eng->mflashkv_pool);
+                ds->probe_grp      = dispatch_group_create();
+                ds->scratch_mgroups.resize(2U);
+                ds->scratch_mine.reserve(1024U);
+                ds->scratch_ane_lc.resize(std::max<uint32_t>(1U, eng->cfg.num_full_attn_layers));
+                ds->stats.mode                   = STRATA_COMPACT_PAGED;
+                ds->stats.uma_kv_blocks_capacity = ds->pool_blocks;
+                StrataMFlashKvStats mfs{};
+                strata_mflashkv_pool_get_stats(eng->mflashkv_pool, &mfs);
+                std::snprintf(ds->stats.nvme_swap_path, sizeof(ds->stats.nvme_swap_path), "%s", mfs.swap_path);
+                eng->b_block_loc = ds->b_block_loc;
+                if (@available(macOS 15.0, *)) {
+                    if (eng->slots_residency_set) {
+                        [eng->slots_residency_set addAllocation:ds->b_block_loc];
+                        [eng->slots_residency_set commit];
+                    }
+                }
+                sqf_ane_probe_init(eng);
+            }
+            eng->default_slot         = ds;
+            eng->bound_slot           = ds;
         }
 
-        // Compact the 32K SLC-pinned FR-Spec `lm_head` once on GPU (< 0.5 ms!) before initial reset
-        if (eng->b_frspec_lm_head && eng->frspec_shortlist_size > 0U && eng->pso_pack_frspec_q4) {
-            id<MTLCommandBuffer> cb_pk          = [eng->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc_pk = [cb_pk computeCommandEncoder];
-            SqfPackFrspecParamsHost pp{eng->frspec_shortlist_size, eng->frspec_lm_head_desc.cols, V, 0U};
-            [enc_pk setComputePipelineState:eng->pso_pack_frspec_q4];
-            [enc_pk setBuffer:eng->b_part1 offset:static_cast<NSUInteger>(eng->hdr1.lm_head.weight_off) atIndex:0];
-            [enc_pk setBuffer:eng->b_part1 offset:static_cast<NSUInteger>(eng->hdr1.lm_head.scales_off) atIndex:1];
-            [enc_pk setBuffer:eng->b_part1 offset:static_cast<NSUInteger>(eng->hdr1.lm_head.biases_off) atIndex:2];
-            [enc_pk setBuffer:eng->b_frspec_ids offset:0 atIndex:3];
-            [enc_pk setBuffer:eng->b_frspec_lm_head offset:static_cast<NSUInteger>(eng->frspec_lm_head_desc.weight_off) atIndex:4];
-            [enc_pk setBuffer:eng->b_frspec_lm_head offset:static_cast<NSUInteger>(eng->frspec_lm_head_desc.scales_off) atIndex:5];
-            [enc_pk setBuffer:eng->b_frspec_lm_head offset:static_cast<NSUInteger>(eng->frspec_lm_head_desc.biases_off) atIndex:6];
-            [enc_pk setBytes:&pp length:sizeof(pp) atIndex:7];
-            [enc_pk dispatchThreadgroups:MTLSizeMake(eng->frspec_shortlist_size, 1, 1)
+        // 7. Compact 32K SLC-pinned FR-Spec `lm_head` (`Q8_0 -> Q4_A` parallel CPU for v2, GPU copy for v1 `Q4_A`)
+        if (eng->b_frspec_lm_head && eng->frspec_shortlist_size > 0U) {
+            if (lm_is_q8) {
+                sqf_frspec_pack_q8_to_q4_all(eng);
+            } else if (eng->pso_pack_frspec_q4) {
+                id<MTLCommandBuffer> cb_pk          = [eng->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc_pk = [cb_pk computeCommandEncoder];
+                SqfPackFrspecParamsHost pp{eng->frspec_shortlist_size, eng->frspec_lm_head_desc.cols, V, 0U};
+                [enc_pk setComputePipelineState:eng->pso_pack_frspec_q4];
+                [enc_pk setBuffer:eng->b_part1 offset:static_cast<NSUInteger>(eng->hdr1.lm_head.weight_off) atIndex:0];
+                [enc_pk setBuffer:eng->b_part1 offset:static_cast<NSUInteger>(eng->hdr1.lm_head.scales_off) atIndex:1];
+                [enc_pk setBuffer:eng->b_part1 offset:static_cast<NSUInteger>(eng->hdr1.lm_head.biases_off) atIndex:2];
+                [enc_pk setBuffer:eng->b_frspec_ids offset:0 atIndex:3];
+                [enc_pk setBuffer:eng->b_frspec_lm_head offset:static_cast<NSUInteger>(eng->frspec_lm_head_desc.weight_off) atIndex:4];
+                [enc_pk setBuffer:eng->b_frspec_lm_head offset:static_cast<NSUInteger>(eng->frspec_lm_head_desc.scales_off) atIndex:5];
+                [enc_pk setBuffer:eng->b_frspec_lm_head offset:static_cast<NSUInteger>(eng->frspec_lm_head_desc.biases_off) atIndex:6];
+                [enc_pk setBytes:&pp length:sizeof(pp) atIndex:7];
+                [enc_pk dispatchThreadgroups:MTLSizeMake(eng->frspec_shortlist_size, 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc_pk endEncoding];
+                [cb_pk commit];
+                [cb_pk waitUntilCompleted];
+            }
+        }
+
+        // 8a. One-time GPU build of the `H256 + 4D-SignSym` 3.00-bpw index from the `Q8_0` head
+        if (can_alloc_bp && eng->b_h256_pack && eng->pso_h256_wbar && eng->pso_h256_wbq && eng->pso_h256_build) {
+            SqfUnifiedHeadParams hp{};
+            hp.V = V;
+            hp.D = D;
+            const NSUInteger w_off = static_cast<NSUInteger>(eng->hdr1.lm_head.weight_off);
+            const NSUInteger s_off = static_cast<NSUInteger>(eng->hdr1.lm_head.scales_off);
+            id<MTLCommandBuffer>         cb_h  = [eng->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc_h = [cb_h computeCommandEncoder];
+            [enc_h setComputePipelineState:eng->pso_h256_wbar];
+            [enc_h setBuffer:eng->b_part1 offset:w_off atIndex:0];
+            [enc_h setBuffer:eng->b_part1 offset:s_off atIndex:1];
+            [enc_h setBuffer:eng->b_h256_wbar offset:0 atIndex:2];
+            [enc_h setBytes:&hp length:sizeof(hp) atIndex:3];
+            [enc_h dispatchThreadgroups:MTLSizeMake(D / 64U, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc_h setComputePipelineState:eng->pso_h256_wbq];
+            [enc_h setBuffer:eng->b_h256_wbar offset:0 atIndex:0];
+            [enc_h setBuffer:eng->b_h256_wbq offset:0 atIndex:1];
+            [enc_h setBytes:&hp length:sizeof(hp) atIndex:2];
+            [enc_h dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc_h setComputePipelineState:eng->pso_h256_build];
+            [enc_h setBuffer:eng->b_part1 offset:w_off atIndex:0];
+            [enc_h setBuffer:eng->b_part1 offset:s_off atIndex:1];
+            [enc_h setBuffer:eng->b_h256_wbar offset:0 atIndex:2];
+            [enc_h setBuffer:eng->b_h256_wbq offset:0 atIndex:3];
+            [enc_h setBuffer:eng->b_h256_pack offset:0 atIndex:4];
+            [enc_h setBuffer:eng->b_h256_rowsc offset:0 atIndex:5];
+            [enc_h setBuffer:eng->b_h256_rnorm4 offset:0 atIndex:6];
+            [enc_h setBytes:&hp length:sizeof(hp) atIndex:7];
+            [enc_h dispatchThreadgroups:MTLSizeMake((V + 31U) / 32U, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc_h endEncoding];
+            [cb_h commit];
+            [cb_h waitUntilCompleted];
+            eng->h256_ready = ([cb_h status] == MTLCommandBufferStatusCompleted);
+            if (!eng->h256_ready) {
+                eng->uh_target_enabled = false;
+            }
+        }
+
+        // 8. One-time startup GPU repack of `Q8_0` `lm_head` -> Bitplane Plane 0 (`hi4` + `rnorm4`, ~2 ms!)
+        if (can_alloc_bp && eng->b_bp_hi4 && eng->pso_bp_repack_q8_to_hi4) {
+            SqfBitplaneHeadParams rp{};
+            rp.V = V;
+            rp.D = D;
+            id<MTLCommandBuffer>         cb_bp  = [eng->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc_bp = [cb_bp computeCommandEncoder];
+            [enc_bp setComputePipelineState:eng->pso_bp_repack_q8_to_hi4];
+            [enc_bp setBuffer:eng->b_part1 offset:static_cast<NSUInteger>(eng->hdr1.lm_head.weight_off) atIndex:0];
+            [enc_bp setBuffer:eng->b_part1 offset:static_cast<NSUInteger>(eng->hdr1.lm_head.scales_off) atIndex:1];
+            [enc_bp setBuffer:eng->b_bp_hi4 offset:0 atIndex:2];
+            [enc_bp setBuffer:eng->b_bp_rnorm4 offset:0 atIndex:3];
+            [enc_bp setBytes:&rp length:sizeof(rp) atIndex:4];
+            [enc_bp dispatchThreadgroups:MTLSizeMake((V + 3U) / 4U, 1, 1)
                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            [enc_pk endEncoding];
-            [cb_pk commit];
-            [cb_pk waitUntilCompleted];
+            [enc_bp endEncoding];
+            [cb_bp commit];
+            [cb_bp waitUntilCompleted];
+            if ([cb_bp status] == MTLCommandBufferStatusCompleted) {
+                eng->bp_ready = true;
+            } else {
+                eng->bp_ready = false;
+                eng->bitplane_head_enabled = false;
+            }
         }
 
         strata_qwen_flash_gpu_reset(eng);
@@ -5879,28 +12874,109 @@ StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
     }
 }
 
+StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create_ex(
+    StrataQwenFlashBundle* bundle,
+    uint32_t               max_seq_len,
+    uint32_t               kv_dtype,
+    uint32_t               ple_mode
+) {
+    return sqf_gpu_create_impl(bundle, max_seq_len, kv_dtype, ple_mode, nullptr);
+}
+
+StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create_mflashkv(
+    StrataQwenFlashBundle*             bundle,
+    uint32_t                           max_seq_len,
+    uint32_t                           kv_dtype,
+    uint32_t                           ple_mode,
+    const StrataQwenFlashMFlashKvOpts* mflash_opts
+) {
+    return sqf_gpu_create_impl(bundle, max_seq_len, kv_dtype, ple_mode, mflash_opts);
+}
+
+StrataQwenFlashGpuEngine* strata_qwen_flash_gpu_create(
+    StrataQwenFlashBundle* bundle,
+    uint32_t               max_seq_len
+) {
+    if (!bundle || !bundle->header0) return nullptr;
+    const bool is_v2 = (bundle->header0->version >= STRATA_QWEN_FLASH_FORMAT_VERSION_V2) ||
+                       strata_qwen_flash_is_qwen4_moe(&bundle->cfg);
+    const uint32_t default_kv = is_v2
+        ? STRATA_QWEN_FLASH_KV_DTYPE_Q8_0
+        : STRATA_QWEN_FLASH_KV_DTYPE_F16;
+    return strata_qwen_flash_gpu_create_ex(bundle, max_seq_len, default_kv, STRATA_QWEN_FLASH_PLE_MODE_AUTO);
+}
+
 void strata_qwen_flash_gpu_destroy(StrataQwenFlashGpuEngine* eng) {
     if (!eng) return;
     @autoreleasepool {
         (void)sqf_drain_pending_fix(eng);
         if (eng->bound_slot) sqf_paged_join_probe(eng->bound_slot);
         if (eng->default_slot) {
-            sqf_detach_residency_set(eng->queue, eng->default_slot->rec_rset);
-            eng->default_slot->rec_rset = nil;
+            if (eng->default_slot->mf_slot) {
+                strata_mflashkv_slot_detach(eng->default_slot->mf_slot);
+                eng->default_slot->mf_slot = nullptr;
+            }
             delete eng->default_slot;
             eng->default_slot = nullptr;
             eng->bound_slot   = nullptr;
-        }
-        for (uint32_t s = 0U; s < kMaxSpecSnapSlots; ++s) {
-            sqf_detach_residency_set(eng->queue, eng->ring_rec_rsets[s]);
-            eng->ring_rec_rsets[s] = nil;
         }
         if (eng->ane) {
             delete eng->ane;
             eng->ane = nullptr;
         }
+        if (@available(macOS 26.0, *)) {
+            if (eng->mtl4_queue != nil) {
+                id<MTL4CommandQueue> q4 = eng->mtl4_queue;
+                if (eng->slots_residency_set != nil) [q4 removeResidencySet:eng->slots_residency_set];
+                if (eng->residency_set != nil)       [q4 removeResidencySet:eng->residency_set];
+            }
+        }
+        eng->mtl4_adapter  = nil;
+        eng->mtl4_arg      = nil;
+        for (uint32_t i = 0U; i < 4U; ++i) {
+            eng->mtl4_cb[i]    = nil;
+            eng->mtl4_alloc[i] = nil;
+        }
+        eng->mtl4_queue    = nil;
+        eng->b_mtl4_bump   = nil;
+        eng->mtl4_ready    = false;
+        sqf_detach_residency_set(eng->queue, eng->slots_residency_set);
+        eng->slots_residency_set = nil;
         sqf_detach_residency_set(eng->queue, eng->residency_set);
         eng->residency_set = nil;
+        if (eng->mflashkv_enabled) {
+            eng->b_k_cache  = nil;
+            eng->b_v_cache  = nil;
+            eng->b_k_scales = nil;
+            eng->b_v_scales = nil;
+        }
+        if (eng->mflashkv_vault) {
+            strata_mflashkv_vault_close(eng->mflashkv_vault);
+            eng->mflashkv_vault = nullptr;
+        }
+        if (eng->mflashkv_pool) {
+            strata_mflashkv_pool_destroy(eng->mflashkv_pool);
+            eng->mflashkv_pool = nullptr;
+        }
+        eng->b_alt_out          = nil;
+        eng->b_tap_pre_mlp      = nil;
+        eng->b_tap_post_attn_hc = nil;
+        eng->b_tap_post_hc      = nil;
+        eng->b_dflash2          = nil;
+        if (eng->dflash2_sidecar.base) {
+            strata_dflash2_free_sidecar(&eng->dflash2_sidecar);
+        }
+        eng->b_ple_table   = nil;
+        if (eng->ple_uma_owned) {
+            if (eng->ple_uma_mmap && eng->ple_uma_mmap_bytes > 0U) {
+                ::munmap(eng->ple_uma_mmap, eng->ple_uma_mmap_bytes);
+            }
+            if (eng->ple_uma_fd >= 0) ::close(eng->ple_uma_fd);
+            eng->ple_uma_owned      = false;
+            eng->ple_uma_fd         = -1;
+            eng->ple_uma_mmap       = nullptr;
+            eng->ple_uma_mmap_bytes = 0U;
+        }
         delete eng;
     }
 }
@@ -5911,6 +12987,10 @@ void strata_qwen_flash_gpu_penalties_reset(StrataQwenFlashGpuEngine* eng) {
     eng->pen_hist.clear();
     eng->pen_window_start = 0U;
     eng->pen_window_end   = 0U;
+    if (eng->bound_slot) {
+        sqf_slot_penalties_clear_active(eng, eng->bound_slot);
+        eng->bound_slot->pen_hist.clear();
+    }
 }
 
 void strata_qwen_flash_gpu_penalties_record(
@@ -5924,6 +13004,7 @@ void strata_qwen_flash_gpu_penalties_record(
         const uint32_t t = tokens[i];
         if (t >= V) continue;
         eng->pen_hist.push_back(t);
+        if (eng->bound_slot) eng->bound_slot->pen_hist.push_back(t);
     }
 }
 
@@ -5933,8 +13014,12 @@ void strata_qwen_flash_gpu_reset(StrataQwenFlashGpuEngine* eng) {
         (void)sqf_drain_pending_fix(eng);
         eng->seq_pos                = 0U;
         eng->mtp_seq_pos            = 0U;
+        eng->rope_delta             = 0;
+        eng->tail_blk_idx           = 0xFFFFFFFFU;
+        eng->mtp_tail_blk_idx       = 0xFFFFFFFFU;
         eng->ple_prev_tokens[0]     = eng->cfg.ple_eos_token_id;
         eng->ple_prev_tokens[1]     = eng->cfg.ple_eos_token_id;
+        sqf_sync_ple_prev_to_gpu(eng);
         eng->sample_step            = 0ULL;
         eng->shortlist_miss_mask    = 0U;
         eng->shortlist_obs_count    = 0U;
@@ -5944,8 +13029,31 @@ void strata_qwen_flash_gpu_reset(StrataQwenFlashGpuEngine* eng) {
         eng->spec_ctl.reset();
         strata_qwen_flash_gpu_penalties_reset(eng);
         sqf_ngram_reset(eng->bound_slot);
-        if (eng->bound_slot && eng->bound_slot->paged) {
-            sqf_paged_reset_tables(eng->bound_slot);
+        if (eng->bound_slot) {
+            eng->bound_slot->seq_pos            = 0U;
+            eng->bound_slot->mtp_seq_pos        = 0U;
+            eng->bound_slot->rope_delta         = 0;
+            eng->bound_slot->tail_blk_idx       = 0xFFFFFFFFU;
+            eng->bound_slot->mtp_tail_blk_idx   = 0xFFFFFFFFU;
+            eng->bound_slot->ple_prev_tokens[0] = eng->cfg.ple_eos_token_id;
+            eng->bound_slot->ple_prev_tokens[1] = eng->cfg.ple_eos_token_id;
+            eng->bound_slot->sample_step        = 0ULL;
+            eng->bound_slot->mtp_synced         = false;
+            eng->bound_slot->mtp_accept_ema     = 0.72;
+            static constexpr double kInitDepthEma[STRATA_DFLASH2_MAX_DRAFT_K] = {0.80, 0.56, 0.34, 0.20, 0.14, 0.10, 0.08};
+            for (uint32_t j = 0U; j < STRATA_DFLASH2_MAX_DRAFT_K; ++j) eng->bound_slot->mtp_depth_ema[j] = kInitDepthEma[j];
+            eng->bound_slot->vcap_skip_cd       = 0U;
+            eng->bound_slot->vcap_skip_backoff  = 4U;
+            eng->bound_slot->vcap_gain_ema      = 1.35;
+            strata_dflash2_slot_accept_reset(&eng->bound_slot->vcap_accept);
+            eng->bound_slot->bv_hold_nonce      = 0ULL;
+            eng->bound_slot->bv_verify_nonce    = 0ULL;
+            eng->bound_slot->df2_hold_nonce     = 0ULL;
+            eng->bound_slot->df2_from_pos       = 0U;
+            eng->bound_slot->df2_end_pos        = 0U;
+            if (eng->bound_slot->paged) {
+                sqf_paged_reset_tables(eng->bound_slot);
+            }
         }
 
         id<MTLCommandBuffer> cb          = [eng->queue commandBuffer];
@@ -5964,6 +13072,19 @@ uint32_t strata_qwen_flash_gpu_seq_pos(const StrataQwenFlashGpuEngine* eng) {
     return eng ? eng->seq_pos : 0U;
 }
 
+int32_t strata_qwen_flash_gpu_get_rope_delta(const StrataQwenFlashGpuEngine* eng) {
+    return eng ? eng->rope_delta : 0;
+}
+
+void strata_qwen_flash_gpu_set_rope_delta(StrataQwenFlashGpuEngine* eng, int32_t rope_delta) {
+    if (!eng) return;
+    (void)sqf_drain_pending_fix(eng);
+    eng->rope_delta = rope_delta;
+    if (eng->bound_slot) {
+        eng->bound_slot->rope_delta = rope_delta;
+    }
+}
+
 void strata_qwen_flash_gpu_get_info(
     const StrataQwenFlashGpuEngine* eng,
     StrataQwenFlashGpuInfo*         info_out
@@ -5978,7 +13099,7 @@ void strata_qwen_flash_gpu_get_info(
     info_out->max_seq_len              = eng->max_seq_len;
     info_out->uma_part0_mapped_bytes   = eng->part0_mapped_bytes;
     info_out->uma_part1_mapped_bytes   = eng->part1_mapped_bytes;
-    info_out->total_uma_mapped_bytes   = eng->part0_mapped_bytes + eng->part1_mapped_bytes;
+    info_out->total_uma_mapped_bytes   = eng->part0_mapped_bytes + eng->part1_mapped_bytes + eng->ple_uma_mapped_bytes;
     info_out->ple_nvme_file_bytes      = eng->bundle ? eng->bundle->ple_file_bytes : 0ULL;
     info_out->ple_lfu_cache_bytes      = eng->bundle ? static_cast<uint64_t>(eng->bundle->ple_cache.arena_bytes) : 0ULL;
     info_out->active_bytes_per_token   = eng->hdr0.active_bytes_per_tok;
@@ -5994,6 +13115,18 @@ void strata_qwen_flash_gpu_get_info(
     info_out->frspec_shortlist_size    = eng->frspec_shortlist_size;
     info_out->metal_cache_hit          = eng->metal_cache_hit ? 1U : 0U;
     info_out->pso_load_ms              = eng->pso_load_ms;
+    // v2 Extended Telemetry
+    info_out->kv_dtype                 = eng->kv_dtype;
+    info_out->ple_mode                 = eng->ple_mode;
+    info_out->ple_uma_mapped_bytes     = eng->ple_uma_mapped_bytes;
+    info_out->bitplane_head_enabled    = strata_qwen_flash_gpu_get_bitplane_head(eng) ? 1U : 0U;
+    info_out->vcap_enabled             = eng->vcap_enabled ? 1U : 0U;
+    info_out->bv_enabled               = eng->bv_enabled ? 1U : 0U;
+    info_out->model_type_id            = eng->cfg.model_type_id;
+    info_out->format_version           = eng->format_version;
+    info_out->dflash2_enabled          = eng->dflash2_enabled ? 1U : 0U;
+    info_out->dflash2_block_size       = eng->dflash2_enabled ? eng->dflash2_sidecar.hdr.cfg.block_size : 0U;
+    info_out->dflash2_mapped_bytes     = eng->dflash2_mapped_bytes;
 }
 
 void strata_qwen_flash_gpu_get_counters(
@@ -6087,6 +13220,65 @@ void strata_qwen_flash_gpu_set_frspec(StrataQwenFlashGpuEngine* eng, bool enable
     }
 }
 
+void strata_qwen_flash_gpu_set_bitplane_head(StrataQwenFlashGpuEngine* eng, bool enable) {
+    if (!eng) return;
+    // One exact-head switch: legacy HI4 bitplane (M=1) AND the unified H256/HI4 candidate head (M=1..8)
+    eng->bitplane_head_enabled = enable && eng->bp_ready;
+    eng->uh_target_enabled     = enable && eng->uh_env_allowed && (eng->h256_ready || eng->bp_ready) &&
+                                 sqf_qmat_is_q8(&eng->hdr1.lm_head);
+}
+
+bool strata_qwen_flash_gpu_get_bitplane_head(const StrataQwenFlashGpuEngine* eng) {
+    return eng ? ((eng->bitplane_head_enabled && eng->bp_ready) ||
+                  (eng->uh_target_enabled && (eng->h256_ready || eng->bp_ready))) : false;
+}
+
+void strata_qwen_flash_gpu_set_vcap(StrataQwenFlashGpuEngine* eng, bool enable) {
+    if (!eng) return;
+    eng->vcap_enabled = enable;
+}
+
+bool strata_qwen_flash_gpu_get_vcap(const StrataQwenFlashGpuEngine* eng) {
+    return eng ? eng->vcap_enabled : false;
+}
+
+void strata_qwen_flash_gpu_reset_vcap(StrataQwenFlashGpuEngine* eng) {
+    if (!eng) return;
+    eng->prev_ver_cb            = nil;
+    eng->prev_ver_first         = nil;
+    eng->prev_ver_M             = 0U;
+    eng->prev_ver_seq_pos       = 0U;
+    eng->prev_draft_cb          = nil;
+    eng->prev_draft_B           = 0U;
+    eng->prev_draft_steps       = 0U;
+    eng->prev_draft_is_batch    = false;
+    eng->prev_draft_is_df2      = false;
+    eng->prev_batch_ver_cb      = nil;
+    eng->prev_batch_ver_M       = 0U;
+    eng->prev_batch_ver_seq_pos = 0U;
+    sqf_vcap_init_banks(eng);
+    if (eng->bound_slot) {
+        strata_dflash2_slot_accept_reset(&eng->bound_slot->vcap_accept);
+    }
+}
+
+void strata_qwen_flash_gpu_set_bv(StrataQwenFlashGpuEngine* eng, bool enable) {
+    if (!eng) return;
+    eng->bv_enabled = enable;
+}
+
+bool strata_qwen_flash_gpu_get_bv(const StrataQwenFlashGpuEngine* eng) {
+    return eng ? eng->bv_enabled : false;
+}
+
+uint32_t strata_qwen_flash_gpu_get_ple_mode(const StrataQwenFlashGpuEngine* eng) {
+    return eng ? eng->ple_mode : STRATA_QWEN_FLASH_PLE_MODE_NVME;
+}
+
+uint32_t strata_qwen_flash_gpu_get_kv_dtype(const StrataQwenFlashGpuEngine* eng) {
+    return eng ? eng->kv_dtype : STRATA_QWEN_FLASH_KV_DTYPE_F16;
+}
+
 int strata_qwen_flash_gpu_decode_step(
     StrataQwenFlashGpuEngine*            eng,
     uint32_t                             token_id,
@@ -6098,62 +13290,73 @@ int strata_qwen_flash_gpu_decode_step(
     if (eng->seq_pos >= eng->max_seq_len) return -2;
 
     @autoreleasepool {
-        if (!sqf_drain_pending_fix(eng)) return -4;
-        const uint32_t D          = eng->cfg.hidden_size;
-        const uint32_t H          = eng->cfg.hc_count;
-        const uint32_t hc_dim     = H * D;
-        const uint32_t V          = eng->cfg.vocab_size;
-        const uint32_t num_layers = eng->cfg.num_hidden_layers;
-        const uint32_t cur_pos    = eng->seq_pos;
-        uint32_t       split_ple  = (eng->cfg.has_ple && eng->cfg.ple_layer_idx > 0U && eng->cfg.ple_layer_idx < num_layers)
-                                        ? eng->cfg.ple_layer_idx : 0U;
+        const uint32_t D           = eng->cfg.hidden_size;
+        const uint32_t H           = eng->cfg.hc_count;
+        const uint32_t hc_dim      = H * D;
+        const uint32_t V           = eng->cfg.vocab_size;
+        const uint32_t num_layers  = eng->cfg.num_hidden_layers;
+        const uint32_t cur_pos     = eng->seq_pos;
+        const bool     use_ple_uma = sqf_use_ple_uma(eng);
+        uint32_t       split_ple   = (!use_ple_uma && eng->cfg.has_ple &&
+                                      eng->cfg.ple_layer_idx > 0U && eng->cfg.ple_layer_idx < num_layers)
+                                         ? eng->cfg.ple_layer_idx : 0U;
+        const bool     use_mtl4_dec = sqf_mtl4_can_use(eng) && (split_ple == 0U);
+        if (!use_mtl4_dec) {
+            if (!sqf_drain_pending_fix(eng)) return -4;
+        }
 
         *reinterpret_cast<uint32_t*>([eng->b_token_ids contents]) = token_id;
         if (eng->kv_paged) sqf_paged_step_begin(eng, cur_pos);
 
-        // Single-CB fast-path when all 16 PLE rows hit LFU cache (< 2 us memcpy, saves 1 MTLCommandBuffer boundary!)
+        // NVMe PLE path only (GPU UMA PLE executes zero-split directly inside Layer 1!)
         __block int ple_async_rc = 0;
         bool ple_in_flight = false;
-        if (split_ple > 0U && sqf_ple_all_cached(eng, &token_id, 1U)) {
-            if (sqf_execute_ple_lookup_host(eng, &token_id, 1U, nullptr) != 0) return -3;
-            split_ple = 0U;
-        } else if (split_ple > 0U) {
-            // Overlap NVMe PLE lookup with cb0 encode + GPU Layer 0 + cb_final encode!
-            const uint32_t tok_copy = token_id;
-            ple_in_flight = true;
-            dispatch_group_async(eng->ple_async_group, eng->ple_async_queue, ^{
-                ple_async_rc = sqf_execute_ple_lookup_host(eng, &tok_copy, 1U, nullptr);
-            });
-        } else if (eng->cfg.has_ple) {
-            if (sqf_execute_ple_lookup_host(eng, &token_id, 1U, nullptr) != 0) return -3;
+        if (!use_ple_uma) {
+            if (split_ple > 0U && sqf_ple_all_cached(eng, &token_id, 1U)) {
+                if (sqf_execute_ple_lookup_host(eng, &token_id, 1U, nullptr) != 0) return -3;
+                split_ple = 0U;
+            } else if (split_ple > 0U) {
+                const uint32_t tok_copy = token_id;
+                ple_in_flight = true;
+                dispatch_group_async(eng->ple_async_group, eng->ple_async_queue, ^{
+                    ple_async_rc = sqf_execute_ple_lookup_host(eng, &tok_copy, 1U, nullptr);
+                });
+            } else if (eng->cfg.has_ple) {
+                if (sqf_execute_ple_lookup_host(eng, &token_id, 1U, nullptr) != 0) return -3;
+            }
         }
 
         uint32_t lin_slot  = 0U;
         uint32_t full_slot = 0U;
 
-        id<MTLCommandBuffer> cb0          = [eng->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoder];
-
-        // Embed + tile 4x -> `b_hc [1, 4, D]`
-        {
-            SqfEmbedParamsHost ep{1U, D, V, H};
-            [enc0 setComputePipelineState:eng->pso_embed_q4];
-            [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.weight_off) atIndex:0];
-            [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.scales_off) atIndex:1];
-            [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.biases_off) atIndex:2];
-            [enc0 setBuffer:eng->b_token_ids offset:0 atIndex:3];
-            [enc0 setBuffer:eng->b_hc offset:0 atIndex:4];
-            [enc0 setBytes:&ep length:sizeof(ep) atIndex:5];
-            [enc0 dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                 threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(256U, std::max<uint32_t>(32U, D / 32U)), 1, 1)];
+        id<MTLCommandBuffer> cb0          = nil;
+        id<MTLComputeCommandEncoder> enc0 = nil;
+        if (use_mtl4_dec) {
+            enc0 = sqf_mtl4_begin_slot(eng, 0U, /*drain_m3=*/true, /*allow_split_2cb=*/(num_layers > 4U));
+        }
+        const bool m4_dec_active = (use_mtl4_dec && enc0 != nil);
+        if (!m4_dec_active) {
+            if (eng->mtl4_last_seq != 0ULL && !sqf_drain_pending_fix(eng)) return -4;
+            cb0  = [eng->queue commandBuffer];
+            enc0 = [cb0 computeCommandEncoder];
         }
 
+        // Embed + tile 4x -> `b_hc [1, 4, D]`
+        sqf_encode_embed_lookup(enc0, eng, eng->b_token_ids, 0U, eng->b_hc, 1U, H);
+
+        id<MTLBuffer> ple_tok_buf = use_ple_uma ? eng->b_token_ids : nil;
+        const bool do_df2_cap = eng->dflash2_enabled && eng->bound_slot && sqf_ensure_slot_df2_ring(eng, eng->bound_slot);
+        SqfDf2CaptureGuard df2_guard(eng, do_df2_cap);
         const uint32_t phase0_end = (split_ple > 0U) ? split_ple : num_layers;
         for (uint32_t l = 0U; l < phase0_end; ++l) {
             const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
-            sqf_encode_decoder_layer(enc0, cb0, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, 1U, 1U, 0U, true);
+            sqf_encode_decoder_layer(enc0, cb0, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, 1U, 1U, 0U, true,
+                                     0U, false, ple_tok_buf, 0U);
             if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
             else ++full_slot;
+            if (m4_dec_active && eng->mtl4_split_active && (l + 1U == 3U) && (l + 1U < phase0_end)) {
+                sqf_mtl4_split_commit_cb0(eng, /*capture_timing=*/true);
+            }
         }
 
         id<MTLCommandBuffer> cb_final          = cb0;
@@ -6196,50 +13399,116 @@ int strata_qwen_flash_gpu_decode_step(
                                    eng->b_hc, 0, eng->b_mtp_hc_prev, 0,
                                    static_cast<size_t>(hc_dim) * sizeof(float));
         }
-
-        // Final Mixer + Untied LM Head + Optional Logit Penalties + GPU Sampler
-        sqf_encode_mixer(enc_final, eng, eng->b_part1, eng->hdr1.final_mixer, eng->b_hc, 0, 1U, 1U, true);
-        sqf_encode_q4_linear(enc_final, eng, eng->b_part1, eng->hdr1.lm_head,
-                             eng->b_x_in_f16, 0, nil, 0, eng->b_logits, 0,
-                             1U, 1U, kOutF32, true);
-        sqf_encode_logit_penalties(enc_final, eng, sampling, 1U, eng->b_token_ids, 0U, 0U);
-        eng->sample_step = static_cast<uint64_t>(cur_pos + 1U) << 8U;
-        sqf_encode_sample_batch(enc_final, eng, sampling, 1U, eng->b_next_tokens, 0, nil, 0, nil, 0, nil, 0);
-
-        [enc_final endEncoding];
-        if (ple_in_flight) {
-            dispatch_group_wait(eng->ple_async_group, DISPATCH_TIME_FOREVER);
-            ple_in_flight = false;
-            if (ple_async_rc != 0) {
-                [cb0 waitUntilCompleted];
-                return -3;
-            }
+        // Ingest 1 tap row into Causal DFlash2 SWA-2048 KV ring so K=0 decode never desyncs DFlash2!
+        // On MTL4, pipeline `ctx_ingest` asynchronously in slot 2 AFTER committing `cb_final` so K=0 never stalls on it!
+        if (!m4_dec_active && do_df2_cap && eng->bound_slot->b_df2_kv_ring) {
+            sqf_encode_dflash2_ctx_ingest_single(enc_final, eng, eng->bound_slot->b_df2_kv_ring,
+                                                 eng->b_df2_taps_chunk, 0U, cur_pos, 1U);
         }
-        [cb_final commit];
-        [cb_final waitUntilCompleted];
-        if ([cb0 status] == MTLCommandBufferStatusError || [cb_final status] == MTLCommandBufferStatusError) {
-            NSError* err = ([cb0 status] == MTLCommandBufferStatusError) ? [cb0 error] : [cb_final error];
-            std::fprintf(stderr, "[strata_qwen_flash_gpu] GPU decode command buffer error: %s\n",
-                         err ? [[err localizedDescription] UTF8String] : "unknown");
-            return -4;
+
+        // Final Mixer + Untied LM Head (2-Stage Bitplane Exact Q8_0 when eligible, else full exact GEMV!)
+        sqf_encode_mixer(enc_final, eng, eng->b_part1, eng->hdr1.final_mixer, eng->b_hc, 0, 1U, 1U, true);
+        eng->sample_step = static_cast<uint64_t>(cur_pos + 1U) << 8U;
+        const bool use_bp = sqf_can_use_bitplane(eng, sampling, logits_out);
+        const bool k0_greedy = (!sampling) || sampling->greedy || (sampling->temperature <= 0.0f);
+        uint32_t   uh_k1     = 0U;
+        const bool use_uh1   = !use_bp && (logits_out == nullptr) &&
+                               sqf_uh_target_eligible(eng, sampling, 1U, k0_greedy, false, false, &uh_k1);
+        if (use_bp) {
+            sqf_encode_bitplane_unembed_sample(enc_final, eng, eng->b_x_in_f16, 0U, sampling, eng->b_next_tokens, 0U);
+        } else {
+            if (use_uh1) {
+                // `H256` exact candidate head (M=1 greedy): 3.00-bpw index scan + exact Q8_0 survivors
+                sqf_encode_unified_head(enc_final, eng, eng->b_x_in_f16, 0U, 1U, eng->b_logits, 0U, uh_k1,
+                                        sampling, eng->b_token_ids, 1U, false);
+            } else {
+                sqf_encode_q4_linear(enc_final, eng, eng->b_part1, eng->hdr1.lm_head,
+                                     eng->b_x_in_f16, 0, nil, 0, eng->b_logits, 0,
+                                     1U, 1U, kOutF32, true);
+            }
+            sqf_encode_logit_penalties(enc_final, eng, sampling, 1U, eng->b_token_ids, 0U, 0U);
+            sqf_encode_sample_batch(enc_final, eng, sampling, 1U, eng->b_next_tokens, 0, nil, 0, nil, 0, nil, 0);
+        }
+
+        if (m4_dec_active) {
+            std::shared_ptr<SqfMtl4TimingBox> dec_box1;
+            const uint64_t dec_seq = sqf_mtl4_commit_async(eng, &dec_box1);
+            if (dec_seq == 0ULL) return -4;
+            eng->mtl4_prev_ver_box0   = eng->mtl4_cb0_box;
+            eng->mtl4_prev_ver_box1   = dec_box1;
+            eng->mtl4_prev_ver_M      = 0U;
+            eng->mtl4_prev_ver_pos    = cur_pos;
+            eng->mtl4_prev_ver_batch  = false;
+            eng->mtl4_prev_ver_k0_ema = true;
+            if (do_df2_cap && eng->bound_slot->b_df2_kv_ring) {
+                id<MTLComputeCommandEncoder> enc_ing = sqf_mtl4_begin_slot(eng, 2U, /*drain_m3=*/false, false);
+                if (enc_ing != nil) {
+                    sqf_encode_dflash2_ctx_ingest_single(enc_ing, eng, eng->bound_slot->b_df2_kv_ring,
+                                                         eng->b_df2_taps_chunk, 0U, cur_pos, 1U);
+                    eng->mtl4_pending_fix_seq = sqf_mtl4_commit_async(eng);
+                }
+            }
+            const double pre_sleep = (eng->ema_k0_gpu_ms > 2.0) ? (eng->ema_k0_gpu_ms - 1.5) : 0.0;
+            const double spin_cap  = (eng->ema_k0_gpu_ms > 0.0) ? 2.5 : 2.0;
+            if (!sqf_mtl4_wait_event(eng->mtl_shared_event, dec_seq, spin_cap, pre_sleep)) return -4;
+            sqf_mtl4_flush_timings(eng);
+        } else {
+            const uint64_t fence_seq = sqf_encode_spin_fence(cb_final, enc_final, eng);
+            if (ple_in_flight) {
+                dispatch_group_wait(eng->ple_async_group, DISPATCH_TIME_FOREVER);
+                ple_in_flight = false;
+                if (ple_async_rc != 0) {
+                    [cb0 waitUntilCompleted];
+                    return -3;
+                }
+            }
+            [cb_final commit];
+            const double pre_sleep = (eng->ema_k0_gpu_ms > 2.0) ? (eng->ema_k0_gpu_ms - 1.5) : 0.0;
+            const double spin_cap  = (eng->ema_k0_gpu_ms > 0.0) ? 2.5 : 0.0;
+            if (!sqf_wait_spin_fence(eng, cb_final, fence_seq, spin_cap, pre_sleep, cb0, /*update_k0_ema=*/true)) {
+                if ([cb0 status] == MTLCommandBufferStatusError || [cb_final status] == MTLCommandBufferStatusError) {
+                    NSError* err = ([cb0 status] == MTLCommandBufferStatusError) ? [cb0 error] : [cb_final error];
+                    std::fprintf(stderr, "[strata_qwen_flash_gpu] GPU decode command buffer error: %s\n",
+                                 err ? [[err localizedDescription] UTF8String] : "unknown");
+                }
+                return -4;
+            }
         }
         if (eng->kv_paged && sqf_take_paged_error(eng)) {
             std::fprintf(stderr, "[strata_qwen_flash_gpu] paged KV recall/evict failure during decode at pos=%u\n", cur_pos);
             return -5;
         }
 
+        if (use_ple_uma && eng->cfg.has_ple) {
+            sqf_sync_ple_prev_from_gpu(eng);
+        }
         eng->seq_pos += 1U;
+        const uint32_t comp_rat_prune = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
+        sqf_prune_tail_blk(eng->tail_blk_idx, eng->seq_pos, comp_rat_prune);
+        if (eng->bound_slot) {
+            eng->bound_slot->seq_pos      = eng->seq_pos;
+            eng->bound_slot->tail_blk_idx = eng->tail_blk_idx;
+            eng->bound_slot->sample_step  = eng->sample_step;
+            eng->bound_slot->mtp_synced   = false;
+            if (do_df2_cap) {
+                sqf_df2_slot_mark_ingested(eng->bound_slot, cur_pos, 1U, eng->dflash2_sidecar.hdr.cfg.sliding_window);
+            }
+        }
         sqf_ngram_append(eng->bound_slot, &token_id, 1U);
         eng->counters.decode_steps += 1ULL;
         const uint32_t comp_rat  = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
         const uint64_t num_comp  = static_cast<uint64_t>((cur_pos + 1U) / comp_rat);
         const uint64_t blk_topk  = std::max<uint64_t>(1ULL, eng->cfg.indexer_budget / comp_rat);
+        const uint64_t idx_elem  = (eng->kv_dtype == STRATA_QWEN_FLASH_KV_DTYPE_Q8_0) ? sizeof(int8_t) : sizeof(uint16_t);
         const uint64_t idx_reads = (num_comp > blk_topk)
-            ? (num_comp * eng->cfg.indexer_head_dim * sizeof(uint16_t) * eng->cfg.num_full_attn_layers)
+            ? (num_comp * eng->cfg.indexer_head_dim * idx_elem * eng->cfg.num_full_attn_layers)
             : 0ULL;
-        const uint64_t eff_kv = std::min<uint64_t>(cur_pos + 1U, eng->cfg.indexer_budget + 4U);
+        const uint64_t eff_kv   = std::min<uint64_t>(cur_pos + 1U, eng->cfg.indexer_budget + 4U);
+        const uint64_t bp_save  = use_bp ? (static_cast<uint64_t>(V) * (D / 2U)) : 0ULL;
+        const uint64_t act_read = (eng->hdr0.active_bytes_per_tok > bp_save)
+            ? (eng->hdr0.active_bytes_per_tok - bp_save) : eng->hdr0.active_bytes_per_tok;
         eng->counters.physical_dram_bytes_read +=
-            eng->hdr0.active_bytes_per_tok +
+            act_read +
             2ULL * eng->rec_state_bytes +
             eff_kv * eng->kv_cache_bytes_per_token +
             idx_reads;
@@ -6267,35 +13536,59 @@ int sqf_prefill_impl(
     const StrataQwenFlashSamplingParams* sampling,
     uint32_t*                            next_token_out,
     float*                               last_logits_out,
-    bool                                 want_head
+    bool                                 want_head,
+    const StrataQwenFlashImageSpan*      spans = nullptr,
+    uint32_t                             num_spans = 0U,
+    const uint32_t*                      pos_ids_3d = nullptr,
+    bool                                 has_new_rope_delta = false,
+    int32_t                              new_rope_delta = 0,
+    bool                                 capture_taps = false,
+    float*                               tap_pre_mlp_out = nullptr,
+    float*                               tap_post_hc_out = nullptr,
+    float*                               tap_post_attn_hc_out = nullptr
 ) {
     if (!eng || !token_ids || num_tokens == 0U) return -1;
     if (eng->seq_pos + num_tokens > eng->max_seq_len) return -2;
+    if (num_spans > 0U) {
+        if (!spans) return -1;
+        for (uint32_t i = 0U; i < num_spans; ++i) {
+            if (spans[i].token_offset > num_tokens || spans[i].num_tokens > num_tokens - spans[i].token_offset) {
+                return -1;
+            }
+            if (spans[i].num_tokens > 0U && !spans[i].embeddings_f32) return -1;
+        }
+    }
 
     @autoreleasepool {
         if (!sqf_drain_pending_fix(eng)) return -4;
         if (want_head) {
             strata_qwen_flash_gpu_penalties_reset(eng);
         }
-        const uint32_t D          = eng->cfg.hidden_size;
-        const uint32_t H          = eng->cfg.hc_count;
-        const uint32_t hc_dim     = H * D;
-        const uint32_t V          = eng->cfg.vocab_size;
-        const uint32_t num_layers = eng->cfg.num_hidden_layers;
-        const uint32_t split_ple  = (eng->cfg.has_ple && eng->cfg.ple_layer_idx > 0U && eng->cfg.ple_layer_idx < num_layers)
-                                        ? eng->cfg.ple_layer_idx : 0U;
+        const uint32_t D           = eng->cfg.hidden_size;
+        const uint32_t H           = eng->cfg.hc_count;
+        const uint32_t hc_dim      = H * D;
+        const uint32_t V           = eng->cfg.vocab_size;
+        const uint32_t num_layers  = eng->cfg.num_hidden_layers;
+        const uint32_t comp_ratio  = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
+        const bool     use_ple_uma = sqf_use_ple_uma(eng);
+        const uint32_t split_ple   = (!use_ple_uma && eng->cfg.has_ple &&
+                                      eng->cfg.ple_layer_idx > 0U && eng->cfg.ple_layer_idx < num_layers)
+                                         ? eng->cfg.ple_layer_idx : 0U;
+        const bool     use_mrope3d = (pos_ids_3d != nullptr) && (eng->b_pos_ids_3d != nil) && (eng->b_blk_pos_ids_3d != nil);
+        constexpr uint32_t kMtpCrossTokSlot = kMaxPrefillChunk;
+        constexpr uint32_t kMtpIntraBlkOff  = kMaxPrefillChunk + 8U;
+        constexpr uint32_t kMtpCrossBlkSlot = 2U * (kMaxPrefillChunk + 8U) - 1U;
 
-        // Select prefill chunk size (default `kMaxPrefillChunk = 1024`, optional `STRATA_SQF_CHUNK` A/B override,
-        // and automatic tiny-pool paged-KV safety cap so `block_topk + chunk_write_blocks + 16 <= pool_blocks`!)
-        uint32_t chunk_cap = kMaxPrefillChunk;
+        // Select prefill chunk size (default `2048` on Qwen4-35B-A3B for 64 tok/expert compute-bound MoE,
+        // `1024` on v1 Qwen3.8; optional `STRATA_SQF_CHUNK` override & paged-KV safety cap!)
+        uint32_t chunk_cap = eng->prefill_chunk_cap;
         if (const char* env_ch = std::getenv("STRATA_SQF_CHUNK")) {
             const int v = std::atoi(env_ch);
-            if (v >= 64 && v <= static_cast<int>(kMaxPrefillChunk)) {
+            if (v >= 64 && v <= static_cast<int>(eng->prefill_chunk_cap)) {
                 chunk_cap = static_cast<uint32_t>(v) & ~63U;
             }
         }
         if (eng->kv_paged && eng->bound_slot) {
-            const uint32_t comp_ratio = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
             const uint32_t block_topk = std::max<uint32_t>(1U, eng->cfg.indexer_budget / comp_ratio);
             const uint32_t pool_blks  = eng->bound_slot->pool_blocks;
             if (pool_blks > block_topk + 16U) {
@@ -6306,10 +13599,9 @@ int sqf_prefill_impl(
             }
         }
 
-        // Phase D2: Double-Buffered Async Prefill PLE Pipeline (hides 100% of NVMe PLE reads for chunks >= 1
-        // behind the preceding chunk's GPU compute window, eliminating cb0/cb_final splits!)
+        // Phase D2: Double-Buffered Async Prefill PLE Pipeline (NVMe PLE only; GPU UMA PLE runs zero-split on GPU!)
         const bool can_async_ple_pipe =
-            eng->cfg.has_ple && (eng->b_ple_emb_f32_alt != nil) && (num_tokens > chunk_cap);
+            !use_ple_uma && eng->cfg.has_ple && (eng->b_ple_emb_f32_alt != nil) && (num_tokens > chunk_cap);
         bool        next_ple_in_flight = false;
         int         next_ple_rc        = 0;
         uint32_t    next_ple_prev_out[2] = {eng->ple_prev_tokens[0], eng->ple_prev_tokens[1]};
@@ -6320,12 +13612,233 @@ int sqf_prefill_impl(
             return next_ple_rc == 0;
         };
 
+        struct ChunkVisSlice {
+            uint32_t stage_row;
+            uint32_t dst_row;
+            uint32_t count;
+        };
+        std::vector<ChunkVisSlice> chunk_vis;
+
+        struct TapGuard {
+            StrataQwenFlashGpuEngine* e;
+            ~TapGuard() {
+                if (e) {
+                    e->tap_capture_active    = false;
+                    e->tap_want_pre_mlp      = false;
+                    e->tap_want_post_attn_hc = false;
+                    e->tap_want_post_hc      = false;
+                    e->tap_tok_idx           = 0U;
+                }
+            }
+        } tap_guard{eng};
+
+        if (capture_taps) {
+            const size_t pre_bytes  = static_cast<size_t>(num_layers) * D * sizeof(float);
+            const size_t post_bytes = static_cast<size_t>(num_layers) * hc_dim * sizeof(float);
+            bool need_commit = false;
+            eng->tap_want_pre_mlp      = (tap_pre_mlp_out != nullptr);
+            eng->tap_want_post_attn_hc = (tap_post_attn_hc_out != nullptr);
+            eng->tap_want_post_hc      = (tap_post_hc_out != nullptr);
+            if (eng->tap_want_pre_mlp && (!eng->b_tap_pre_mlp || [eng->b_tap_pre_mlp length] < pre_bytes)) {
+                id<MTLBuffer> nb = [eng->device newBufferWithLength:pre_bytes options:MTLResourceStorageModeShared];
+                if (!nb) return -3;
+                if (eng->residency_set) {
+                    if (eng->b_tap_pre_mlp) [eng->residency_set removeAllocation:eng->b_tap_pre_mlp];
+                    [eng->residency_set addAllocation:nb];
+                    need_commit = true;
+                }
+                eng->b_tap_pre_mlp = nb;
+            }
+            if (eng->tap_want_post_attn_hc && (!eng->b_tap_post_attn_hc || [eng->b_tap_post_attn_hc length] < post_bytes)) {
+                id<MTLBuffer> nb = [eng->device newBufferWithLength:post_bytes options:MTLResourceStorageModeShared];
+                if (!nb) return -3;
+                if (eng->residency_set) {
+                    if (eng->b_tap_post_attn_hc) [eng->residency_set removeAllocation:eng->b_tap_post_attn_hc];
+                    [eng->residency_set addAllocation:nb];
+                    need_commit = true;
+                }
+                eng->b_tap_post_attn_hc = nb;
+            }
+            if (eng->tap_want_post_hc && (!eng->b_tap_post_hc || [eng->b_tap_post_hc length] < post_bytes)) {
+                id<MTLBuffer> nb = [eng->device newBufferWithLength:post_bytes options:MTLResourceStorageModeShared];
+                if (!nb) return -3;
+                if (eng->residency_set) {
+                    if (eng->b_tap_post_hc) [eng->residency_set removeAllocation:eng->b_tap_post_hc];
+                    [eng->residency_set addAllocation:nb];
+                    need_commit = true;
+                }
+                eng->b_tap_post_hc = nb;
+            }
+            if (need_commit && eng->residency_set) {
+                [eng->residency_set commit];
+            }
+        }
+
         for (uint32_t chunk_off = 0U; chunk_off < num_tokens; chunk_off += chunk_cap) {
             const uint32_t M             = std::min<uint32_t>(chunk_cap, num_tokens - chunk_off);
             const bool     is_last_chunk = (chunk_off + M == num_tokens);
             const uint32_t cur_pos       = eng->seq_pos;
             const bool     use_gemv      = (M <= kMaxSpecBatch);
             const uint32_t M_padded      = (!use_gemv && eng->has_nax) ? ((M + 63U) & ~63U) : M;
+            eng->tap_capture_active      = (capture_taps && is_last_chunk);
+            eng->tap_tok_idx             = M - 1U;
+
+            // Stage any vision embedding spans overlapping `[chunk_off, chunk_off + M)` into `b_vis_emb_stage`
+            chunk_vis.clear();
+            if (num_spans > 0U && spans) {
+                uint32_t total_vis_rows = 0U;
+                for (uint32_t i = 0U; i < num_spans; ++i) {
+                    const uint32_t sb = spans[i].token_offset;
+                    const uint32_t se = sb + spans[i].num_tokens;
+                    const uint32_t ob = std::max<uint32_t>(sb, chunk_off);
+                    const uint32_t oe = std::min<uint32_t>(se, chunk_off + M);
+                    if (ob < oe) total_vis_rows += (oe - ob);
+                }
+                if (total_vis_rows > 0U) {
+                    if (!sqf_ensure_vis_emb_stage(eng, total_vis_rows)) {
+                        (void)join_next_ple();
+                        return -3;
+                    }
+                    float* stage_dst = reinterpret_cast<float*>([eng->b_vis_emb_stage contents]);
+                    uint32_t stage_row = 0U;
+                    for (uint32_t i = 0U; i < num_spans; ++i) {
+                        const uint32_t sb = spans[i].token_offset;
+                        const uint32_t se = sb + spans[i].num_tokens;
+                        const uint32_t ob = std::max<uint32_t>(sb, chunk_off);
+                        const uint32_t oe = std::min<uint32_t>(se, chunk_off + M);
+                        if (ob >= oe) continue;
+                        const uint32_t cnt = oe - ob;
+                        const float* src_f = spans[i].embeddings_f32 + static_cast<size_t>(ob - sb) * D;
+                        std::memcpy(stage_dst + static_cast<size_t>(stage_row) * D, src_f,
+                                    static_cast<size_t>(cnt) * D * sizeof(float));
+                        chunk_vis.push_back(ChunkVisSlice{stage_row, ob - chunk_off, cnt});
+                        stage_row += cnt;
+                    }
+                }
+            }
+
+            // Prepare 3D Interleaved M-RoPE token & block-start `(T, H, W)` buffers for this chunk
+            SqfMropeCtx main_mrope{};
+            SqfMropeCtx mtp_cross_mrope{};
+            SqfMropeCtx mtp_intra_mrope{};
+            const SqfMropeCtx* main_mrope_ptr      = nullptr;
+            const SqfMropeCtx* mtp_cross_mrope_ptr = nullptr;
+            const SqfMropeCtx* mtp_intra_mrope_ptr = nullptr;
+            const bool do_mtp_cross =
+                !eng->dflash2_enabled &&
+                eng->cfg.has_mtp && eng->hdr1.mtp.enabled && (cur_pos > 0U) && (eng->mtp_seq_pos == cur_pos - 1U);
+            const bool do_mtp_intra =
+                !eng->dflash2_enabled &&
+                eng->cfg.has_mtp && eng->hdr1.mtp.enabled && (M > 1U) && (do_mtp_cross || eng->mtp_seq_pos == cur_pos);
+            // Only capture & ingest DFlash2 taps for chunks overlapping the final SWA-2048 window (0 long-prefill tax!)
+            uint32_t df2_local_start = 0U;
+            uint32_t df2_ing_rows    = 0U;
+            if (eng->dflash2_enabled && eng->bound_slot && sqf_ensure_slot_df2_ring(eng, eng->bound_slot)) {
+                const uint32_t swa       = eng->dflash2_sidecar.hdr.cfg.sliding_window;
+                const uint32_t final_end = cur_pos + (num_tokens - chunk_off);
+                const uint32_t keep_from = (final_end > swa) ? (final_end - swa) : 0U;
+                if (cur_pos + M > keep_from) {
+                    df2_local_start = (cur_pos < keep_from) ? (keep_from - cur_pos) : 0U;
+                    df2_ing_rows    = M - df2_local_start;
+                }
+            }
+            SqfDf2CaptureGuard df2_prefill_guard(eng, df2_ing_rows > 0U);
+
+            if (use_mrope3d) {
+                uint32_t* p3_tok = reinterpret_cast<uint32_t*>([eng->b_pos_ids_3d contents]);
+                uint32_t* p3_blk = reinterpret_cast<uint32_t*>([eng->b_blk_pos_ids_3d contents]);
+                const size_t N_tot = static_cast<size_t>(num_tokens);
+                for (uint32_t m = 0U; m < M; ++m) {
+                    const size_t idx = static_cast<size_t>(chunk_off + m);
+                    p3_tok[m * 4U + 0U] = pos_ids_3d[idx];
+                    p3_tok[m * 4U + 1U] = pos_ids_3d[N_tot + idx];
+                    p3_tok[m * 4U + 2U] = pos_ids_3d[2U * N_tot + idx];
+                    p3_tok[m * 4U + 3U] = 0U;
+                }
+                auto fill_blk_pos3d = [&](uint32_t kv_pos, uint32_t saved_tail_blk, const uint32_t saved_tail_p3[3], uint32_t* out4) {
+                    if (kv_pos >= cur_pos && kv_pos < cur_pos + M) {
+                        const uint32_t lm = kv_pos - cur_pos;
+                        out4[0] = p3_tok[lm * 4U + 0U];
+                        out4[1] = p3_tok[lm * 4U + 1U];
+                        out4[2] = p3_tok[lm * 4U + 2U];
+                        out4[3] = 0U;
+                    } else if (saved_tail_blk != 0xFFFFFFFFU && (kv_pos / comp_ratio) == saved_tail_blk) {
+                        out4[0] = saved_tail_p3[0];
+                        out4[1] = saved_tail_p3[1];
+                        out4[2] = saved_tail_p3[2];
+                        out4[3] = 0U;
+                    } else {
+                        const uint32_t r1 = static_cast<uint32_t>(std::max<int32_t>(0, static_cast<int32_t>(kv_pos) + eng->rope_delta));
+                        out4[0] = r1; out4[1] = r1; out4[2] = r1; out4[3] = 0U;
+                    }
+                };
+
+                const uint32_t first_blk    = cur_pos / comp_ratio;
+                const uint32_t end_complete = (cur_pos + M) / comp_ratio;
+                const uint32_t num_new_blks = (end_complete > first_blk) ? (end_complete - first_blk) : 0U;
+                for (uint32_t bi = 0U; bi < num_new_blks; ++bi) {
+                    fill_blk_pos3d((first_blk + bi) * comp_ratio, eng->tail_blk_idx, eng->tail_blk_pos3d,
+                                   p3_blk + static_cast<size_t>(bi) * 4U);
+                }
+                main_mrope.use_tok_pos3d = true;
+                main_mrope.tok_pos3d_off = 0U;
+                main_mrope.use_blk_pos3d = (num_new_blks > 0U);
+                main_mrope.blk_pos3d_off = 0U;
+                main_mrope.rope_delta    = eng->rope_delta;
+                main_mrope_ptr           = &main_mrope;
+
+                if (do_mtp_cross && chunk_off > 0U) {
+                    const size_t pidx = static_cast<size_t>(chunk_off - 1U);
+                    uint32_t* ct = p3_tok + static_cast<size_t>(kMtpCrossTokSlot) * 4U;
+                    ct[0] = pos_ids_3d[pidx];
+                    ct[1] = pos_ids_3d[N_tot + pidx];
+                    ct[2] = pos_ids_3d[2U * N_tot + pidx];
+                    ct[3] = 0U;
+                    const uint32_t c_pos = cur_pos - 1U;
+                    const uint32_t c_fb  = c_pos / comp_ratio;
+                    const uint32_t c_ec  = (c_pos + 1U) / comp_ratio;
+                    mtp_cross_mrope.use_tok_pos3d = true;
+                    mtp_cross_mrope.tok_pos3d_off = static_cast<NSUInteger>(kMtpCrossTokSlot) * 4U * sizeof(uint32_t);
+                    mtp_cross_mrope.rope_delta    = eng->rope_delta;
+                    if (c_ec > c_fb) {
+                        uint32_t* cb = p3_blk + static_cast<size_t>(kMtpCrossBlkSlot) * 4U;
+                        const uint32_t c_base = c_fb * comp_ratio;
+                        if (c_base == c_pos) {
+                            cb[0] = ct[0]; cb[1] = ct[1]; cb[2] = ct[2]; cb[3] = 0U;
+                        } else if (eng->mtp_tail_blk_idx == c_fb) {
+                            cb[0] = eng->mtp_tail_blk_pos3d[0];
+                            cb[1] = eng->mtp_tail_blk_pos3d[1];
+                            cb[2] = eng->mtp_tail_blk_pos3d[2];
+                            cb[3] = 0U;
+                        } else {
+                            const uint32_t r1 = static_cast<uint32_t>(std::max<int32_t>(0, static_cast<int32_t>(c_base) + eng->rope_delta));
+                            cb[0] = r1; cb[1] = r1; cb[2] = r1; cb[3] = 0U;
+                        }
+                        mtp_cross_mrope.use_blk_pos3d = true;
+                        mtp_cross_mrope.blk_pos3d_off = static_cast<NSUInteger>(kMtpCrossBlkSlot) * 4U * sizeof(uint32_t);
+                    }
+                    mtp_cross_mrope_ptr = &mtp_cross_mrope;
+                }
+
+                if (do_mtp_intra) {
+                    const uint32_t mtp_fb = cur_pos / comp_ratio;
+                    const uint32_t mtp_ec = (cur_pos + M - 1U) / comp_ratio;
+                    const uint32_t mtp_nb = (mtp_ec > mtp_fb) ? (mtp_ec - mtp_fb) : 0U;
+                    // If `do_mtp_cross` just completed `cur_pos - 1`, its tail block is already consumed if `cur_pos % comp_ratio == 0`.
+                    const uint32_t eff_mtp_tail = (do_mtp_cross && (cur_pos % comp_ratio) == 0U)
+                        ? 0xFFFFFFFFU : eng->mtp_tail_blk_idx;
+                    for (uint32_t bi = 0U; bi < mtp_nb; ++bi) {
+                        fill_blk_pos3d((mtp_fb + bi) * comp_ratio, eff_mtp_tail, eng->mtp_tail_blk_pos3d,
+                                       p3_blk + static_cast<size_t>(kMtpIntraBlkOff + bi) * 4U);
+                    }
+                    mtp_intra_mrope.use_tok_pos3d = true;
+                    mtp_intra_mrope.tok_pos3d_off = 0U;
+                    mtp_intra_mrope.use_blk_pos3d = (mtp_nb > 0U);
+                    mtp_intra_mrope.blk_pos3d_off = static_cast<NSUInteger>(kMtpIntraBlkOff) * 4U * sizeof(uint32_t);
+                    mtp_intra_mrope.rope_delta    = eng->rope_delta;
+                    mtp_intra_mrope_ptr           = &mtp_intra_mrope;
+                }
+            }
 
             // If chunk > 0 had its PLE pre-fetched asynchronously during the previous chunk, swap it in now!
             uint32_t prof_idx = 0U;
@@ -6346,8 +13859,8 @@ int sqf_prefill_impl(
             std::memcpy([eng->b_token_ids contents], token_ids + chunk_off, static_cast<size_t>(M) * sizeof(uint32_t));
             if (eng->kv_paged) sqf_paged_step_begin(eng, cur_pos + M - 1U);
 
-            const uint32_t eff_split_ple = ple_preloaded ? 0U : split_ple;
-            if (!ple_preloaded && eff_split_ple == 0U && eng->cfg.has_ple) {
+            const uint32_t eff_split_ple = (use_ple_uma || ple_preloaded) ? 0U : split_ple;
+            if (!use_ple_uma && !ple_preloaded && eff_split_ple == 0U && eng->cfg.has_ple) {
                 if (sqf_execute_ple_lookup_host(eng, token_ids + chunk_off, M, nullptr) != 0) return -3;
             }
 
@@ -6373,41 +13886,77 @@ int sqf_prefill_impl(
             uint32_t lin_slot  = 0U;
             uint32_t full_slot = 0U;
 
-            id<MTLCommandBuffer> cb0          = [eng->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoder];
+            const bool use_mtl4_pf = sqf_mtl4_can_use(eng) && (eff_split_ple == 0U) && !eng->kv_paged && !do_prof_chunk;
+            id<MTLCommandBuffer> cb0          = nil;
+            id<MTLComputeCommandEncoder> enc0 = nil;
+            if (use_mtl4_pf) {
+                enc0 = sqf_mtl4_begin_slot(eng, 0U, /*drain_m3=*/true, /*allow_split_2cb=*/true);
+            }
+            const bool m4_pf_active = (use_mtl4_pf && enc0 != nil);
+            if (!m4_pf_active) {
+                cb0  = [eng->queue commandBuffer];
+                enc0 = [cb0 computeCommandEncoder];
+            }
 
             // If `cur_pos > 0` and MTP has a pending cross-chunk `(b_mtp_hc_prev, token_ids[chunk_off])`, prime MTP slot `cur_pos - 1`!
-            if (eng->cfg.has_mtp && eng->hdr1.mtp.enabled && cur_pos > 0U && eng->mtp_seq_pos == cur_pos - 1U) {
+            if (do_mtp_cross) {
                 sqf_encode_mtp_pass(enc0, cb0, eng, eng->b_mtp_hc_prev, 0,
-                                    eng->b_token_ids, 0, cur_pos - 1U, 1U, false, true);
+                                    eng->b_token_ids, 0, cur_pos - 1U, 1U, false, true,
+                                    0U, false, mtp_cross_mrope_ptr);
                 eng->mtp_seq_pos = cur_pos;
             }
 
             // 1. Batched Token Embedding Lookup + 4-Stream Tiling -> `b_hc [M, 4, D]`
-            {
-                SqfEmbedParamsHost ep{M, D, V, H};
-                [enc0 setComputePipelineState:eng->pso_embed_q4];
-                [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.weight_off) atIndex:0];
-                [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.scales_off) atIndex:1];
-                [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.biases_off) atIndex:2];
-                [enc0 setBuffer:eng->b_token_ids offset:0 atIndex:3];
-                [enc0 setBuffer:eng->b_hc offset:0 atIndex:4];
-                [enc0 setBytes:&ep length:sizeof(ep) atIndex:5];
-                [enc0 dispatchThreadgroups:MTLSizeMake(M, 1, 1)
-                     threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(256U, std::max<uint32_t>(32U, D / 32U)), 1, 1)];
+            sqf_encode_embed_lookup(enc0, eng, eng->b_token_ids, 0U, eng->b_hc, M, H);
+
+            // 1b. Multimodal Vision Embedding Splice (`masked_scatter` BEFORE `repeat(4)` into all 4 HC streams!)
+            //     `b_token_ids` retains `<|image_pad|>` (`248056`) unmodified so PLE hashes `248056` verbatim!
+            if (!chunk_vis.empty() && eng->pso_embed_splice_to_hc != nil && eng->b_vis_emb_stage != nil) {
+                [enc0 setComputePipelineState:eng->pso_embed_splice_to_hc];
+                [enc0 setBuffer:eng->b_hc offset:0 atIndex:1];
+                for (const ChunkVisSlice& vs : chunk_vis) {
+                    SqfEmbedSpliceParamsHost sp{vs.count, vs.dst_row, D, H};
+                    [enc0 setBuffer:eng->b_vis_emb_stage
+                             offset:static_cast<NSUInteger>(vs.stage_row) * D * sizeof(float)
+                            atIndex:0];
+                    [enc0 setBytes:&sp length:sizeof(sp) atIndex:2];
+                    [enc0 dispatchThreadgroups:MTLSizeMake(vs.count, 1, 1)
+                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
             }
 
+            auto encode_layer_range = [&](id<MTLComputeCommandEncoder> __strong& r_enc,
+                                          id<MTLCommandBuffer> __strong& r_cb,
+                                          uint32_t l_begin, uint32_t l_end, id<MTLBuffer> r_ple_buf) {
+                bool prev_fused_attn = false;
+                for (uint32_t l = l_begin; l < l_end; ++l) {
+                    const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
+                    const StrataQwenFlashHCDesc* next_hc = nullptr;
+                    id<MTLBuffer> next_w = nil;
+                    if (!use_gemv && (l + 1U) < l_end) {
+                        const StrataQwenFlashLayerDesc& nld = sqf_layer_desc(eng, l + 1U);
+                        if (nld.has_ple == 0U) {
+                            next_hc = &nld.attn_hc;
+                            next_w  = sqf_part_buf(eng, nld.part_id);
+                        }
+                    }
+                    bool did_fuse = false;
+                    sqf_encode_decoder_layer(r_enc, r_cb, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, M, M_padded, 0U, use_gemv,
+                                             0U, false, r_ple_buf, 0U, main_mrope_ptr,
+                                             prev_fused_attn, next_hc, next_w, &did_fuse);
+                    prev_fused_attn = did_fuse;
+                    if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
+                    else ++full_slot;
+                }
+            };
+
+            id<MTLBuffer> ple_tok_buf = use_ple_uma ? eng->b_token_ids : nil;
             // Split Part 0 vs Part 1 across two back-to-back CBs so no single CB exceeds ~0.5 s at 256K!
             const uint32_t part0_end = (eng->cfg.split_layer_idx > eff_split_ple && eng->cfg.split_layer_idx < num_layers)
                                            ? eng->cfg.split_layer_idx
                                            : num_layers;
             const uint32_t phase0_end = (eff_split_ple > 0U) ? eff_split_ple : part0_end;
-            for (uint32_t l = 0U; l < phase0_end; ++l) {
-                const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
-                sqf_encode_decoder_layer(enc0, cb0, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, M, M_padded, 0U, use_gemv);
-                if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
-                else ++full_slot;
-            }
+            encode_layer_range(enc0, cb0, 0U, phase0_end, ple_tok_buf);
 
             id<MTLCommandBuffer> cb_mid            = nil;
             id<MTLCommandBuffer> cb_final          = cb0;
@@ -6427,26 +13976,20 @@ int sqf_prefill_impl(
                 cb_final  = [eng->queue commandBuffer];
                 enc_final = [cb_final computeCommandEncoder];
 
-                for (uint32_t l = eff_split_ple; l < part0_end; ++l) {
-                    const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
-                    sqf_encode_decoder_layer(enc_final, cb_final, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, M, M_padded, 0U, use_gemv);
-                    if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
-                    else ++full_slot;
-                }
+                encode_layer_range(enc_final, cb_final, eff_split_ple, part0_end, nil);
 
                 if (part0_end < num_layers) {
-                    [enc_final endEncoding];
-                    [cb_final commit];
-                    cb_mid    = cb_final;
-                    cb_final  = [eng->queue commandBuffer];
-                    enc_final = [cb_final computeCommandEncoder];
-
-                    for (uint32_t l = part0_end; l < num_layers; ++l) {
-                        const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
-                        sqf_encode_decoder_layer(enc_final, cb_final, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, M, M_padded, 0U, use_gemv);
-                        if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
-                        else ++full_slot;
+                    if (m4_pf_active) {
+                        sqf_mtl4_split_commit_cb0(eng, false);
+                    } else {
+                        [enc_final endEncoding];
+                        [cb_final commit];
+                        cb_mid    = cb_final;
+                        cb_final  = [eng->queue commandBuffer];
+                        enc_final = [cb_final computeCommandEncoder];
                     }
+
+                    encode_layer_range(enc_final, cb_final, part0_end, num_layers, nil);
                 }
             } else {
                 // Chunk PLE already resident (`ple_preloaded` or `split_ple == 0`): launch next chunk's PLE NOW
@@ -6454,31 +13997,40 @@ int sqf_prefill_impl(
                 launch_next_chunk_ple();
 
                 if (part0_end < num_layers) {
-                    [enc_final endEncoding];
-                    [cb_final commit];
-                    cb_mid    = cb_final;
-                    cb_final  = [eng->queue commandBuffer];
-                    enc_final = [cb_final computeCommandEncoder];
-
-                    for (uint32_t l = part0_end; l < num_layers; ++l) {
-                        const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
-                        sqf_encode_decoder_layer(enc_final, cb_final, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, M, M_padded, 0U, use_gemv);
-                        if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
-                        else ++full_slot;
+                    if (m4_pf_active) {
+                        sqf_mtl4_split_commit_cb0(eng, false);
+                    } else {
+                        [enc_final endEncoding];
+                        [cb_final commit];
+                        cb_mid    = cb_final;
+                        cb_final  = [eng->queue commandBuffer];
+                        enc_final = [cb_final computeCommandEncoder];
                     }
+
+                    encode_layer_range(enc_final, cb_final, part0_end, num_layers, nil);
                 }
             }
 
-            // Synchronize MTP KV & Indexer cache over intra-chunk positions `cur_pos .. cur_pos + M - 2`
-            // and save `b_mtp_hc_prev = b_hc[M - 1]`!
-            if (eng->cfg.has_mtp && eng->hdr1.mtp.enabled) {
+            // Synchronize MTP KV & Indexer cache (when native MTP active) OR ingest Causal DFlash2 SWA-2048 context KV!
+            if (eng->dflash2_enabled && df2_ing_rows > 0U && eng->bound_slot && eng->bound_slot->b_df2_kv_ring) {
+                sqf_encode_dflash2_ctx_ingest_single(enc_final, eng, eng->bound_slot->b_df2_kv_ring,
+                                                     eng->b_df2_taps_chunk, df2_local_start,
+                                                     cur_pos + df2_local_start, df2_ing_rows);
+            }
+            if (!eng->dflash2_enabled && eng->cfg.has_mtp && eng->hdr1.mtp.enabled) {
                 if (M > 1U && eng->mtp_seq_pos == cur_pos) {
                     std::memcpy([eng->b_mtp_token_ids contents], token_ids + chunk_off + 1U,
                                 static_cast<size_t>(M - 1U) * sizeof(uint32_t));
                     sqf_encode_mtp_pass(enc_final, cb_final, eng, eng->b_hc, 0,
-                                        eng->b_mtp_token_ids, 0, cur_pos, M - 1U, false, (M - 1U <= kMaxSpecBatch));
+                                        eng->b_mtp_token_ids, 0, cur_pos, M - 1U, false, (M - 1U <= kMaxSpecBatch),
+                                        0U, false, mtp_intra_mrope_ptr);
                     eng->mtp_seq_pos = cur_pos + M - 1U;
                 }
+                const NSUInteger last_hc_off = static_cast<NSUInteger>(M - 1U) * hc_dim * sizeof(float);
+                sqf_encode_copy_buffer(enc_final, eng->pso_copy_u32,
+                                       eng->b_hc, last_hc_off, eng->b_mtp_hc_prev, 0,
+                                       static_cast<size_t>(hc_dim) * sizeof(float));
+            } else if (eng->cfg.has_mtp && eng->hdr1.mtp.enabled) {
                 const NSUInteger last_hc_off = static_cast<NSUInteger>(M - 1U) * hc_dim * sizeof(float);
                 sqf_encode_copy_buffer(enc_final, eng->pso_copy_u32,
                                        eng->b_hc, last_hc_off, eng->b_mtp_hc_prev, 0,
@@ -6502,9 +14054,17 @@ int sqf_prefill_impl(
                 sqf_encode_sample_batch(enc_final, eng, sampling, 1U, eng->b_next_tokens, 0, nil, 0, nil, 0, nil, 0);
             }
 
-            [enc_final endEncoding];
-            [cb_final commit];
-            [cb_final waitUntilCompleted];
+            if (m4_pf_active) {
+                if (!sqf_mtl4_commit_and_wait(eng, 2.5, 0.0)) {
+                    (void)join_next_ple();
+                    std::fprintf(stderr, "[strata_qwen_flash_gpu] MTL4 GPU prefill timeout/error at pos=%u\n", cur_pos);
+                    return -4;
+                }
+            } else {
+                [enc_final endEncoding];
+                [cb_final commit];
+                [cb_final waitUntilCompleted];
+            }
             if (do_prof_chunk) {
                 eng->prof_active = false;
                 double tot_gpu = 0.0;
@@ -6519,9 +14079,9 @@ int sqf_prefill_impl(
                     eng->prof_ms[4], eng->prof_ms[5], eng->prof_ms[6], eng->prof_ms[7],
                     eng->prof_ms[8], eng->prof_ms[9], eng->prof_ms[10]);
             }
-            if ([cb0 status] == MTLCommandBufferStatusError ||
+            if (!m4_pf_active && ([cb0 status] == MTLCommandBufferStatusError ||
                 (cb_mid && [cb_mid status] == MTLCommandBufferStatusError) ||
-                [cb_final status] == MTLCommandBufferStatusError) {
+                [cb_final status] == MTLCommandBufferStatusError)) {
                 (void)join_next_ple();
                 NSError* err = ([cb0 status] == MTLCommandBufferStatusError) ? [cb0 error]
                              : ((cb_mid && [cb_mid status] == MTLCommandBufferStatusError) ? [cb_mid error] : [cb_final error]);
@@ -6535,10 +14095,76 @@ int sqf_prefill_impl(
                 return -5;
             }
 
+            if (use_ple_uma && eng->cfg.has_ple) {
+                sqf_sync_ple_prev_from_gpu(eng);
+            }
             eng->seq_pos += M;
+            // Track any partial 3D M-RoPE indexer tail block across chunk boundaries & into decode!
+            if (use_mrope3d) {
+                const size_t N_tot = static_cast<size_t>(num_tokens);
+                if ((eng->seq_pos % comp_ratio) != 0U) {
+                    const uint32_t rem_blk  = eng->seq_pos / comp_ratio;
+                    const uint32_t rem_base = rem_blk * comp_ratio;
+                    if (rem_base >= cur_pos && rem_base < cur_pos + M) {
+                        const size_t idx = static_cast<size_t>(chunk_off + (rem_base - cur_pos));
+                        eng->tail_blk_idx       = rem_blk;
+                        eng->tail_blk_pos3d[0]  = pos_ids_3d[idx];
+                        eng->tail_blk_pos3d[1]  = pos_ids_3d[N_tot + idx];
+                        eng->tail_blk_pos3d[2]  = pos_ids_3d[2U * N_tot + idx];
+                    }
+                } else {
+                    eng->tail_blk_idx = 0xFFFFFFFFU;
+                }
+                if (eng->cfg.has_mtp && eng->hdr1.mtp.enabled) {
+                    if ((eng->mtp_seq_pos % comp_ratio) != 0U) {
+                        const uint32_t rem_blk  = eng->mtp_seq_pos / comp_ratio;
+                        const uint32_t rem_base = rem_blk * comp_ratio;
+                        if (rem_base >= cur_pos && rem_base < cur_pos + M) {
+                            const size_t idx = static_cast<size_t>(chunk_off + (rem_base - cur_pos));
+                            eng->mtp_tail_blk_idx      = rem_blk;
+                            eng->mtp_tail_blk_pos3d[0] = pos_ids_3d[idx];
+                            eng->mtp_tail_blk_pos3d[1] = pos_ids_3d[N_tot + idx];
+                            eng->mtp_tail_blk_pos3d[2] = pos_ids_3d[2U * N_tot + idx];
+                        }
+                    } else {
+                        eng->mtp_tail_blk_idx = 0xFFFFFFFFU;
+                    }
+                }
+            } else {
+                sqf_prune_tail_blk(eng->tail_blk_idx, eng->seq_pos, comp_ratio);
+                sqf_prune_tail_blk(eng->mtp_tail_blk_idx, eng->mtp_seq_pos, comp_ratio);
+            }
+
+            if (eng->bound_slot) {
+                eng->bound_slot->seq_pos          = eng->seq_pos;
+                eng->bound_slot->mtp_seq_pos      = eng->mtp_seq_pos;
+                eng->bound_slot->tail_blk_idx     = eng->tail_blk_idx;
+                eng->bound_slot->mtp_tail_blk_idx = eng->mtp_tail_blk_idx;
+                for (int k = 0; k < 3; ++k) {
+                    eng->bound_slot->tail_blk_pos3d[k]     = eng->tail_blk_pos3d[k];
+                    eng->bound_slot->mtp_tail_blk_pos3d[k] = eng->mtp_tail_blk_pos3d[k];
+                }
+                eng->bound_slot->sample_step = eng->sample_step;
+                eng->bound_slot->mtp_synced  = (!eng->dflash2_enabled && eng->cfg.has_mtp && eng->hdr1.mtp.enabled);
+                if (eng->dflash2_enabled && df2_ing_rows > 0U) {
+                    sqf_df2_slot_mark_ingested(eng->bound_slot, cur_pos + df2_local_start, df2_ing_rows,
+                                               eng->dflash2_sidecar.hdr.cfg.sliding_window);
+                }
+            }
             sqf_ngram_append(eng->bound_slot, token_ids + chunk_off, M);
             if (eng->progress_cb) {
                 eng->progress_cb(chunk_off + M, num_tokens, eng->seq_pos, eng->progress_user_ctx);
+            }
+        }
+
+        if (has_new_rope_delta) {
+            eng->rope_delta = new_rope_delta;
+            sqf_simplify_tail_blk(eng->tail_blk_idx, eng->tail_blk_pos3d, comp_ratio, eng->rope_delta);
+            sqf_simplify_tail_blk(eng->mtp_tail_blk_idx, eng->mtp_tail_blk_pos3d, comp_ratio, eng->rope_delta);
+            if (eng->bound_slot) {
+                eng->bound_slot->rope_delta       = eng->rope_delta;
+                eng->bound_slot->tail_blk_idx     = eng->tail_blk_idx;
+                eng->bound_slot->mtp_tail_blk_idx = eng->mtp_tail_blk_idx;
             }
         }
 
@@ -6551,6 +14177,20 @@ int sqf_prefill_impl(
         }
         if (want_head && last_logits_out) {
             std::memcpy(last_logits_out, [eng->b_logits contents], static_cast<size_t>(V) * sizeof(float));
+        }
+        if (capture_taps) {
+            if (tap_pre_mlp_out && eng->b_tap_pre_mlp) {
+                std::memcpy(tap_pre_mlp_out, [eng->b_tap_pre_mlp contents],
+                            static_cast<size_t>(num_layers) * D * sizeof(float));
+            }
+            if (tap_post_attn_hc_out && eng->b_tap_post_attn_hc) {
+                std::memcpy(tap_post_attn_hc_out, [eng->b_tap_post_attn_hc contents],
+                            static_cast<size_t>(num_layers) * hc_dim * sizeof(float));
+            }
+            if (tap_post_hc_out && eng->b_tap_post_hc) {
+                std::memcpy(tap_post_hc_out, [eng->b_tap_post_hc contents],
+                            static_cast<size_t>(num_layers) * hc_dim * sizeof(float));
+            }
         }
         return 0;
     }
@@ -6709,18 +14349,7 @@ int sqf_spec_tree_decode_step_impl(
         id<MTLCommandBuffer> cb0          = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoder];
 
-        {
-            SqfEmbedParamsHost ep{kTreeM, D, eng->cfg.vocab_size, H};
-            [enc0 setComputePipelineState:eng->pso_embed_q4];
-            [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.weight_off) atIndex:0];
-            [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.scales_off) atIndex:1];
-            [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.biases_off) atIndex:2];
-            [enc0 setBuffer:eng->b_token_ids offset:0 atIndex:3];
-            [enc0 setBuffer:eng->b_hc offset:0 atIndex:4];
-            [enc0 setBytes:&ep length:sizeof(ep) atIndex:5];
-            [enc0 dispatchThreadgroups:MTLSizeMake(kTreeM, 1, 1)
-                 threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(256U, std::max<uint32_t>(32U, D / 32U)), 1, 1)];
-        }
+        sqf_encode_embed_lookup(enc0, eng, eng->b_token_ids, 0U, eng->b_hc, kTreeM, H);
 
         const uint32_t phase0_end = (split_ple > 0U) ? split_ple : num_layers;
         for (uint32_t l = 0U; l < phase0_end; ++l) {
@@ -6967,7 +14596,9 @@ int sqf_spec_tree_decode_step_impl(
         {
             const bool need_rollback = (winner_node < 6U);
             const bool can_zero_copy_swap =
-                need_rollback && eng->bound_slot != nullptr && eng->ring_rec_rsets[winner_node] != nil;
+                need_rollback && eng->bound_slot != nullptr &&
+                eng->b_rec_slots[winner_node] != nil && eng->b_conv_slots[winner_node] != nil &&
+                (!eng->cfg.has_ple || eng->ple_state_bytes == 0ULL || eng->b_ple_conv_slots[winner_node] != nil);
             if (can_zero_copy_swap) {
                 std::swap(eng->b_rec_state, eng->b_rec_slots[winner_node]);
                 eng->bound_slot->b_rec_state = eng->b_rec_state;
@@ -6977,7 +14608,6 @@ int sqf_spec_tree_decode_step_impl(
                     std::swap(eng->b_ple_conv_state, eng->b_ple_conv_slots[winner_node]);
                     eng->bound_slot->b_ple_conv_state = eng->b_ple_conv_state;
                 }
-                std::swap(eng->bound_slot->rec_rset, eng->ring_rec_rsets[winner_node]);
             }
 
             id<MTLCommandBuffer> cb_fix          = [eng->queue commandBuffer];
@@ -7131,8 +14761,15 @@ int sqf_spec_tree_decode_step_impl(
 
         eng->seq_pos     = cur_pos + 1U + accepted;
         eng->mtp_seq_pos = mtp_base_pos + 1U + accepted;
+        const uint32_t comp_rat_tree = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
+        sqf_prune_tail_blk(eng->tail_blk_idx, eng->seq_pos, comp_rat_tree);
+        sqf_prune_tail_blk(eng->mtp_tail_blk_idx, eng->mtp_seq_pos, comp_rat_tree);
         strata_qwen_flash_gpu_penalties_record(eng, emitted_tokens_out, 1U + accepted);
         if (eng->bound_slot) {
+            eng->bound_slot->seq_pos          = eng->seq_pos;
+            eng->bound_slot->mtp_seq_pos      = eng->mtp_seq_pos;
+            eng->bound_slot->tail_blk_idx     = eng->tail_blk_idx;
+            eng->bound_slot->mtp_tail_blk_idx = eng->mtp_tail_blk_idx;
             uint32_t committed_ng[4];
             committed_ng[0] = pending_token_id;
             for (uint32_t k = 0U; k < accepted; ++k) committed_ng[1U + k] = emitted_tokens_out[k];
@@ -7188,6 +14825,39 @@ int strata_qwen_flash_gpu_prefill(
     return sqf_prefill_impl(eng, token_ids, num_tokens, sampling, next_token_out, last_logits_out, true);
 }
 
+int strata_qwen_flash_gpu_prefill_with_images_mrope(
+    StrataQwenFlashGpuEngine*            eng,
+    const uint32_t*                      token_ids,
+    uint32_t                             num_tokens,
+    const StrataQwenFlashImageSpan*      spans,
+    uint32_t                             num_spans,
+    const uint32_t*                      pos_ids_3d,
+    int32_t                              rope_delta,
+    const StrataQwenFlashSamplingParams* sampling,
+    uint32_t*                            next_token_out,
+    float*                               last_logits_out
+) {
+    return sqf_prefill_impl(
+        eng, token_ids, num_tokens, sampling, next_token_out, last_logits_out, true,
+        spans, num_spans, pos_ids_3d, /*has_new_rope_delta=*/true, rope_delta);
+}
+
+int strata_qwen_flash_gpu_prefill_with_images(
+    StrataQwenFlashGpuEngine*            eng,
+    const uint32_t*                      token_ids,
+    uint32_t                             num_tokens,
+    const StrataQwenFlashImageSpan*      spans,
+    uint32_t                             num_spans,
+    const StrataQwenFlashSamplingParams* sampling,
+    uint32_t*                            next_token_out,
+    float*                               last_logits_out
+) {
+    if (!eng || !token_ids || num_tokens == 0U) return -1;
+    return strata_qwen_flash_gpu_prefill_with_images_mrope(
+        eng, token_ids, num_tokens, spans, num_spans, nullptr,
+        strata_qwen_flash_gpu_get_rope_delta(eng), sampling, next_token_out, last_logits_out);
+}
+
 int strata_qwen_flash_gpu_prefill_slice(
     StrataQwenFlashGpuEngine* eng,
     const uint32_t*           token_ids,
@@ -7201,6 +14871,655 @@ int strata_qwen_flash_gpu_prefill_slice(
     return sqf_prefill_impl(eng, token_ids, slice_tokens, &greedy, next_token_out, nullptr, compute_final_logits);
 }
 
+int strata_qwen_flash_gpu_prefill_with_taps(
+    StrataQwenFlashGpuEngine*            eng,
+    const uint32_t*                      token_ids,
+    uint32_t                             num_tokens,
+    const StrataQwenFlashSamplingParams* sampling,
+    uint32_t*                            next_token_out,
+    float*                               last_logits_out,
+    float*                               tap_pre_mlp_out,
+    float*                               tap_post_hc_out
+) {
+    return sqf_prefill_impl(
+        eng, token_ids, num_tokens, sampling, next_token_out, last_logits_out,
+        /*want_head=*/(next_token_out != nullptr || last_logits_out != nullptr),
+        nullptr, 0U, nullptr, false, 0,
+        /*capture_taps=*/true, tap_pre_mlp_out, tap_post_hc_out, nullptr);
+}
+
+int strata_qwen_flash_gpu_prefill_with_taps_ex(
+    StrataQwenFlashGpuEngine*            eng,
+    const uint32_t*                      token_ids,
+    uint32_t                             num_tokens,
+    const StrataQwenFlashSamplingParams* sampling,
+    uint32_t*                            next_token_out,
+    float*                               last_logits_out,
+    float*                               tap_pre_mlp_out,
+    float*                               tap_post_attn_hc_out,
+    float*                               tap_post_moe_hc_out
+) {
+    return sqf_prefill_impl(
+        eng, token_ids, num_tokens, sampling, next_token_out, last_logits_out,
+        /*want_head=*/(next_token_out != nullptr || last_logits_out != nullptr),
+        nullptr, 0U, nullptr, false, 0,
+        /*capture_taps=*/true, tap_pre_mlp_out, tap_post_moe_hc_out, tap_post_attn_hc_out);
+}
+
+int strata_qwen_flash_gpu_load_alt_out_overlay(StrataQwenFlashGpuEngine* eng, const char* overlay_path_or_dir) {
+    if (!eng || !overlay_path_or_dir || overlay_path_or_dir[0] == '\0') return -1;
+    char resolved[1024] = {};
+    if (strata_qwen_flash_overlay_resolve_path(overlay_path_or_dir, resolved, sizeof(resolved)) != 1) {
+        std::fprintf(stderr, "[strata_qwen_flash_gpu] ERROR: overlay not found at `%s`\n", overlay_path_or_dir);
+        return -2;
+    }
+    struct stat st{};
+    if (::stat(resolved, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < static_cast<off_t>(STRATA_QWEN_FLASH_PAGE_BYTES) ||
+        (static_cast<uint64_t>(st.st_size) % STRATA_QWEN_FLASH_PAGE_BYTES) != 0ULL) {
+        std::fprintf(stderr, "[strata_qwen_flash_gpu] ERROR: invalid overlay file `%s`\n", resolved);
+        return -2;
+    }
+    const int fd = ::open(resolved, O_RDONLY);
+    if (fd < 0) return -2;
+
+    auto read_exact_fd = [&](void* dst, size_t n, uint64_t off) -> bool {
+        uint8_t* p = reinterpret_cast<uint8_t*>(dst);
+        size_t done = 0U;
+        while (done < n) {
+            const ssize_t r = ::pread(fd, p + done, n - done, static_cast<off_t>(off + done));
+            if (r <= 0) {
+                if (r < 0 && errno == EINTR) continue;
+                return false;
+            }
+            done += static_cast<size_t>(r);
+        }
+        return true;
+    };
+
+    struct {
+        sqf_u64 magic;
+        sqf_u32 version;
+        sqf_u32 reserved;
+    } probe{};
+    if (!read_exact_fd(&probe, sizeof(probe), 0ULL)) {
+        ::close(fd);
+        return -3;
+    }
+    if (probe.magic != STRATA_QWEN_FLASH_OVERLAY_MAGIC_U64) {
+        ::close(fd);
+        std::fprintf(stderr, "[strata_qwen_flash_gpu] ERROR: bad overlay magic in `%s`\n", resolved);
+        return -4;
+    }
+
+    const uint64_t fsz        = static_cast<uint64_t>(st.st_size);
+    const uint32_t nl         = eng->cfg.num_hidden_layers;
+    const uint64_t valid_mask = (nl >= 64U) ? ~0ULL : ((1ULL << nl) - 1ULL);
+
+    if (probe.version == STRATA_QWEN_FLASH_OVERLAY_VERSION_V1) {
+        StrataQwenFlashOverlayHeader hdr{};
+        if (!read_exact_fd(&hdr, sizeof(hdr), 0ULL)) {
+            ::close(fd);
+            return -3;
+        }
+        if (hdr.num_hidden_layers != nl ||
+            hdr.hidden_size != eng->cfg.hidden_size ||
+            hdr.quant_group_size != eng->cfg.quant_group_size ||
+            hdr.data_bytes != fsz ||
+            (hdr.attn_layer_mask | hdr.shared_layer_mask) == 0ULL ||
+            (hdr.attn_layer_mask & ~valid_mask) != 0ULL ||
+            (hdr.shared_layer_mask & ~valid_mask) != 0ULL) {
+            ::close(fd);
+            std::fprintf(stderr, "[strata_qwen_flash_gpu] ERROR: v1 overlay header mismatch in `%s`\n", resolved);
+            return -4;
+        }
+        for (uint32_t l = 0U; l < nl; ++l) {
+            const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
+            if (((hdr.attn_layer_mask >> l) & 1ULL) != 0ULL) {
+                const StrataQwenFlashQuantMatrix& bm =
+                    (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ? ld.lin_out_proj : ld.attn_o_proj;
+                const StrataQwenFlashQuantMatrix& om = hdr.attn_out[l];
+                if (om.rows_logical != bm.rows_logical || om.cols != bm.cols ||
+                    om.group_size != bm.group_size || om.rows_padded != bm.rows_padded ||
+                    om.weight_bytes != bm.weight_bytes || om.scales_bytes != bm.scales_bytes ||
+                    om.biases_bytes != bm.biases_bytes ||
+                    om.weight_off + om.weight_bytes > fsz ||
+                    om.scales_off + om.scales_bytes > fsz ||
+                    om.biases_off + om.biases_bytes > fsz) {
+                    ::close(fd);
+                    std::fprintf(stderr, "[strata_qwen_flash_gpu] ERROR: overlay attn_out[%u] shape/bounds mismatch\n", l);
+                    return -5;
+                }
+            }
+            if (((hdr.shared_layer_mask >> l) & 1ULL) != 0ULL) {
+                const StrataQwenFlashTensorSlice& bs = ld.shared_down_proj;
+                const StrataQwenFlashTensorSlice& os = hdr.shared_down[l];
+                if (os.dtype != bs.dtype || os.shape0 != bs.shape0 || os.shape1 != bs.shape1 ||
+                    os.bytes != bs.bytes || os.offset + os.bytes > fsz) {
+                    ::close(fd);
+                    std::fprintf(stderr, "[strata_qwen_flash_gpu] ERROR: overlay shared_down[%u] shape/bounds mismatch\n", l);
+                    return -5;
+                }
+            }
+        }
+
+        @autoreleasepool {
+            (void)sqf_drain_pending_fix(eng);
+            id<MTLBuffer> buf = [eng->device newBufferWithLength:static_cast<NSUInteger>(fsz)
+                                                         options:MTLResourceStorageModeShared];
+            if (!buf) {
+                ::close(fd);
+                return -6;
+            }
+            if (!read_exact_fd([buf contents], static_cast<size_t>(fsz), 0ULL)) {
+                ::close(fd);
+                return -6;
+            }
+            ::close(fd);
+            if (eng->residency_set) {
+                if (eng->b_alt_out) [eng->residency_set removeAllocation:eng->b_alt_out];
+                [eng->residency_set addAllocation:buf];
+                [eng->residency_set commit];
+            }
+            eng->b_alt_out                 = buf;
+            eng->alt_out_bytes             = fsz;
+            eng->alt_attn_mask             = hdr.attn_layer_mask;
+            eng->alt_shared_mask           = hdr.shared_layer_mask;
+            std::memcpy(eng->alt_attn_qmat, hdr.attn_out, sizeof(eng->alt_attn_qmat));
+            std::memcpy(eng->alt_shared_slice, hdr.shared_down, sizeof(eng->alt_shared_slice));
+            eng->alt_steer_loaded          = false;
+            eng->alt_steer_rank            = 0U;
+            eng->alt_steer_mode            = 0U;
+            eng->alt_steer_hook_flags      = 0U;
+            eng->alt_steer_pre_mask        = 0ULL;
+            eng->alt_steer_post_mask       = 0ULL;
+            eng->alt_steer_pre_basis_off   = 0ULL;
+            eng->alt_steer_pre_params_off  = 0ULL;
+            eng->alt_steer_post_basis_off  = 0ULL;
+            eng->alt_steer_post_params_off = 0ULL;
+            eng->alt_out_active            = false;
+        }
+        return 0;
+    }
+
+    if (probe.version == STRATA_QWEN_FLASH_OVERLAY_VERSION_V2) {
+        StrataQwenFlashSteerHeader hdr{};
+        if (!read_exact_fd(&hdr, sizeof(hdr), 0ULL)) {
+            ::close(fd);
+            return -3;
+        }
+        const uint32_t D = eng->cfg.hidden_size;
+        const uint32_t H = eng->cfg.hc_count;
+        const uint32_t allowed_hooks = STRATA_QWEN_FLASH_STEER_HOOK_PRE_MLP | STRATA_QWEN_FLASH_STEER_HOOK_POST_MOE;
+        const uint64_t eff_pre  = ((hdr.hook_flags & STRATA_QWEN_FLASH_STEER_HOOK_PRE_MLP)  != 0U) ? hdr.pre_layer_mask  : 0ULL;
+        const uint64_t eff_post = ((hdr.hook_flags & STRATA_QWEN_FLASH_STEER_HOOK_POST_MOE) != 0U) ? hdr.post_layer_mask : 0ULL;
+
+        if (hdr.num_hidden_layers != nl ||
+            hdr.hidden_size != D ||
+            hdr.hc_count != H ||
+            hdr.rank == 0U || hdr.rank > STRATA_QWEN_FLASH_STEER_MAX_RANK ||
+            hdr.mode > STRATA_QWEN_FLASH_STEER_MODE_COS_TRIG_PUSH ||
+            hdr.hook_flags == 0U || (hdr.hook_flags & ~allowed_hooks) != 0U ||
+            hdr.data_bytes != fsz ||
+            (hdr.pre_layer_mask & ~valid_mask) != 0ULL ||
+            (hdr.post_layer_mask & ~valid_mask) != 0ULL ||
+            (eff_pre | eff_post) == 0ULL) {
+            ::close(fd);
+            std::fprintf(stderr, "[strata_qwen_flash_gpu] ERROR: v2 steer overlay header mismatch in `%s`\n", resolved);
+            return -4;
+        }
+        if ((eff_pre != 0ULL && eng->pso_hc_res_add_steer_rmsnorm == nil) ||
+            (eff_post != 0ULL && eng->pso_hc_steer_erasure_inplace == nil)) {
+            ::close(fd);
+            std::fprintf(stderr, "[strata_qwen_flash_gpu] ERROR: v2 steer Metal PSO unavailable\n");
+            return -5;
+        }
+
+        const uint64_t need_basis  = static_cast<uint64_t>(nl) * H * hdr.rank * D * sizeof(float);
+        const uint64_t need_params = static_cast<uint64_t>(nl) * H * hdr.rank * 4ULL * sizeof(float);
+        auto check_slice = [&](uint64_t off, uint64_t bytes, uint64_t need) -> bool {
+            return off >= STRATA_QWEN_FLASH_PAGE_BYTES &&
+                   (off % STRATA_QWEN_FLASH_TENSOR_ALIGN) == 0ULL &&
+                   bytes == need &&
+                   off <= fsz && bytes <= (fsz - off);
+        };
+        if (eff_pre != 0ULL) {
+            if (!check_slice(hdr.pre_basis_off, hdr.pre_basis_bytes, need_basis) ||
+                !check_slice(hdr.pre_params_off, hdr.pre_params_bytes, need_params)) {
+                ::close(fd);
+                std::fprintf(stderr, "[strata_qwen_flash_gpu] ERROR: v2 pre-hook slice bounds/alignment invalid in `%s`\n", resolved);
+                return -5;
+            }
+        }
+        if (eff_post != 0ULL) {
+            if (!check_slice(hdr.post_basis_off, hdr.post_basis_bytes, need_basis) ||
+                !check_slice(hdr.post_params_off, hdr.post_params_bytes, need_params)) {
+                ::close(fd);
+                std::fprintf(stderr, "[strata_qwen_flash_gpu] ERROR: v2 post-hook slice bounds/alignment invalid in `%s`\n", resolved);
+                return -5;
+            }
+        }
+
+        @autoreleasepool {
+            (void)sqf_drain_pending_fix(eng);
+            id<MTLBuffer> buf = [eng->device newBufferWithLength:static_cast<NSUInteger>(fsz)
+                                                         options:MTLResourceStorageModeShared];
+            if (!buf) {
+                ::close(fd);
+                return -6;
+            }
+            if (!read_exact_fd([buf contents], static_cast<size_t>(fsz), 0ULL)) {
+                ::close(fd);
+                return -6;
+            }
+            ::close(fd);
+            if (eng->residency_set) {
+                if (eng->b_alt_out) [eng->residency_set removeAllocation:eng->b_alt_out];
+                [eng->residency_set addAllocation:buf];
+                [eng->residency_set commit];
+            }
+            eng->b_alt_out                 = buf;
+            eng->alt_out_bytes             = fsz;
+            eng->alt_attn_mask             = 0ULL;
+            eng->alt_shared_mask           = 0ULL;
+            std::memset(eng->alt_attn_qmat, 0, sizeof(eng->alt_attn_qmat));
+            std::memset(eng->alt_shared_slice, 0, sizeof(eng->alt_shared_slice));
+            eng->alt_steer_loaded          = true;
+            eng->alt_steer_rank            = hdr.rank;
+            eng->alt_steer_mode            = hdr.mode;
+            eng->alt_steer_hook_flags      = hdr.hook_flags;
+            eng->alt_steer_pre_mask        = eff_pre;
+            eng->alt_steer_post_mask       = eff_post;
+            eng->alt_steer_pre_basis_off   = hdr.pre_basis_off;
+            eng->alt_steer_pre_params_off  = hdr.pre_params_off;
+            eng->alt_steer_post_basis_off  = hdr.post_basis_off;
+            eng->alt_steer_post_params_off = hdr.post_params_off;
+            eng->alt_out_active            = false;
+        }
+        return 0;
+    }
+
+    ::close(fd);
+    std::fprintf(stderr, "[strata_qwen_flash_gpu] ERROR: unsupported overlay version %u in `%s`\n",
+                 probe.version, resolved);
+    return -4;
+}
+
+void strata_qwen_flash_gpu_set_alt_out(StrataQwenFlashGpuEngine* eng, bool enable) {
+    if (!eng) return;
+    eng->alt_out_active = enable && sqf_alt_overlay_available(eng);
+}
+
+bool strata_qwen_flash_gpu_has_alt_out(const StrataQwenFlashGpuEngine* eng) {
+    return sqf_alt_overlay_available(eng);
+}
+
+uint64_t strata_qwen_flash_gpu_alt_out_bytes(const StrataQwenFlashGpuEngine* eng) {
+    return (eng && eng->b_alt_out != nil) ? eng->alt_out_bytes : 0ULL;
+}
+
+int strata_qwen_flash_gpu_load_dflash2(StrataQwenFlashGpuEngine* eng, const char* sidecar_path) {
+    if (!eng || !sidecar_path || sidecar_path[0] == '\0') return -1;
+    @autoreleasepool {
+        (void)sqf_drain_pending_fix(eng);
+        StrataDFlash2Sidecar sc{};
+        if (strata_dflash2_load_sidecar(sidecar_path, &sc) != 0) {
+            return -2;
+        }
+        const StrataDFlash2Config& dc = sc.hdr.cfg;
+        if (dc.hidden_size != eng->cfg.hidden_size ||
+            dc.vocab_size_unpadded != eng->cfg.vocab_size ||
+            dc.num_layers == 0U || dc.num_layers > STRATA_DFLASH2_MAX_LAYERS ||
+            dc.num_taps == 0U || dc.num_taps > STRATA_DFLASH2_MAX_TAPS ||
+            dc.block_size < 2U || dc.block_size > STRATA_DFLASH2_BLOCK_SIZE ||
+            dc.head_dim != 128U || dc.num_key_value_heads == 0U || (dc.num_attention_heads % dc.num_key_value_heads) != 0U) {
+            std::fprintf(stderr,
+                         "[strata_qwen_flash_gpu] DFlash2 sidecar geometry mismatch: H=%u (eng %u) V=%u (eng %u) L=%u taps=%u blk=%u\n",
+                         dc.hidden_size, eng->cfg.hidden_size, dc.vocab_size_unpadded, eng->cfg.vocab_size,
+                         dc.num_layers, dc.num_taps, dc.block_size);
+            strata_dflash2_free_sidecar(&sc);
+            return -3;
+        }
+        uint32_t cap_layers[STRATA_DFLASH2_MAX_TAPS] = {};
+        for (uint32_t ti = 0U; ti < dc.num_taps; ++ti) {
+            const uint32_t tid = strata_dflash2_target_layer_id(&sc.hdr, ti);
+            // Qwen4 MoE tap convention (`omlx#6059` / `language.py:5514`): feature for `target_layer_id` is
+            // layer `target_layer_id + 1`'s `attn_hyper_connection` mixed output (`b_x_in_f16`).
+            if (tid + 1U >= eng->cfg.num_hidden_layers) {
+                std::fprintf(stderr, "[strata_qwen_flash_gpu] DFlash2 tap layer %u+1 out of range (%u)\n",
+                             tid, eng->cfg.num_hidden_layers);
+                strata_dflash2_free_sidecar(&sc);
+                return -4;
+            }
+            cap_layers[ti] = tid + 1U;
+        }
+
+        if (!eng->pso_df2_capture_tap_f16 || !eng->pso_df2_taps_gather_f16 || !eng->pso_df2_rmsnorm ||
+            !eng->pso_df2_ctx_kv_scatter || !eng->pso_df2_grouped_conv || !eng->pso_df2_conv_res_rmsnorm ||
+            !eng->pso_df2_swiglu || !eng->pso_df2_block_qk_prep || !eng->pso_df2_attn_part_sh ||
+            !eng->pso_df2_attn_merge || !eng->pso_df2_top16_part_radix || !eng->pso_df2_top16_merge ||
+            !eng->pso_df2_select) {
+            std::fprintf(stderr, "[strata_qwen_flash_gpu] DFlash2 Metal PSOs not initialized\n");
+            strata_dflash2_free_sidecar(&sc);
+            return -5;
+        }
+
+        id<MTLDevice> dev = eng->device;
+        (void)posix_madvise(sc.base, sc.size, POSIX_MADV_WILLNEED);
+        id<MTLBuffer> b_df2 = nil;
+        if ((reinterpret_cast<uintptr_t>(sc.base) % STRATA_QWEN_FLASH_PAGE_BYTES) == 0U &&
+            (sc.size % STRATA_QWEN_FLASH_PAGE_BYTES) == 0U) {
+            b_df2 = [dev newBufferWithBytesNoCopy:sc.base
+                                           length:sc.size
+                                          options:MTLResourceStorageModeShared
+                                      deallocator:nil];
+        }
+        if (!b_df2) {
+            b_df2 = [dev newBufferWithBytes:sc.base length:sc.size options:MTLResourceStorageModeShared];
+        }
+        if (!b_df2) {
+            strata_dflash2_free_sidecar(&sc);
+            return -6;
+        }
+
+        if (eng->dflash2_sidecar.base) {
+            if (@available(macOS 15.0, *)) {
+                if (eng->residency_set) {
+                    if (eng->b_dflash2) [eng->residency_set removeAllocation:eng->b_dflash2];
+                    if (eng->b_df2_q4)  [eng->residency_set removeAllocation:eng->b_df2_q4];
+                    [eng->residency_set commit];
+                }
+            }
+            eng->b_dflash2         = nil;
+            eng->b_df2_q4          = nil;
+            eng->df2_q4_mlp_ready  = false;
+            eng->df2_q4_attn_ready = false;
+            strata_dflash2_free_sidecar(&eng->dflash2_sidecar);
+        }
+
+        const uint32_t H     = dc.hidden_size;
+        const uint32_t INTER = dc.intermediate_size;
+        const uint32_t nt    = dc.num_taps;
+        const uint32_t q_dim = dc.num_attention_heads * dc.head_dim;
+        const uint32_t kv_d  = dc.num_key_value_heads * dc.head_dim;
+        const uint32_t P_chk = std::max<uint32_t>(eng->prefill_chunk_cap, kSqfDf2IngestChunkMax);
+        const uint32_t V     = eng->cfg.vocab_size;
+
+        NSMutableArray<id<MTLBuffer>>* added = [NSMutableArray array];
+        auto alloc_priv_track = [&](id<MTLBuffer> __strong& dst, size_t bytes) -> bool {
+            if (dst && [dst length] >= bytes) return true;
+            id<MTLBuffer> nb = sqf_alloc_private_aligned(dev, bytes);
+            if (!nb) return false;
+            dst = nb;
+            [added addObject:nb];
+            return true;
+        };
+        auto alloc_sh_track = [&](id<MTLBuffer> __strong& dst, size_t bytes) -> bool {
+            if (dst && [dst length] >= bytes) return true;
+            id<MTLBuffer> nb = sqf_alloc_shared_prefaulted(dev, bytes);
+            if (!nb) return false;
+            dst = nb;
+            [added addObject:nb];
+            return true;
+        };
+
+        const size_t logits_elems = std::max<size_t>(
+            112ULL * static_cast<size_t>(kFrSpecShortlistSize),
+            static_cast<size_t>(kMaxSpecBatch) * static_cast<size_t>(V));
+        bool ok = true;
+        ok = ok && alloc_sh_track(eng->b_df2_inv_freq,     64ULL * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_taps_chunk, static_cast<size_t>(P_chk) * nt * H * sizeof(uint16_t));
+        ok = ok && alloc_priv_track(eng->b_df2_taps_f16,   static_cast<size_t>(kSqfDf2IngestChunkMax) * nt * H * sizeof(uint16_t));
+        ok = ok && alloc_priv_track(eng->b_df2_c1_f32,     static_cast<size_t>(kSqfDf2IngestChunkMax) * H * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_ctx_f16,    static_cast<size_t>(kSqfDf2IngestChunkMax) * H * sizeof(uint16_t));
+        ok = ok && alloc_priv_track(eng->b_df2_x_f32,      128ULL * H * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_h_f16,      128ULL * H * sizeof(uint16_t));
+        ok = ok && alloc_priv_track(eng->b_df2_h_f32,      128ULL * H * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_hconv_f16,  128ULL * H * sizeof(uint16_t));
+        ok = ok && alloc_priv_track(eng->b_df2_dyn_f32,    128ULL * 4ULL * (H / 16U) * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_q_raw,      128ULL * q_dim * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_k_raw,      static_cast<size_t>(kSqfDf2IngestChunkMax) * kv_d * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_v_raw,      static_cast<size_t>(kSqfDf2IngestChunkMax) * kv_d * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_q_f32,      128ULL * q_dim * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_kb_f16,     128ULL * kv_d * sizeof(uint16_t));
+        ok = ok && alloc_priv_track(eng->b_df2_vb_f16,     128ULL * kv_d * sizeof(uint16_t));
+        ok = ok && alloc_priv_track(eng->b_df2_part_m,     static_cast<size_t>(kSqfDf2AttnPartRows) * dc.num_attention_heads * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_part_l,     static_cast<size_t>(kSqfDf2AttnPartRows) * dc.num_attention_heads * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_part_o,     static_cast<size_t>(kSqfDf2AttnPartRows) * dc.num_attention_heads * dc.head_dim * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_att_f16,    128ULL * q_dim * sizeof(uint16_t));
+        ok = ok && alloc_priv_track(eng->b_df2_proj_f32,   128ULL * H * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_gate_f32,   128ULL * INTER * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_up_f32,     128ULL * INTER * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_act_f16,    128ULL * INTER * sizeof(uint16_t));
+        ok = ok && alloc_priv_track(eng->b_df2_sel_g,      128ULL * STRATA_DFLASH2_SELECTOR_RANK * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_draft_logits, logits_elems * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_top16_pv,   112ULL * 64ULL * 16ULL * sizeof(float));
+        ok = ok && alloc_priv_track(eng->b_df2_top16_pi,   112ULL * 64ULL * 16ULL * sizeof(uint32_t));
+        ok = ok && alloc_priv_track(eng->b_df2_cand,       112ULL * 32ULL * sizeof(uint32_t));
+        ok = ok && alloc_sh_track(eng->b_df2_tok_ids,      128ULL * sizeof(uint32_t));
+        ok = ok && alloc_sh_track(eng->b_df2_ingest_meta,  static_cast<size_t>(P_chk) * sizeof(SqfDf2IngestMetaHost));
+        ok = ok && alloc_sh_track(eng->b_df2_hold_streams, static_cast<size_t>(kSqfDf2MaxHoldB) * sizeof(SqfDf2HoldStreamMetaHost));
+        ok = ok && alloc_sh_track(eng->b_df2_draft_keys,   static_cast<size_t>(kSqfDf2MaxHoldB) * sizeof(SqfDf2DraftKeyHost));
+        ok = ok && alloc_sh_track(eng->b_df2_walk,         static_cast<size_t>(kSqfDf2MaxHoldB) * sizeof(SqfDf2WalkOutHost));
+        if (!ok) {
+            strata_dflash2_free_sidecar(&sc);
+            return -7;
+        }
+
+        {
+            float* inv_f = reinterpret_cast<float*>([eng->b_df2_inv_freq contents]);
+            const double theta = (dc.rope_theta > 0.0f) ? static_cast<double>(dc.rope_theta) : 10000000.0;
+            for (uint32_t i = 0U; i < 64U; ++i) {
+                inv_f[i] = static_cast<float>(std::pow(theta, -2.0 * static_cast<double>(i) / 128.0));
+            }
+        }
+
+        // Optional Stage 3 on-load GPU Q8_0 -> Q4_A repack of DFlash2 5L backbone (mode 1=MLP, 2=All-7)
+        eng->df2_q4_mlp_ready  = false;
+        eng->df2_q4_attn_ready = false;
+        eng->b_df2_q4          = nil;
+        if (eng->df2_q4_repack_mode > 0 && eng->pso_repack_q8_to_q4a != nil) {
+            const bool want_attn = (eng->df2_q4_repack_mode >= 2);
+            bool all_ok = true;
+            for (uint32_t l = 0U; l < dc.num_layers; ++l) {
+                const StrataDFlash2LayerDesc& ld = sc.hdr.layers[l];
+                auto chk = [](const StrataDFlash2TensorSlice& sl) {
+                    return sl.dtype == STRATA_DFLASH2_DTYPE_Q8_0 && ((sl.shape1 % 64U) == 0U) && ((sl.shape0 % 64U) == 0U);
+                };
+                if (!chk(ld.gate_proj) || !chk(ld.up_proj) || !chk(ld.down_proj)) all_ok = false;
+                if (want_attn && (!chk(ld.q_proj) || !chk(ld.k_proj) || !chk(ld.v_proj) || !chk(ld.o_proj))) all_ok = false;
+            }
+            if (all_ok) {
+                struct RepackJob {
+                    StrataDFlash2TensorSlice   src;
+                    StrataQwenFlashQuantMatrix* dst;
+                };
+                std::vector<RepackJob> jobs;
+                uint64_t cursor = 0ULL;
+                auto add_job = [&](const StrataDFlash2TensorSlice& sl, StrataQwenFlashQuantMatrix* dst) {
+                    const uint32_t R = sl.shape0, C = sl.shape1;
+                    const uint64_t wb = static_cast<uint64_t>(R) * (C / 2ULL);
+                    const uint64_t sb = static_cast<uint64_t>(R) * (C / 64ULL) * sizeof(uint16_t);
+                    StrataQwenFlashQuantMatrix qm{};
+                    qm.rows_logical = R;
+                    qm.rows_padded  = R;
+                    qm.cols         = C;
+                    qm.group_size   = 64U;
+                    qm.weight_off   = cursor; cursor = sqf_align_256(cursor + wb);
+                    qm.scales_off   = cursor; cursor = sqf_align_256(cursor + sb);
+                    qm.biases_off   = cursor; cursor = sqf_align_256(cursor + sb);
+                    qm.weight_bytes = wb;
+                    qm.scales_bytes = sb;
+                    qm.biases_bytes = sb;
+                    *dst = qm;
+                    jobs.push_back({sl, dst});
+                };
+                for (uint32_t l = 0U; l < dc.num_layers; ++l) {
+                    const StrataDFlash2LayerDesc& ld = sc.hdr.layers[l];
+                    add_job(ld.gate_proj, &eng->df2_q4_gate[l]);
+                    add_job(ld.up_proj,   &eng->df2_q4_up[l]);
+                    add_job(ld.down_proj, &eng->df2_q4_down[l]);
+                    if (want_attn) {
+                        add_job(ld.q_proj, &eng->df2_q4_q[l]);
+                        add_job(ld.k_proj, &eng->df2_q4_k[l]);
+                        add_job(ld.v_proj, &eng->df2_q4_v[l]);
+                        add_job(ld.o_proj, &eng->df2_q4_o[l]);
+                    }
+                }
+                id<MTLBuffer> bq4 = sqf_alloc_private_aligned(dev, static_cast<size_t>(cursor));
+                if (bq4 != nil) {
+                    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                    [e setComputePipelineState:eng->pso_repack_q8_to_q4a];
+                    for (const RepackJob& j : jobs) {
+                        uint64_t sw = 0ULL, ss = 0ULL, sb_u = 0ULL;
+                        strata_dflash2_slice_sub_offsets(&j.src, &sw, &ss, &sb_u);
+                        SqfGemvBatchParamsHost rp{1U, j.src.shape0, j.src.shape1, 0U};
+                        [e setBuffer:b_df2 offset:static_cast<NSUInteger>(sw) atIndex:0];
+                        [e setBuffer:b_df2 offset:static_cast<NSUInteger>(ss) atIndex:1];
+                        [e setBuffer:bq4 offset:static_cast<NSUInteger>(j.dst->weight_off) atIndex:2];
+                        [e setBuffer:bq4 offset:static_cast<NSUInteger>(j.dst->scales_off) atIndex:3];
+                        [e setBuffer:bq4 offset:static_cast<NSUInteger>(j.dst->biases_off) atIndex:4];
+                        [e setBytes:&rp length:sizeof(rp) atIndex:5];
+                        [e dispatchThreadgroups:MTLSizeMake(j.src.shape0, j.src.shape1 / 64U, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    }
+                    [e endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if ([cb status] != MTLCommandBufferStatusError) {
+                        eng->b_df2_q4          = bq4;
+                        eng->df2_q4_mlp_ready  = true;
+                        eng->df2_q4_attn_ready = want_attn;
+                        [added addObject:bq4];
+                        // Advise OS to reclaim unused mmap pages of replaced Q8_0 slices (reduces UMA RAM by ~140+ MiB!)
+                        const size_t pg = STRATA_QWEN_FLASH_PAGE_BYTES;
+                        for (const RepackJob& j : jobs) {
+                            const uintptr_t p0 = (reinterpret_cast<uintptr_t>(sc.base) + j.src.offset + pg - 1U) & ~(pg - 1U);
+                            const uintptr_t p1 = (reinterpret_cast<uintptr_t>(sc.base) + j.src.offset + j.src.bytes) & ~(pg - 1U);
+                            if (p1 > p0) (void)posix_madvise(reinterpret_cast<void*>(p0), p1 - p0, POSIX_MADV_DONTNEED);
+                        }
+                    }
+                }
+            }
+        }
+
+        [added addObject:b_df2];
+        if (@available(macOS 15.0, *)) {
+            if (eng->residency_set) {
+                for (id<MTLBuffer> b in added) [eng->residency_set addAllocation:b];
+                [eng->residency_set commit];
+            }
+        }
+
+        eng->dflash2_sidecar      = sc;
+        eng->b_dflash2            = b_df2;
+        eng->dflash2_mapped_bytes = static_cast<uint64_t>(sc.size);
+        eng->dflash2_enabled      = true;
+        for (uint32_t ti = 0U; ti < dc.num_taps; ++ti) eng->dflash2_capture_layers[ti] = cap_layers[ti];
+
+        if (eng->default_slot) (void)sqf_ensure_slot_df2_ring(eng, eng->default_slot);
+        if (eng->bound_slot && eng->bound_slot != eng->default_slot) (void)sqf_ensure_slot_df2_ring(eng, eng->bound_slot);
+
+        sqf_vcap_init_banks(eng);
+        return 0;
+    }
+}
+
+bool strata_qwen_flash_gpu_has_dflash2(const StrataQwenFlashGpuEngine* eng) {
+    return eng && eng->dflash2_enabled && eng->b_dflash2 != nil;
+}
+
+uint64_t strata_qwen_flash_gpu_dflash2_mapped_bytes(const StrataQwenFlashGpuEngine* eng) {
+    return (eng && eng->dflash2_enabled) ? eng->dflash2_mapped_bytes : 0ULL;
+}
+
+int strata_qwen_flash_gpu_dflash2_hold_parity_test(
+    StrataQwenFlashGpuEngine* eng,
+    const uint16_t*           taps_f16,
+    uint32_t                  ctx_len,
+    uint32_t                  anchor_id,
+    uint32_t                  block_len,
+    float                     temperature,
+    uint64_t                  seed,
+    bool                      use_frspec,
+    uint32_t*                 draft_ids_out,
+    float*                    chances_out,
+    float*                    h_out_f32,
+    double*                   hold_ms_out
+) {
+    if (!eng || !eng->dflash2_enabled || !taps_f16 || ctx_len == 0U || !draft_ids_out || !chances_out) return -1;
+    @autoreleasepool {
+        (void)sqf_drain_pending_fix(eng);
+        const StrataDFlash2Header& dh = eng->dflash2_sidecar.hdr;
+        const uint32_t blk    = std::clamp<uint32_t>(block_len, 2U, dh.cfg.block_size);
+        const uint32_t H      = dh.cfg.hidden_size;
+        const uint32_t TnH    = dh.cfg.num_taps * H;
+        const uint64_t rbytes = sqf_df2_ring_bytes_for_hdr(dh);
+        id<MTLBuffer>  tmp_ring = sqf_alloc_private_aligned(eng->device, static_cast<size_t>(rbytes));
+        id<MTLBuffer>  tmp_taps = sqf_alloc_shared_prefaulted(eng->device, static_cast<size_t>(ctx_len) * TnH * sizeof(uint16_t));
+        id<MTLBuffer>  tmp_h32  = h_out_f32
+            ? sqf_alloc_shared_prefaulted(eng->device, static_cast<size_t>(blk - 1U) * H * sizeof(float))
+            : nil;
+        if (!tmp_ring || !tmp_taps || (h_out_f32 && !tmp_h32)) return -2;
+        std::memcpy([tmp_taps contents], taps_f16, static_cast<size_t>(ctx_len) * TnH * sizeof(uint16_t));
+
+        id<MTLCommandBuffer>         cb_ing  = [eng->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc_ing = [cb_ing computeCommandEncoder];
+        sqf_encode_dflash2_ctx_ingest_single(enc_ing, eng, tmp_ring, tmp_taps, 0U, 0U, ctx_len);
+        [enc_ing endEncoding];
+        [cb_ing commit];
+        [cb_ing waitUntilCompleted];
+        if ([cb_ing status] == MTLCommandBufferStatusError) return -3;
+
+        SqfDf2HoldStreamMetaHost sm{};
+        sm.ring_addr  = [tmp_ring gpuAddress];
+        sm.anchor_pos = ctx_len;
+        sm.from_pos   = (ctx_len > dh.cfg.sliding_window) ? (ctx_len - dh.cfg.sliding_window) : 0U;
+        sm.ctx_end    = ctx_len;
+        sm.anchor_id  = anchor_id;
+
+        SqfDf2DraftKeyHost key{};
+        key.seed       = seed;
+        key.inv_t      = (temperature > 0.0f) ? (1.0f / temperature) : 0.0f;
+        key.anchor_pos = ctx_len;
+        key.bv_mode    = (temperature > 0.0f) ? 1U : 0U;
+
+        std::vector<id<MTLResource>> ring_res = {tmp_ring};
+        id<MTLCommandBuffer>         cb_hold  = [eng->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc_hold = [cb_hold computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        sqf_encode_dflash2_hold_batch(enc_hold, eng, &sm, &key, 1U, blk, ring_res,
+                                      /*force_frspec=*/use_frspec,
+                                      /*write_last_f32=*/(h_out_f32 != nullptr));
+        [enc_hold endEncoding];
+        if (tmp_h32) {
+            id<MTLBlitCommandEncoder> bl = [cb_hold blitCommandEncoder];
+            [bl copyFromBuffer:eng->b_df2_h_f32
+                  sourceOffset:0U
+                      toBuffer:tmp_h32
+             destinationOffset:0U
+                          size:static_cast<size_t>(blk - 1U) * H * sizeof(float)];
+            [bl endEncoding];
+        }
+        [cb_hold commit];
+        [cb_hold waitUntilCompleted];
+        if ([cb_hold status] == MTLCommandBufferStatusError) return -4;
+
+        const SqfDf2WalkOutHost* walk = reinterpret_cast<const SqfDf2WalkOutHost*>([eng->b_df2_walk contents]);
+        for (uint32_t j = 0U; j < 7U; ++j) {
+            draft_ids_out[j] = (j < walk->num_drafts) ? walk->draft_ids[j] : 0U;
+            chances_out[j]   = (j < walk->num_drafts) ? walk->chances[j]   : 0.0f;
+        }
+        if (h_out_f32 && tmp_h32) {
+            std::memcpy(h_out_f32, [tmp_h32 contents], static_cast<size_t>(blk - 1U) * H * sizeof(float));
+        }
+        if (hold_ms_out) {
+            *hold_ms_out = ([cb_hold GPUEndTime] - [cb_hold GPUStartTime]) * 1000.0;
+        }
+        return 0;
+    }
+}
+
 int strata_qwen_flash_gpu_spec_decode_step(
     StrataQwenFlashGpuEngine*            eng,
     uint32_t                             pending_token_id,
@@ -7212,7 +15531,11 @@ int strata_qwen_flash_gpu_spec_decode_step(
 ) {
     if (!eng || !emitted_tokens_out || !num_emitted_out) return -1;
 
-    if (draft_k == 0U || !eng->cfg.has_mtp || !eng->hdr1.mtp.enabled || eng->seq_pos == 0U) {
+    const bool has_df2_drafter =
+        eng->dflash2_enabled && eng->bound_slot && strata_qwen_flash_slot_dflash2_synced(eng->bound_slot);
+    const bool has_mtp_drafter = eng->cfg.has_mtp && eng->hdr1.mtp.enabled;
+
+    if (draft_k == 0U || (!has_df2_drafter && !has_mtp_drafter) || eng->seq_pos == 0U) {
         uint32_t next_tok = 0U;
         int rc = strata_qwen_flash_gpu_decode_step(eng, pending_token_id, sampling, &next_tok, nullptr);
         if (rc != 0) return rc;
@@ -7225,7 +15548,8 @@ int strata_qwen_flash_gpu_spec_decode_step(
     if (draft_k > STRATA_QWEN_FLASH_MAX_SPEC_DRAFT_K) {
         draft_k = STRATA_QWEN_FLASH_MAX_SPEC_DRAFT_K;
     }
-    if (eng->spec_tree_enabled && draft_k == 3U && !eng->kv_paged &&
+    if (!has_df2_drafter && eng->spec_tree_enabled && draft_k == 3U && !eng->kv_paged &&
+        !sqf_use_ple_uma(eng) && eng->kv_dtype == STRATA_QWEN_FLASH_KV_DTYPE_F16 &&
         (eng->seq_pos + 7U <= eng->max_seq_len)) {
         return sqf_spec_tree_decode_step_impl(
             eng, pending_token_id, sampling,
@@ -7243,23 +15567,40 @@ int strata_qwen_flash_gpu_spec_decode_step(
     }
 
     @autoreleasepool {
-        const uint32_t D          = eng->cfg.hidden_size;
-        const uint32_t H          = eng->cfg.hc_count;
-        const uint32_t hc_dim     = H * D;
-        const uint32_t V          = eng->cfg.vocab_size;
-        const uint32_t num_layers = eng->cfg.num_hidden_layers;
-        const uint32_t cur_pos    = eng->seq_pos; // P >= 1
-        const bool     is_greedy  = (!sampling) || sampling->greedy || (sampling->temperature <= 0.0f);
-        uint32_t       split_ple  = (eng->cfg.has_ple && eng->cfg.ple_layer_idx > 0U && eng->cfg.ple_layer_idx < num_layers)
-                                        ? eng->cfg.ple_layer_idx : 0U;
+        // Observe completed deferred hardware GPU timings from previous spin-fenced round into VCAP
+        sqf_flush_deferred_vcap_timings(eng, /*wait_if_needed=*/false);
 
-        // 1. Phase E1 Zero-Cost Rolling 4-Gram Suffix Drafter + 3-State SpecCtl Adaptive-K (`CooldownK0` / `ActiveProbe` / `HighConfFused`)
+        const uint32_t D           = eng->cfg.hidden_size;
+        const uint32_t H           = eng->cfg.hc_count;
+        const uint32_t hc_dim      = H * D;
+        const uint32_t num_layers  = eng->cfg.num_hidden_layers;
+        const uint32_t cur_pos     = eng->seq_pos; // P >= 1
+        const bool     is_greedy   = (!sampling) || sampling->greedy || (sampling->temperature <= 0.0f);
+        const bool     use_ple_uma = sqf_use_ple_uma(eng);
+        uint32_t       split_ple   = (!use_ple_uma && eng->cfg.has_ple &&
+                                      eng->cfg.ple_layer_idx > 0U && eng->cfg.ple_layer_idx < num_layers)
+                                         ? eng->cfg.ple_layer_idx : 0U;
+        const uint32_t prev_ple_before[2] = {eng->ple_prev_tokens[0], eng->ple_prev_tokens[1]};
+
+        // 1. Zero-Cost Rolling 4-Gram Suffix Drafter + Shared-Cost Context-Bucketed VCAP (`0.00000 KL` invariant!)
+        //    Supports BOTH Causal DFlash2 (`block_len = min(8, verify_next + 2)`) AND Native 1-Layer MTP!
+        uint32_t vcap_bkt = 0U;
+        StrataDFlash2VcapPlanner* solo_planner =
+            strata_dflash2_vcap_bank_table(&eng->vcap_solo_bank, cur_pos, &vcap_bkt);
+
         uint32_t ng_drafts[kMaxSpecBatch] = {};
-        uint32_t eff_k      = draft_k;
-        bool     used_ngram = false;
-        bool     high_conf  = false;
+        uint32_t eff_k         = draft_k;
+        bool     used_ngram    = false;
+        bool     used_df2      = false;
+        uint32_t df2_block_len = 0U;
+        SqfDf2WalkOutHost df2_walk{};
+        bool     high_conf     = false;
+        bool     used_vcap     = false;
+        float    vcap_raw_chances[STRATA_DFLASH2_MAX_DRAFT_K] = {};
         if (eng->ngram_draft_enabled && eng->bound_slot) {
-            const uint32_t ng_k = sqf_ngram_propose(eng->bound_slot, pending_token_id, draft_k, ng_drafts);
+            const uint32_t ng_k = eng->sam_enabled
+                ? sqf_sam_propose(eng->bound_slot, pending_token_id, draft_k, eng->sam_min_len, ng_drafts)
+                : sqf_ngram_propose(eng->bound_slot, pending_token_id, draft_k, ng_drafts);
             if (ng_k > 0U) {
                 used_ngram = true;
                 eff_k      = ng_k;
@@ -7267,27 +15608,234 @@ int strata_qwen_flash_gpu_spec_decode_step(
                 --eng->bound_slot->ngram_cooldown;
             }
         }
-        if (!used_ngram && eng->adaptive_k_enabled) {
+        if (!used_ngram && !has_df2_drafter && eng->vcap_enabled) {
+            // Pre-Draft Context-Only VCAP for Sequential MTP (`hold_already_paid = false`):
+            // width depends ONLY on completed prior rounds (`after_full` + per-slot memory) -> provable `0.00000 KL`!
+            used_vcap = true;
+            const uint32_t cap_k = std::min<uint32_t>(draft_k, STRATA_DFLASH2_MAX_DRAFT_K);
+            for (uint32_t j = 0U; j < cap_k; ++j) {
+                const double pj = strata_dflash2_accept_chance(
+                    &eng->vcap_solo_bank.accept,
+                    eng->bound_slot ? &eng->bound_slot->vcap_accept : nullptr,
+                    j);
+                vcap_raw_chances[j] = static_cast<float>(std::clamp(pj, 0.02, 0.98));
+            }
+            if (eng->bound_slot && eng->bound_slot->vcap_skip_cd > 0U) {
+                --eng->bound_slot->vcap_skip_cd;
+                eff_k = 0U;
+            } else {
+                StrataDFlash2VcapStreamInput vin{};
+                vin.eligible_to_draft     = true;
+                vin.sampled               = !is_greedy;
+                vin.max_draft_k           = cap_k;
+                vin.chances_precalibrated = true;
+                for (uint32_t j = 0U; j < cap_k; ++j) vin.raw_chances[j] = vcap_raw_chances[j];
+                StrataDFlash2VcapPlanResult vplan{};
+                if (strata_dflash2_vcap_plan_round_ex(&eng->vcap_solo_bank, cur_pos, &vin, 1U,
+                                                      /*hold_already_paid=*/false, 0U, &vplan) == 0) {
+                    eff_k = std::min<uint32_t>(vplan.verify_drafts[0], draft_k);
+                    if (eng->bound_slot) {
+                        eff_k = strata_dflash2_vcap_maybe_probe(
+                            &eng->vcap_solo_bank, cur_pos, &eng->bound_slot->vcap_accept,
+                            vcap_raw_chances, true, !is_greedy, cap_k, eff_k, /*hold_already_paid=*/false);
+                    }
+                    if (eff_k == 0U && eng->bound_slot) {
+                        if (eng->bound_slot->vcap_skip_cd == 0U && eng->bound_slot->vcap_gain_ema < 1.02) {
+                            eff_k = std::min<uint32_t>(draft_k, 2U);
+                        } else {
+                            eng->bound_slot->vcap_skip_cd = std::min<uint32_t>(16U, eng->bound_slot->vcap_skip_backoff);
+                            eng->bound_slot->vcap_skip_backoff = std::min<uint32_t>(16U, eng->bound_slot->vcap_skip_backoff * 2U);
+                        }
+                    }
+                }
+            }
+        } else if (!used_ngram && !has_df2_drafter && eng->adaptive_k_enabled) {
             eff_k = sqf_spec_ctl_choose_k(eng, draft_k, &high_conf);
             if (eff_k > draft_k) eff_k = draft_k;
         }
-        const bool     is_cooldown_k0 = (!used_ngram && eff_k == 0U);
-        const uint32_t M              = 1U + eff_k;
+        const uint64_t req_seed       = sampling ? sampling->rng_seed : 12345ULL;
+        uint64_t       bv_verify_nonce = 0ULL;
+        StrataDFlash2BvLaw draft_laws[STRATA_DFLASH2_MAX_DRAFT_K] = {};
 
         uint32_t* mtp_toks_host = reinterpret_cast<uint32_t*>([eng->b_mtp_token_ids contents]);
-        if (eng->kv_paged) sqf_paged_step_begin(eng, cur_pos + M - 1U);
 
         const uint32_t mtp_base_pos = (eng->mtp_seq_pos < cur_pos) ? eng->mtp_seq_pos : (cur_pos - 1U);
         double prof_draft_gpu_ms = 0.0;
         double draft_gpu_ms      = 0.0;
         float  draft_mean_pmax   = 0.0f;
         uint32_t verify_tokens[kMaxSpecBatch] = {};
-        const uint32_t snap_mask = (eff_k > 0U) ? ((1U << eff_k) - 1U) : 0U;
 
         const bool will_prof_this_step = eng->prof_enabled && ((eng->prof_decode_step_cnt + 1U) == 15U);
-        // Zero-bubble `cb_draft -> cb0(Embed + Layer 0)` pipeline on ALL non-paged MTP steps (both ActiveProbe & HighConfFused)!
+
+        // Causal DFlash2 Hold executes BEFORE finalizing `eff_k` so post-hold VCAP sees live context-only chances!
+        if (!used_ngram && has_df2_drafter) {
+            used_df2  = true;
+            used_vcap = eng->vcap_enabled;
+            const StrataDFlash2Header& dh = eng->dflash2_sidecar.hdr;
+            const uint32_t cap_k = std::min<uint32_t>(draft_k, std::min<uint32_t>(STRATA_DFLASH2_MAX_DRAFT_K, dh.cfg.block_size - 1U));
+            df2_block_len = eng->vcap_enabled
+                ? strata_dflash2_vcap_choose_causal_block(
+                      &eng->vcap_solo_bank, cur_pos, &eng->bound_slot->vcap_accept, cap_k, dh.cfg.block_size)
+                : std::min<uint32_t>(dh.cfg.block_size, cap_k + 1U);
+
+            const bool want_bv_df2 = (!is_greedy) && eng->bv_enabled &&
+                                     (eng->pso_bv_export_sparse_rows != nil) && (eng->pso_bv_export_full_rows != nil);
+            SqfDf2HoldStreamMetaHost hsm{};
+            hsm.ring_addr  = [eng->bound_slot->b_df2_kv_ring gpuAddress];
+            hsm.anchor_pos = cur_pos;
+            hsm.from_pos   = eng->bound_slot->df2_from_pos;
+            hsm.ctx_end    = eng->bound_slot->df2_end_pos;
+            hsm.anchor_id  = pending_token_id;
+
+            SqfDf2DraftKeyHost dkey{};
+            dkey.anchor_pos = cur_pos;
+            if (!is_greedy && sampling) {
+                const uint64_t hnonce = ++eng->bound_slot->df2_hold_nonce;
+                dkey.seed    = strata_dflash2_bv_draft_seed(req_seed, hnonce);
+                dkey.inv_t   = 1.0f / std::max<float>(sampling->temperature, 1e-5f);
+                dkey.bv_mode = want_bv_df2 ? 1U : 0U;
+            } else {
+                dkey.seed    = 0ULL;
+                dkey.inv_t   = 0.0f;
+                dkey.bv_mode = 0U;
+            }
+
+            std::vector<id<MTLResource>> ring_res = {eng->bound_slot->b_df2_kv_ring};
+            const uint64_t hold_t0     = mach_absolute_time();
+            const bool     use_m4_hold = sqf_mtl4_can_use(eng) && !will_prof_this_step;
+            id<MTLComputeCommandEncoder> enc_hold_m4 = use_m4_hold
+                ? sqf_mtl4_begin_slot(eng, 3U, /*drain_m3=*/true, false) : nil;
+            if (enc_hold_m4 != nil) {
+                sqf_mtl4_conc_begin(eng);
+                sqf_encode_dflash2_hold_batch(enc_hold_m4, eng, &hsm, &dkey, 1U, df2_block_len, ring_res);
+                sqf_mtl4_conc_end(eng);
+                std::shared_ptr<SqfMtl4TimingBox> hbox;
+                if (!sqf_mtl4_commit_and_wait(eng, 20.0, 0.0, eng->vcap_enabled ? &hbox : nullptr)) return -4;
+                draft_gpu_ms = sqf_ticks_ms(mach_absolute_time() - hold_t0);
+                if (eng->vcap_enabled && hbox) {
+                    eng->mtl4_prev_hold_box   = hbox;
+                    eng->mtl4_prev_hold_B     = 1U;
+                    eng->mtl4_prev_hold_blk   = df2_block_len;
+                    eng->mtl4_prev_hold_batch = false;
+                    sqf_mtl4_flush_timings(eng);
+                }
+            } else {
+                if (eng->mtl4_last_seq != 0ULL && !sqf_drain_pending_fix(eng)) return -4;
+                id<MTLCommandBuffer>         cb_hold  = [eng->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc_hold = [cb_hold computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                sqf_encode_dflash2_hold_batch(enc_hold, eng, &hsm, &dkey, 1U, df2_block_len, ring_res);
+
+                const uint64_t hold_fence = (!will_prof_this_step) ? sqf_encode_spin_fence(cb_hold, enc_hold, eng) : 0ULL;
+                if (hold_fence == 0ULL) [enc_hold endEncoding];
+                [cb_hold commit];
+
+                if (hold_fence != 0ULL) {
+                    if (!sqf_wait_spin_fence(eng, cb_hold, hold_fence, 20.0, 0.0, cb_hold, false)) return -4;
+                    if ([cb_hold status] == MTLCommandBufferStatusCompleted) {
+                        draft_gpu_ms = ([cb_hold GPUEndTime] - [cb_hold GPUStartTime]) * 1000.0;
+                        if (eng->vcap_enabled && draft_gpu_ms > 0.05) {
+                            strata_dflash2_vcap_bank_observe_hold_blk(&eng->vcap_solo_bank, 1U, df2_block_len, draft_gpu_ms);
+                        }
+                    } else {
+                        draft_gpu_ms = sqf_ticks_ms(mach_absolute_time() - hold_t0);
+                        if (eng->vcap_enabled) {
+                            eng->prev_draft_cb       = cb_hold;
+                            eng->prev_draft_B        = 1U;
+                            eng->prev_draft_steps    = df2_block_len;
+                            eng->prev_draft_is_batch = false;
+                            eng->prev_draft_is_df2   = true;
+                        }
+                    }
+                } else {
+                    [cb_hold waitUntilCompleted];
+                    draft_gpu_ms = ([cb_hold GPUEndTime] - [cb_hold GPUStartTime]) * 1000.0;
+                    if ([cb_hold status] == MTLCommandBufferStatusError) {
+                        NSError* err = [cb_hold error];
+                        std::fprintf(stderr, "[strata_qwen_flash_gpu] DFlash2 Hold error at pos=%u: %s\n",
+                                     cur_pos, err ? [[err localizedDescription] UTF8String] : "unknown");
+                        return -4;
+                    }
+                    if (eng->vcap_enabled && draft_gpu_ms > 0.05) {
+                        strata_dflash2_vcap_bank_observe_hold_blk(&eng->vcap_solo_bank, 1U, df2_block_len, draft_gpu_ms);
+                    }
+                }
+            }
+
+            if (eng->pending_fix_cb) {
+                if (!sqf_drain_pending_fix(eng)) return -4;
+            }
+            df2_walk = *reinterpret_cast<const SqfDf2WalkOutHost*>([eng->b_df2_walk contents]);
+            const uint32_t avail_k = std::min<uint32_t>(draft_k, df2_walk.num_drafts);
+            if (eng->vcap_enabled && avail_k > 0U) {
+                for (uint32_t j = 0U; j < avail_k; ++j) {
+                    vcap_raw_chances[j] = sqf_vcap_blend_df2_chance(
+                        &eng->vcap_solo_bank, solo_planner, &eng->bound_slot->vcap_accept,
+                        !is_greedy, j, df2_walk.chances[j]);
+                }
+                StrataDFlash2VcapStreamInput vin{};
+                vin.eligible_to_draft     = true;
+                vin.sampled               = !is_greedy;
+                vin.max_draft_k           = avail_k;
+                vin.chances_precalibrated = true;
+                for (uint32_t j = 0U; j < avail_k; ++j) vin.raw_chances[j] = vcap_raw_chances[j];
+                StrataDFlash2VcapPlanResult vplan{};
+                if (strata_dflash2_vcap_plan_round_ex(&eng->vcap_solo_bank, cur_pos, &vin, 1U,
+                                                      /*hold_already_paid=*/true, df2_block_len, &vplan) == 0) {
+                    eff_k = std::min<uint32_t>(vplan.verify_drafts[0], avail_k);
+                    eff_k = strata_dflash2_vcap_maybe_probe(
+                        &eng->vcap_solo_bank, cur_pos, &eng->bound_slot->vcap_accept,
+                        vcap_raw_chances, true, !is_greedy, avail_k, eff_k, /*hold_already_paid=*/true);
+                } else {
+                    eff_k = avail_k;
+                }
+            } else {
+                eff_k = avail_k;
+            }
+
+            verify_tokens[0] = pending_token_id;
+            for (uint32_t k = 0U; k < eff_k; ++k) verify_tokens[1U + k] = df2_walk.draft_ids[k];
+
+            if (!is_greedy && eff_k > 0U) {
+                if (want_bv_df2) {
+                    for (uint32_t k = 0U; k < eff_k; ++k) {
+                        strata_dflash2_bv_normalize_f32(
+                            df2_walk.cand_ids[k], df2_walk.q_rows[k],
+                            STRATA_DFLASH2_SELECTOR_TOP_K, &draft_laws[k]);
+                    }
+                } else {
+                    uint32_t* d_ids_h   = reinterpret_cast<uint32_t*>([eng->b_draft_top_ids contents]);
+                    float*    d_probs_h = reinterpret_cast<float*>([eng->b_draft_top_probs contents]);
+                    uint32_t* d_keep_h  = reinterpret_cast<uint32_t*>([eng->b_draft_keep_k contents]);
+                    for (uint32_t k = 0U; k < eff_k; ++k) {
+                        for (uint32_t c = 0U; c < STRATA_DFLASH2_SELECTOR_TOP_K; ++c) {
+                            d_ids_h[k * 64U + c]   = df2_walk.cand_ids[k][c];
+                            d_probs_h[k * 64U + c] = df2_walk.q_rows[k][c];
+                        }
+                        d_keep_h[k] = STRATA_DFLASH2_SELECTOR_TOP_K;
+                    }
+                }
+            }
+
+            const bool do_prof_spec = eng->prof_enabled && (++eng->prof_decode_step_cnt == 15U);
+            if (do_prof_spec) {
+                prof_draft_gpu_ms = draft_gpu_ms;
+                std::memset(eng->prof_ms, 0, sizeof(eng->prof_ms));
+                eng->prof_active = true;
+            }
+        }
+
+        const bool     is_cooldown_k0 = (!used_ngram && eff_k == 0U);
+        const uint32_t M              = 1U + eff_k;
+        const bool     use_bv         = (!is_greedy) && eng->bv_enabled && (!used_ngram) && (eff_k > 0U) &&
+                                        (eng->pso_bv_export_sparse_rows != nil) && (eng->pso_bv_export_full_rows != nil);
+        const bool     bv_full        = use_bv && sqf_bv_is_full_vocab(sampling);
+        const uint32_t bv_sparse_k    = sqf_bv_effective_sparse_topk(sampling);
+        const uint32_t snap_mask      = (eff_k > 0U) ? ((1U << eff_k) - 1U) : 0U;
+        if (eng->kv_paged) sqf_paged_step_begin(eng, cur_pos + M - 1U);
+
+        // Zero-bubble `cb_draft -> cb0(Embed + Layer 0)` pipeline on NVMe PLE only (GPU UMA PLE runs in 1 single CB!)
         const bool use_fused_l0_pipe =
-            !used_ngram && !is_cooldown_k0 && !eng->kv_paged && !will_prof_this_step && (split_ple > 0U);
+            !use_ple_uma && !used_df2 && !used_ngram && !is_cooldown_k0 && !eng->kv_paged && !will_prof_this_step && (split_ple > 0U);
         (void)high_conf;
 
         uint32_t lin_slot  = 0U;
@@ -7295,11 +15843,10 @@ int strata_qwen_flash_gpu_spec_decode_step(
         id<MTLCommandBuffer> cb0          = nil;
         id<MTLComputeCommandEncoder> enc0 = nil;
 
-        if (is_cooldown_k0) {
-            // State A (`CooldownK0`): skip MTP drafting completely (`0.00 ms` draft, pure `M=1` forward, async `cb_fix` keeps MTP synced!)
-            if (eng->pending_fix_cb) {
-                if (!sqf_drain_pending_fix(eng)) return -4;
-            }
+        if (used_df2) {
+            // Causal DFlash2 hold already completed above and populated `verify_tokens[0..eff_k]`!
+        } else if (is_cooldown_k0) {
+            if (!sqf_drain_pending_fix(eng)) return -4;
             const bool do_prof_spec = eng->prof_enabled && (++eng->prof_decode_step_cnt == 15U);
             if (do_prof_spec) {
                 prof_draft_gpu_ms = 0.0;
@@ -7308,10 +15855,7 @@ int strata_qwen_flash_gpu_spec_decode_step(
             }
             verify_tokens[0] = pending_token_id;
         } else if (used_ngram) {
-            // Drain any async `cb_fix` BEFORE mutating host-visible `b_token_ids`!
-            if (eng->pending_fix_cb) {
-                if (!sqf_drain_pending_fix(eng)) return -4;
-            }
+            if (!sqf_drain_pending_fix(eng)) return -4;
             const bool do_prof_spec = eng->prof_enabled && (++eng->prof_decode_step_cnt == 15U);
             if (do_prof_spec) {
                 prof_draft_gpu_ms = 0.0;
@@ -7325,6 +15869,24 @@ int strata_qwen_flash_gpu_spec_decode_step(
             mtp_toks_host[0] = pending_token_id;
             uint32_t sl_v_out = 0U;
             const bool sl_on = sqf_frspec_active(eng, &sl_v_out);
+
+            // Under Exact BV, use independent per-hold draft seed AND align draft top_k/top_p with exported proposal law!
+            StrataQwenFlashSamplingParams draft_sp_local{};
+            const StrataQwenFlashSamplingParams* draft_sp = sampling;
+            uint64_t bv_draft_seed_base = 0ULL;
+            if (use_bv && sampling) {
+                draft_sp_local = *sampling;
+                if (bv_full) {
+                    draft_sp_local.top_k = STRATA_DFLASH2_SELECTOR_TOP_K; // 16-candidate proposal matching 17-outcome full BV!
+                    draft_sp_local.top_p = 1.0f;
+                    draft_sp_local.min_p = 0.0f;
+                } else {
+                    draft_sp_local.top_k = bv_sparse_k;
+                }
+                draft_sp = &draft_sp_local;
+                const uint64_t hold_nonce = eng->bound_slot ? (++eng->bound_slot->bv_hold_nonce) : (++eng->sample_step);
+                bv_draft_seed_base = strata_dflash2_bv_draft_seed(req_seed, hold_nonce);
+            }
 
             id<MTLCommandBuffer> cb_draft          = [eng->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc_draft = [cb_draft computeCommandEncoder];
@@ -7341,47 +15903,52 @@ int strata_qwen_flash_gpu_spec_decode_step(
 
                 // Apply matching completion-scoped penalties to draft logits so MTP acceptance stays high!
                 sqf_encode_logit_penalties(
-                    enc_draft, eng, sampling, 1U, eng->b_mtp_token_ids, 1U, k,
+                    enc_draft, eng, draft_sp, 1U, eng->b_mtp_token_ids, 1U, k,
                     sl_on ? sl_v_out : 0U
                 );
 
-                // Write drafted token directly into `b_mtp_token_ids[k + 1]` + `p_max` into `b_draft_pmax[k]`!
+                const uint64_t k_seed = use_bv ? (bv_draft_seed_base ^ (static_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ULL)) : 0ULL;
                 sqf_encode_sample_batch(
-                    enc_draft, eng, sampling, 1U,
+                    enc_draft, eng, draft_sp, 1U,
                     eng->b_mtp_token_ids, static_cast<NSUInteger>(k + 1U) * sizeof(uint32_t),
-                    is_greedy ? nil : eng->b_draft_top_ids,
+                    (is_greedy || use_bv) ? nil : eng->b_draft_top_ids,
                     static_cast<NSUInteger>(k) * 64ULL * sizeof(uint32_t),
-                    is_greedy ? nil : eng->b_draft_top_probs,
+                    (is_greedy || use_bv) ? nil : eng->b_draft_top_probs,
                     static_cast<NSUInteger>(k) * 64ULL * sizeof(float),
-                    is_greedy ? nil : eng->b_draft_keep_k,
+                    (is_greedy || use_bv) ? nil : eng->b_draft_keep_k,
                     static_cast<NSUInteger>(k) * sizeof(uint32_t),
                     /*want_top2=*/false,
                     sl_on ? sl_v_out : 0U,
                     eng->adaptive_k_enabled ? eng->b_draft_pmax : nil,
-                    static_cast<NSUInteger>(k) * sizeof(float)
+                    static_cast<NSUInteger>(k) * sizeof(float),
+                    /*use_seed_override=*/use_bv,
+                    /*seed_override=*/k_seed
                 );
+
+                if (use_bv && draft_sp) {
+                    const float inv_t = 1.0f / std::max<float>(draft_sp->temperature, 1e-5f);
+                    sqf_encode_bv_export_sparse(
+                        enc_draft, eng, eng->b_logits, 0U, 1U,
+                        inv_t, draft_sp->top_p, draft_sp->top_k, draft_sp->min_p,
+                        nil, false,
+                        eng->b_bv_laws,
+                        static_cast<NSUInteger>(k) * STRATA_DFLASH2_BV_LAW_WORDS * sizeof(uint32_t),
+                        eng->b_next_tokens, 0U,
+                        sl_on ? sl_v_out : 0U
+                    );
+                }
             }
 
-            [enc_draft endEncoding];
+            const uint64_t draft_t0 = mach_absolute_time();
+            const uint64_t draft_fence = (!use_fused_l0_pipe && !will_prof_this_step)
+                ? sqf_encode_spin_fence(cb_draft, enc_draft, eng) : 0ULL;
+            if (draft_fence == 0ULL) [enc_draft endEncoding];
             [cb_draft commit];
 
-            // State C (`HighConfFused`) Zero-Bubble Overlap: immediately submit `Embed(b_mtp_token_ids) + Layers 0..split_ple-1`
-            // on the serial queue BEFORE waiting on `cb_draft`, so GPU starts Layer 0 with 0.00 ms bubble while CPU does PLE lookup!
             if (use_fused_l0_pipe) {
                 cb0  = [eng->queue commandBuffer];
                 enc0 = [cb0 computeCommandEncoder];
-                {
-                    SqfEmbedParamsHost ep{M, D, V, H};
-                    [enc0 setComputePipelineState:eng->pso_embed_q4];
-                    [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.weight_off) atIndex:0];
-                    [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.scales_off) atIndex:1];
-                    [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.biases_off) atIndex:2];
-                    [enc0 setBuffer:eng->b_mtp_token_ids offset:0 atIndex:3];
-                    [enc0 setBuffer:eng->b_hc offset:0 atIndex:4];
-                    [enc0 setBytes:&ep length:sizeof(ep) atIndex:5];
-                    [enc0 dispatchThreadgroups:MTLSizeMake(M, 1, 1)
-                         threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(256U, std::max<uint32_t>(32U, D / 32U)), 1, 1)];
-                }
+                sqf_encode_embed_lookup(enc0, eng, eng->b_mtp_token_ids, 0U, eng->b_hc, M, H);
                 for (uint32_t l = 0U; l < split_ple; ++l) {
                     const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
                     sqf_encode_decoder_layer(enc0, cb0, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, M, M, snap_mask, true);
@@ -7392,8 +15959,40 @@ int strata_qwen_flash_gpu_spec_decode_step(
                 [cb0 commit];
             }
 
-            [cb_draft waitUntilCompleted];
-            draft_gpu_ms = ([cb_draft GPUEndTime] - [cb_draft GPUStartTime]) * 1000.0;
+            if (draft_fence != 0ULL) {
+                if (!sqf_wait_spin_fence(eng, cb_draft, draft_fence, 20.0, 0.0, cb_draft, false)) {
+                    return -4;
+                }
+                if ([cb_draft status] == MTLCommandBufferStatusCompleted) {
+                    draft_gpu_ms = ([cb_draft GPUEndTime] - [cb_draft GPUStartTime]) * 1000.0;
+                    if (used_vcap && draft_gpu_ms > 0.05) {
+                        strata_dflash2_vcap_bank_observe_draft_seq(&eng->vcap_solo_bank, 1U, eff_k, draft_gpu_ms);
+                    }
+                } else {
+                    draft_gpu_ms = sqf_ticks_ms(mach_absolute_time() - draft_t0);
+                    if (used_vcap) {
+                        eng->prev_draft_cb       = cb_draft;
+                        eng->prev_draft_B        = 1U;
+                        eng->prev_draft_steps    = eff_k;
+                        eng->prev_draft_is_batch = false;
+                        eng->prev_draft_is_df2   = false;
+                    }
+                }
+            } else {
+                [cb_draft waitUntilCompleted];
+                draft_gpu_ms = ([cb_draft GPUEndTime] - [cb_draft GPUStartTime]) * 1000.0;
+                if ([cb_draft status] == MTLCommandBufferStatusError) {
+                    NSError* err = [cb_draft error];
+                    std::fprintf(stderr, "[strata_qwen_flash_gpu] GPU spec_draft command buffer error at pos=%u: %s\n",
+                                 cur_pos, err ? [[err localizedDescription] UTF8String] : "unknown");
+                    if (cb0) [cb0 waitUntilCompleted];
+                    return -4;
+                }
+                if (used_vcap && draft_gpu_ms > 0.05) {
+                    strata_dflash2_vcap_bank_observe_draft_seq(&eng->vcap_solo_bank, 1U, eff_k, draft_gpu_ms);
+                }
+            }
+
             const bool do_prof_spec = eng->prof_enabled && (++eng->prof_decode_step_cnt == 15U);
             if (do_prof_spec) {
                 prof_draft_gpu_ms = draft_gpu_ms;
@@ -7403,16 +16002,22 @@ int strata_qwen_flash_gpu_spec_decode_step(
             if (eng->pending_fix_cb) {
                 if (!sqf_drain_pending_fix(eng)) return -4;
             }
-            if ([cb_draft status] == MTLCommandBufferStatusError) {
-                NSError* err = [cb_draft error];
-                std::fprintf(stderr, "[strata_qwen_flash_gpu] GPU spec_draft command buffer error at pos=%u: %s\n",
-                             cur_pos, err ? [[err localizedDescription] UTF8String] : "unknown");
-                if (cb0) [cb0 waitUntilCompleted];
-                return -4;
-            }
 
             for (uint32_t m = 0U; m < M; ++m) {
                 verify_tokens[m] = mtp_toks_host[m];
+            }
+            if (use_bv) {
+                const uint32_t* law_words = reinterpret_cast<const uint32_t*>([eng->b_bv_laws contents]);
+                const uint32_t* fr_ids    = sl_on ? reinterpret_cast<const uint32_t*>([eng->b_frspec_ids contents]) : nullptr;
+                for (uint32_t k = 0U; k < eff_k; ++k) {
+                    strata_dflash2_bv_decode_sparse_law(law_words + static_cast<size_t>(k) * STRATA_DFLASH2_BV_LAW_WORDS, &draft_laws[k]);
+                    if (fr_ids) {
+                        for (uint32_t i = 0U; i < draft_laws[k].count; ++i) {
+                            const uint32_t sidx = draft_laws[k].ids[i];
+                            if (sidx < sl_v_out) draft_laws[k].ids[i] = fr_ids[sidx];
+                        }
+                    }
+                }
             }
             if (eng->adaptive_k_enabled && eng->b_draft_pmax) {
                 const float* pm = reinterpret_cast<const float*>([eng->b_draft_pmax contents]);
@@ -7423,140 +16028,246 @@ int strata_qwen_flash_gpu_spec_decode_step(
         }
         std::memcpy([eng->b_token_ids contents], verify_tokens, static_cast<size_t>(M) * sizeof(uint32_t));
 
-        // 2. Single Batched 48-Layer Main Model Verification (`M = 1 + eff_k`, `force_gemv = true`
+        // 2. Single Batched 40/48-Layer Main Model Verification (`M = 1 + eff_k`, `force_gemv = true`
         //    so every floating-point op for `m = 0 .. M-1` is 100.0000% bit-identical to `K=0`!)
         uint32_t ple_prev_after[kMaxSpecBatch][2] = {};
         __block int ple_async_rc = 0;
         bool ple_in_flight = false;
 
-        if (use_fused_l0_pipe) {
-            // `cb0` (Embed + Layer 0) is ALREADY executing on GPU! Run PLE lookup concurrently while encoding `cb_ver`!
-            if (sqf_ple_all_cached(eng, verify_tokens, M)) {
-                if (sqf_execute_ple_lookup_host(eng, verify_tokens, M, ple_prev_after) != 0) {
-                    [cb0 waitUntilCompleted];
-                    return -3;
+        if (!use_ple_uma) {
+            if (use_fused_l0_pipe) {
+                if (sqf_ple_all_cached(eng, verify_tokens, M)) {
+                    if (sqf_execute_ple_lookup_host(eng, verify_tokens, M, ple_prev_after) != 0) {
+                        [cb0 waitUntilCompleted];
+                        return -3;
+                    }
+                } else {
+                    const uint32_t* toks_ptr = verify_tokens;
+                    uint32_t (*prev_ptr)[2]  = ple_prev_after;
+                    ple_in_flight = true;
+                    dispatch_group_async(eng->ple_async_group, eng->ple_async_queue, ^{
+                        ple_async_rc = sqf_execute_ple_lookup_host(eng, toks_ptr, M, prev_ptr);
+                    });
                 }
-            } else {
+            } else if (split_ple > 0U && sqf_ple_all_cached(eng, verify_tokens, M)) {
+                if (sqf_execute_ple_lookup_host(eng, verify_tokens, M, ple_prev_after) != 0) return -3;
+                split_ple = 0U;
+            } else if (split_ple > 0U) {
                 const uint32_t* toks_ptr = verify_tokens;
                 uint32_t (*prev_ptr)[2]  = ple_prev_after;
                 ple_in_flight = true;
                 dispatch_group_async(eng->ple_async_group, eng->ple_async_queue, ^{
                     ple_async_rc = sqf_execute_ple_lookup_host(eng, toks_ptr, M, prev_ptr);
                 });
+            } else if (eng->cfg.has_ple) {
+                if (sqf_execute_ple_lookup_host(eng, verify_tokens, M, ple_prev_after) != 0) return -3;
             }
-        } else if (split_ple > 0U && sqf_ple_all_cached(eng, verify_tokens, M)) {
-            if (sqf_execute_ple_lookup_host(eng, verify_tokens, M, ple_prev_after) != 0) return -3;
-            split_ple = 0U;
-        } else if (split_ple > 0U) {
-            const uint32_t* toks_ptr = verify_tokens;
-            uint32_t (*prev_ptr)[2]  = ple_prev_after;
-            ple_in_flight = true;
-            dispatch_group_async(eng->ple_async_group, eng->ple_async_queue, ^{
-                ple_async_rc = sqf_execute_ple_lookup_host(eng, toks_ptr, M, prev_ptr);
-            });
-        } else if (eng->cfg.has_ple) {
-            if (sqf_execute_ple_lookup_host(eng, verify_tokens, M, ple_prev_after) != 0) return -3;
         }
 
+        eng->last_ver_used_2tile_f4 = false;
         id<MTLCommandBuffer> cb_ver          = nil;
         id<MTLComputeCommandEncoder> enc_ver = nil;
-
-        if (use_fused_l0_pipe) {
-            cb_ver  = [eng->queue commandBuffer];
-            enc_ver = [cb_ver computeCommandEncoder];
-            for (uint32_t l = split_ple; l < num_layers; ++l) {
-                const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
-                sqf_encode_decoder_layer(enc_ver, cb_ver, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, M, M, snap_mask, true);
-                if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
-                else ++full_slot;
-            }
-        } else {
-            cb0  = [eng->queue commandBuffer];
-            enc0 = [cb0 computeCommandEncoder];
-
-            {
-                SqfEmbedParamsHost ep{M, D, V, H};
-                [enc0 setComputePipelineState:eng->pso_embed_q4];
-                [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.weight_off) atIndex:0];
-                [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.scales_off) atIndex:1];
-                [enc0 setBuffer:eng->b_part0 offset:static_cast<NSUInteger>(eng->hdr0.embed_tokens.biases_off) atIndex:2];
-                [enc0 setBuffer:eng->b_token_ids offset:0 atIndex:3];
-                [enc0 setBuffer:eng->b_hc offset:0 atIndex:4];
-                [enc0 setBytes:&ep length:sizeof(ep) atIndex:5];
-                [enc0 dispatchThreadgroups:MTLSizeMake(M, 1, 1)
-                     threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(256U, std::max<uint32_t>(32U, D / 32U)), 1, 1)];
-            }
-
-            const uint32_t phase0_end = (split_ple > 0U) ? split_ple : num_layers;
-            for (uint32_t l = 0U; l < phase0_end; ++l) {
-                const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
-                sqf_encode_decoder_layer(enc0, cb0, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, M, M, snap_mask, true);
-                if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
-                else ++full_slot;
-            }
-
-            cb_ver  = cb0;
-            enc_ver = enc0;
-
-            if (split_ple > 0U) {
-                [enc0 endEncoding];
-                [cb0 commit];
-
+        id<MTLBuffer> ple_tok_buf            = use_ple_uma ? eng->b_token_ids : nil;
+        const bool do_df2_ver_cap =
+            eng->dflash2_enabled && eng->bound_slot && sqf_ensure_slot_df2_ring(eng, eng->bound_slot);
+        const bool use_m4_ver = sqf_mtl4_can_use(eng) && !use_fused_l0_pipe && (split_ple == 0U);
+        bool m4_ver_active = false;
+        {
+            SqfDf2CaptureGuard df2_ver_guard(eng, do_df2_ver_cap);
+            if (use_fused_l0_pipe) {
                 cb_ver  = [eng->queue commandBuffer];
                 enc_ver = [cb_ver computeCommandEncoder];
-
                 for (uint32_t l = split_ple; l < num_layers; ++l) {
                     const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
-                    if (ple_in_flight && eng->kv_paged && ld.layer_type == STRATA_QWEN_FLASH_LAYER_FULL_ATTN) {
-                        const uint32_t cr = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
-                        const uint32_t bt = std::max<uint32_t>(1U, eng->cfg.indexer_budget / cr);
-                        const bool     sp = ((cur_pos + M) / cr) > bt;
-                        if (sqf_paged_layer_needs_sync(eng, full_slot, cur_pos, M, cr, sp, 0U)) {
-                            dispatch_group_wait(eng->ple_async_group, DISPATCH_TIME_FOREVER);
-                            ple_in_flight = false;
-                            if (ple_async_rc != 0) {
-                                [enc_ver endEncoding];
-                                [cb0 waitUntilCompleted];
-                                sqf_paged_join_probe(eng->bound_slot);
-                                return -3;
-                            }
-                        }
-                    }
                     sqf_encode_decoder_layer(enc_ver, cb_ver, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, M, M, snap_mask, true);
                     if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
                     else ++full_slot;
                 }
+            } else {
+                if (use_m4_ver) {
+                    enc0 = sqf_mtl4_begin_slot(eng, 0U, /*drain_m3=*/true, /*allow_split_2cb=*/(num_layers > 4U));
+                    m4_ver_active = (enc0 != nil);
+                }
+                if (!m4_ver_active) {
+                    if (eng->mtl4_last_seq != 0ULL && !sqf_drain_pending_fix(eng)) return -4;
+                    cb0  = [eng->queue commandBuffer];
+                    enc0 = [cb0 computeCommandEncoder];
+                }
+
+                sqf_encode_embed_lookup(enc0, eng, eng->b_token_ids, 0U, eng->b_hc, M, H);
+
+                const uint32_t phase0_end = (split_ple > 0U) ? split_ple : num_layers;
+                for (uint32_t l = 0U; l < phase0_end; ++l) {
+                    const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
+                    sqf_encode_decoder_layer(enc0, cb0, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, M, M, snap_mask, true,
+                                             0U, false, ple_tok_buf, 0U);
+                    if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
+                    else ++full_slot;
+                    if (m4_ver_active && eng->mtl4_split_active && (l + 1U == 3U) && (l + 1U < phase0_end)) {
+                        sqf_mtl4_split_commit_cb0(eng, eng->vcap_enabled);
+                    }
+                }
+
+                cb_ver  = cb0;
+                enc_ver = enc0;
+
+                if (split_ple > 0U) {
+                    [enc0 endEncoding];
+                    [cb0 commit];
+
+                    cb_ver  = [eng->queue commandBuffer];
+                    enc_ver = [cb_ver computeCommandEncoder];
+
+                    for (uint32_t l = split_ple; l < num_layers; ++l) {
+                        const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
+                        if (ple_in_flight && eng->kv_paged && ld.layer_type == STRATA_QWEN_FLASH_LAYER_FULL_ATTN) {
+                            const uint32_t cr = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
+                            const uint32_t bt = std::max<uint32_t>(1U, eng->cfg.indexer_budget / cr);
+                            const bool     sp = ((cur_pos + M) / cr) > bt;
+                            if (sqf_paged_layer_needs_sync(eng, full_slot, cur_pos, M, cr, sp, 0U)) {
+                                dispatch_group_wait(eng->ple_async_group, DISPATCH_TIME_FOREVER);
+                                ple_in_flight = false;
+                                if (ple_async_rc != 0) {
+                                    [enc_ver endEncoding];
+                                    [cb0 waitUntilCompleted];
+                                    sqf_paged_join_probe(eng->bound_slot);
+                                    return -3;
+                                }
+                            }
+                        }
+                        sqf_encode_decoder_layer(enc_ver, cb_ver, eng, ld, eng->b_hc, lin_slot, full_slot, cur_pos, M, M, snap_mask, true);
+                        if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
+                        else ++full_slot;
+                    }
+                }
             }
         }
 
-        // Mix all `M` tokens -> `lm_head` (`1x` DRAM read!) -> Optional Logit Penalties -> Batched Sampler (`M` tokens)!
+        // Mix all `M` tokens -> `lm_head` (`1x` DRAM read! Bitplane on M=1 K=0 rounds, full exact on M>1 / BV!)
         sqf_encode_mixer(enc_ver, eng, eng->b_part1, eng->hdr1.final_mixer, eng->b_hc, 0, M, M, true);
-        sqf_encode_q4_linear(enc_ver, eng, eng->b_part1, eng->hdr1.lm_head,
-                             eng->b_x_in_f16, 0, nil, 0, eng->b_logits, 0,
-                             M, M, kOutF32, true);
-        sqf_encode_logit_penalties(enc_ver, eng, sampling, M, eng->b_token_ids, 0U, eff_k);
         eng->sample_step = static_cast<uint64_t>(cur_pos + 1U) << 8U;
-        sqf_encode_sample_batch(
-            enc_ver, eng, sampling, M,
-            eng->b_next_tokens, 0,
-            is_greedy ? nil : eng->b_sample_top_ids, 0,
-            is_greedy ? nil : eng->b_sample_top_probs, 0,
-            is_greedy ? nil : eng->b_sample_keep_k, 0
-        );
+        const bool use_bp_k0 = is_cooldown_k0 && sqf_can_use_bitplane(eng, sampling, nullptr);
+        uint32_t   uh_top_k  = 0U;
+        const bool use_uh    = !use_bp_k0 && !used_ngram &&
+                               sqf_uh_target_eligible(eng, sampling, M, is_greedy, use_bv, bv_full, &uh_top_k);
+        if (use_bp_k0) {
+            sqf_encode_bitplane_unembed_sample(enc_ver, eng, eng->b_x_in_f16, 0U, sampling, eng->b_next_tokens, 0U);
+        } else {
+            if (use_uh) {
+                // Unified exact candidate head: ONE HI4 index pass for all M rows (vs 1-2 full 524.5 MB Q8_0 reads)
+                sqf_encode_unified_head(enc_ver, eng, eng->b_x_in_f16, 0U, M, eng->b_logits, 0U, uh_top_k,
+                                        sampling, eng->b_token_ids, M, false);
+            } else {
+                sqf_encode_q4_linear(enc_ver, eng, eng->b_part1, eng->hdr1.lm_head,
+                                     eng->b_x_in_f16, 0, nil, 0, eng->b_logits, 0,
+                                     M, M, kOutF32, true);
+            }
+            sqf_encode_logit_penalties(enc_ver, eng, sampling, M, eng->b_token_ids, 0U, eff_k);
+            if (use_bv) {
+                bv_verify_nonce = eng->bound_slot ? (++eng->bound_slot->bv_verify_nonce) : (++eng->sample_step);
+                const float inv_t = 1.0f / std::max<float>(sampling->temperature, 1e-5f);
+                if (bv_full) {
+                    SqfBvFullRowReq* reqs = reinterpret_cast<SqfBvFullRowReq*>([eng->b_bv_full_reqs contents]);
+                    for (uint32_t j = 0U; j < M; ++j) {
+                        reqs[j].fallback_seed = strata_dflash2_bv_fallback_seed(req_seed, bv_verify_nonce, j);
+                        reqs[j].chunk_row     = j;
+                        reqs[j].global_row    = j;
+                        reqs[j].inv_temp      = inv_t;
+                        reqs[j].write_tok     = 1U;
+                        for (uint32_t c = 0U; c < 16U; ++c) reqs[j].cand_ids[c] = 0xFFFFFFFFU;
+                        if (j < eff_k) {
+                            const uint32_t nc = std::min<uint32_t>(16U, draft_laws[j].count);
+                            for (uint32_t c = 0U; c < nc; ++c) reqs[j].cand_ids[c] = draft_laws[j].ids[c];
+                        }
+                    }
+                    sqf_encode_bv_export_full(enc_ver, eng, eng->b_logits, 0U, eng->b_bv_full_reqs, 0U,
+                                              M, eng->b_bv_laws, 0U, eng->b_next_tokens, 0U);
+                } else {
+                    sqf_encode_bv_export_sparse(enc_ver, eng, eng->b_logits, 0U, M,
+                                                inv_t, sampling->top_p, bv_sparse_k, sampling->min_p,
+                                                nil, false, eng->b_bv_laws, 0U, eng->b_next_tokens, 0U);
+                }
+            } else {
+                sqf_encode_sample_batch(
+                    enc_ver, eng, sampling, M,
+                    eng->b_next_tokens, 0,
+                    is_greedy ? nil : eng->b_sample_top_ids, 0,
+                    is_greedy ? nil : eng->b_sample_top_probs, 0,
+                    is_greedy ? nil : eng->b_sample_keep_k, 0
+                );
+            }
+        }
         sqf_prof_mark(eng, enc_ver, cb_ver, 11U); // [11] Final_Mixer + lm_head + Sample
 
-        [enc_ver endEncoding];
-        if (ple_in_flight) {
-            dispatch_group_wait(eng->ple_async_group, DISPATCH_TIME_FOREVER);
-            ple_in_flight = false;
-            if (ple_async_rc != 0) {
-                [cb0 waitUntilCompleted];
-                return -3;
+        const uint64_t ver_t0 = mach_absolute_time();
+        double ver_gpu_ms = 0.0;
+        if (m4_ver_active) {
+            const double est_ms =
+                (solo_planner && M <= STRATA_DFLASH2_VCAP_MAX_ROWS && eng->vcap_solo_bank.seen[vcap_bkt][M])
+                    ? solo_planner->verify_ms[M] : 0.0;
+            const double pre_sleep = (est_ms > 2.0) ? (est_ms - 1.5) : 0.0;
+            const double spin_cap  = (est_ms > 0.0) ? 2.5 : 2.0;
+            std::shared_ptr<SqfMtl4TimingBox> ver_box1;
+            if (!sqf_mtl4_commit_and_wait(eng, spin_cap, pre_sleep, eng->vcap_enabled ? &ver_box1 : nullptr)) {
+                return -4;
+            }
+            ver_gpu_ms = sqf_ticks_ms(mach_absolute_time() - ver_t0);
+            if (eng->vcap_enabled && ver_box1) {
+                eng->mtl4_prev_ver_box0   = eng->mtl4_cb0_box;
+                eng->mtl4_prev_ver_box1   = ver_box1;
+                eng->mtl4_prev_ver_M      = M;
+                eng->mtl4_prev_ver_pos    = cur_pos;
+                eng->mtl4_prev_ver_batch  = false;
+                eng->mtl4_prev_ver_k0_ema = false;
+                sqf_mtl4_flush_timings(eng);
+            }
+        } else {
+            const uint64_t ver_fence = (!eng->prof_active) ? sqf_encode_spin_fence(cb_ver, enc_ver, eng) : 0ULL;
+            if (ver_fence == 0ULL) [enc_ver endEncoding];
+            if (ple_in_flight) {
+                dispatch_group_wait(eng->ple_async_group, DISPATCH_TIME_FOREVER);
+                ple_in_flight = false;
+                if (ple_async_rc != 0) {
+                    [cb0 waitUntilCompleted];
+                    return -3;
+                }
+            }
+            [cb_ver commit];
+            if (ver_fence != 0ULL) {
+                const double est_ms =
+                    (solo_planner && M <= STRATA_DFLASH2_VCAP_MAX_ROWS && eng->vcap_solo_bank.seen[vcap_bkt][M])
+                        ? solo_planner->verify_ms[M] : 0.0;
+                const double pre_sleep = (est_ms > 2.0) ? (est_ms - 1.5) : 0.0;
+                const double spin_cap  = (est_ms > 0.0) ? 2.5 : 0.0;
+                if (!sqf_wait_spin_fence(eng, cb_ver, ver_fence, spin_cap, pre_sleep, cb0, false)) {
+                    return -4;
+                }
+                if ([cb_ver status] == MTLCommandBufferStatusCompleted &&
+                    [cb0 status] == MTLCommandBufferStatusCompleted) {
+                    ver_gpu_ms = ([cb_ver GPUEndTime] - [cb0 GPUStartTime]) * 1000.0;
+                    if (eng->vcap_enabled && ver_gpu_ms > 0.5) {
+                        strata_dflash2_vcap_bank_observe_verify(&eng->vcap_solo_bank, cur_pos, M, ver_gpu_ms);
+                    }
+                } else {
+                    ver_gpu_ms            = sqf_ticks_ms(mach_absolute_time() - ver_t0);
+                    eng->prev_ver_cb      = cb_ver;
+                    eng->prev_ver_first   = cb0;
+                    eng->prev_ver_M       = M;
+                    eng->prev_ver_seq_pos = cur_pos;
+                }
+            } else {
+                [cb_ver waitUntilCompleted];
+                ver_gpu_ms = ([cb_ver GPUEndTime] - [cb0 GPUStartTime]) * 1000.0;
+                if (eng->vcap_enabled && ver_gpu_ms > 0.5) {
+                    strata_dflash2_vcap_bank_observe_verify(&eng->vcap_solo_bank, cur_pos, M, ver_gpu_ms);
+                }
+                if ([cb0 status] == MTLCommandBufferStatusError ||
+                    [cb_ver status] == MTLCommandBufferStatusError) {
+                    std::fprintf(stderr, "[strata_qwen_flash_gpu] GPU spec_decode command buffer error at pos=%u\n", cur_pos);
+                    return -4;
+                }
             }
         }
-        [cb_ver commit];
-        [cb_ver waitUntilCompleted];
-        const double ver_gpu_ms = ([cb_ver GPUEndTime] - [cb0 GPUStartTime]) * 1000.0;
         if (eng->prof_active) {
             eng->prof_active = false;
             double tot_ver = 0.0;
@@ -7571,17 +16282,12 @@ int strata_qwen_flash_gpu_spec_decode_step(
                 eng->prof_ms[4], eng->prof_ms[5], eng->prof_ms[6], eng->prof_ms[7],
                 eng->prof_ms[8], eng->prof_ms[9], eng->prof_ms[10], eng->prof_ms[11]);
         }
-        if ([cb0 status] == MTLCommandBufferStatusError ||
-            [cb_ver status] == MTLCommandBufferStatusError) {
-            std::fprintf(stderr, "[strata_qwen_flash_gpu] GPU spec_decode command buffer error at pos=%u\n", cur_pos);
-            return -4;
-        }
         if (eng->kv_paged && sqf_take_paged_error(eng)) {
             std::fprintf(stderr, "[strata_qwen_flash_gpu] paged KV recall/evict failure during spec decode at pos=%u\n", cur_pos);
             return -5;
         }
 
-        // 3. Exact Leviathan Greedy / Stochastic Verification on CPU (`< 200 ns`!)
+        // 3. Exact Verification on CPU: Greedy (`K>0 == K=0` bit-exact) / Sun et al. Exact BV (`0.00000 KL`) / Leviathan
         const uint32_t* target_toks = reinterpret_cast<const uint32_t*>([eng->b_next_tokens contents]);
         uint32_t accepted = 0U;
         uint32_t bonus_tok = target_toks[0];
@@ -7599,6 +16305,30 @@ int strata_qwen_flash_gpu_spec_decode_step(
             }
             bonus_tok = target_toks[accepted];
             emitted_tokens_out[accepted] = bonus_tok;
+        } else if (use_bv) {
+            StrataDFlash2BvLaw target_laws[STRATA_DFLASH2_BLOCK_SIZE] = {};
+            const uint32_t* law_words = reinterpret_cast<const uint32_t*>([eng->b_bv_laws contents]);
+            for (uint32_t j = 0U; j < M; ++j) {
+                const uint32_t* rw = law_words + static_cast<size_t>(j) * STRATA_DFLASH2_BV_LAW_WORDS;
+                if (bv_full) {
+                    strata_dflash2_bv_decode_full_law(rw, &target_laws[j]);
+                } else {
+                    strata_dflash2_bv_decode_sparse_law(rw, &target_laws[j]);
+                }
+            }
+            StrataDFlash2BvResult bv_res{};
+            if (strata_dflash2_bv_verify(target_laws, draft_laws, verify_tokens + 1U, eff_k,
+                                         req_seed, bv_verify_nonce, &bv_res) == 0 && bv_res.num_emitted >= 1U) {
+                accepted = bv_res.num_accepted;
+                for (uint32_t i = 0U; i < bv_res.num_emitted; ++i) {
+                    emitted_tokens_out[i] = bv_res.emitted[i];
+                }
+                bonus_tok = emitted_tokens_out[accepted];
+            } else {
+                accepted = 0U;
+                bonus_tok = target_toks[0];
+                emitted_tokens_out[0] = bonus_tok;
+            }
         } else {
             const uint32_t* d_ids   = reinterpret_cast<const uint32_t*>([eng->b_draft_top_ids contents]);
             const float*    d_probs = reinterpret_cast<const float*>([eng->b_draft_top_probs contents]);
@@ -7614,7 +16344,6 @@ int strata_qwen_flash_gpu_spec_decode_step(
 
             for (uint32_t k = 0U; k < eff_k; ++k) {
                 const uint32_t drafted = verify_tokens[k + 1U];
-                // Point-mass N-gram draft has exact q(drafted) = 1.0, q(x != drafted) = 0.0 -> mathematically lossless Leviathan!
                 const float q_val = used_ngram
                     ? 1.0f
                     : std::max<float>(1e-12f, sqf_lookup_sparse_prob(drafted, d_ids + k * 64U, d_probs + k * 64U, d_keep[k]));
@@ -7625,7 +16354,6 @@ int strata_qwen_flash_gpu_spec_decode_step(
                 if (p_val >= q_val || u_acc < (p_val / q_val)) {
                     emitted_tokens_out[accepted++] = drafted;
                 } else {
-                    // Sample from exact residual `normalize(max(0, p_k - q_k))` over `p_k`'s top-64 support!
                     const uint32_t kp = p_keep[k];
                     float res_p[64];
                     float res_sum = 0.0f;
@@ -7665,10 +16393,13 @@ int strata_qwen_flash_gpu_spec_decode_step(
             }
         }
 
-        // 4. Commit `b_mtp_hc_prev = b_hc[accepted]` AND Zero-Copy O(1) Ring-Slot Rollback (`accepted < eff_k`)!
+        // 4. Commit `b_mtp_hc_prev = b_hc[accepted]` + Rollback (`accepted < eff_k`) + GPU UMA PLE Prev Rollback!
         {
+            const bool used_2tile_rb = (accepted < eff_k) && eng->last_ver_used_2tile_f4 && (eng->b_rec_snaps_contig != nil);
             const bool can_zero_copy_swap =
-                (accepted < eff_k) && eng->bound_slot != nullptr && eng->ring_rec_rsets[accepted] != nil;
+                (accepted < eff_k) && !used_2tile_rb && eng->bound_slot != nullptr &&
+                eng->b_rec_slots[accepted] != nil && eng->b_conv_slots[accepted] != nil &&
+                (!eng->cfg.has_ple || eng->ple_state_bytes == 0ULL || eng->b_ple_conv_slots[accepted] != nil);
             if (can_zero_copy_swap) {
                 std::swap(eng->b_rec_state, eng->b_rec_slots[accepted]);
                 eng->bound_slot->b_rec_state = eng->b_rec_state;
@@ -7678,17 +16409,21 @@ int strata_qwen_flash_gpu_spec_decode_step(
                     std::swap(eng->b_ple_conv_state, eng->b_ple_conv_slots[accepted]);
                     eng->bound_slot->b_ple_conv_state = eng->b_ple_conv_state;
                 }
-                std::swap(eng->bound_slot->rec_rset, eng->ring_rec_rsets[accepted]);
             }
 
-            id<MTLCommandBuffer> cb_fix          = [eng->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc_fix = [cb_fix computeCommandEncoder];
-
             const bool mtp_sync_safe =
-                !eng->kv_paged || (eng->bound_slot && eng->bound_slot->mtp_unpaged);
+                !eng->dflash2_enabled &&
+                (!eng->kv_paged || (eng->bound_slot && (eng->bound_slot->mtp_unpaged || eng->bound_slot->mflashkv)));
+            const bool use_m4_fix = m4_ver_active && sqf_mtl4_can_use(eng);
+            id<MTLCommandBuffer> cb_fix          = nil;
+            id<MTLComputeCommandEncoder> enc_fix = use_m4_fix
+                ? sqf_mtl4_begin_slot(eng, 2U, /*drain_m3=*/false, false) : nil;
+            const bool m4_fix_active = (use_m4_fix && enc_fix != nil);
+            if (!m4_fix_active) {
+                cb_fix  = [eng->queue commandBuffer];
+                enc_fix = [cb_fix computeCommandEncoder];
+            }
 
-            // If N-gram or `CooldownK0` skipped `cb_draft`, replay `(old b_mtp_hc_prev, pending_token_id)` at `mtp_base_pos`
-            // BEFORE overwriting `b_mtp_hc_prev` so MTP KV stays 100% synced!
             if ((used_ngram || is_cooldown_k0) && eng->mtp_kv_sync_enabled && mtp_sync_safe) {
                 sqf_encode_mtp_pass(
                     enc_fix, cb_fix, eng,
@@ -7698,16 +16433,32 @@ int strata_qwen_flash_gpu_spec_decode_step(
                 );
             }
 
-            const NSUInteger hc_acc_off = static_cast<NSUInteger>(accepted) * hc_dim * sizeof(float);
-            sqf_encode_copy_buffer(enc_fix, eng->pso_copy_u32,
-                                   eng->b_hc, hc_acc_off, eng->b_mtp_hc_prev, 0,
-                                   static_cast<size_t>(hc_dim) * sizeof(float));
+            if (!eng->dflash2_enabled && eng->cfg.has_mtp) {
+                const NSUInteger hc_acc_off = static_cast<NSUInteger>(accepted) * hc_dim * sizeof(float);
+                sqf_encode_copy_buffer(enc_fix, eng->pso_copy_u32,
+                                       eng->b_hc, hc_acc_off, eng->b_mtp_hc_prev, 0,
+                                       static_cast<size_t>(hc_dim) * sizeof(float));
+            }
 
             if (accepted < eff_k && !can_zero_copy_swap) {
-                sqf_encode_copy_buffer(
-                    enc_fix, eng->pso_copy_u32,
-                    eng->b_rec_slots[accepted], 0,
-                    eng->b_rec_state, 0, eng->rec_state_bytes);
+                if (used_2tile_rb) {
+                    const uint32_t num_lin = eng->cfg.num_linear_layers;
+                    for (uint32_t ls = 0U; ls < num_lin; ++ls) {
+                        const NSUInteger src_off = static_cast<NSUInteger>(
+                            (static_cast<uint64_t>(ls) * kMaxSpecSnapSlots + accepted) * eng->rec_layer_stride);
+                        const NSUInteger dst_off = static_cast<NSUInteger>(
+                            static_cast<uint64_t>(ls) * eng->rec_layer_stride);
+                        sqf_encode_copy_buffer(enc_fix, eng->pso_copy_u32,
+                                               eng->b_rec_snaps_contig, src_off,
+                                               eng->b_rec_state, dst_off,
+                                               static_cast<size_t>(eng->rec_layer_stride));
+                    }
+                } else {
+                    sqf_encode_copy_buffer(
+                        enc_fix, eng->pso_copy_u32,
+                        eng->b_rec_slots[accepted], 0,
+                        eng->b_rec_state, 0, eng->rec_state_bytes);
+                }
                 sqf_encode_copy_buffer(
                     enc_fix, eng->pso_copy_u32,
                     eng->b_conv_slots[accepted], 0,
@@ -7720,6 +16471,12 @@ int strata_qwen_flash_gpu_spec_decode_step(
                 }
             }
 
+            // Roll back GPU UMA PLE `b_ple_prev` to snapshot `accepted` when rejected!
+            if (use_ple_uma && eng->cfg.has_ple && accepted < eff_k) {
+                sqf_encode_ple_prev_commit_or_rollback(
+                    enc_fix, eng, eng->b_ple_prev_snaps, eng->b_ple_prev, &accepted, 1U, 8U);
+            }
+
             if (eng->mtp_kv_sync_enabled && mtp_sync_safe && accepted >= 1U) {
                 sqf_encode_mtp_pass(
                     enc_fix, cb_fix, eng,
@@ -7729,25 +16486,74 @@ int strata_qwen_flash_gpu_spec_decode_step(
                 );
             }
 
-            // Online self-healing: patch pending_token_id (e.g. prefill bonus token) + all newly committed
-            // out-of-shortlist tokens into dynamic slots `31744..32767` inside async `cb_fix` (< 2 us)!
-            sqf_frspec_stage_and_encode_patches(enc_fix, eng, &pending_token_id, 1U, /*record_misses=*/false);
-            sqf_frspec_stage_and_encode_patches(enc_fix, eng, emitted_tokens_out, 1U + accepted, /*record_misses=*/true);
+            if (do_df2_ver_cap && eng->bound_slot && eng->bound_slot->b_df2_kv_ring) {
+                sqf_encode_dflash2_ctx_ingest_single(
+                    enc_fix, eng, eng->bound_slot->b_df2_kv_ring,
+                    eng->b_df2_taps_chunk, 0U, cur_pos, 1U + accepted);
+            }
 
-            [enc_fix endEncoding];
-            [cb_fix commit];
-            // Overlap tiny 40 KB `b_mtp_hc_prev` commit + MTP KV sync + FR-Spec patch asynchronously with CPU output!
-            eng->pending_fix_cb = cb_fix;
+            if (!eng->dflash2_enabled) {
+                sqf_frspec_stage_and_encode_patches(enc_fix, eng, &pending_token_id, 1U, /*record_misses=*/false);
+                sqf_frspec_stage_and_encode_patches(enc_fix, eng, emitted_tokens_out, 1U + accepted, /*record_misses=*/true);
+            }
+
+            if (m4_fix_active) {
+                eng->mtl4_pending_fix_seq = sqf_mtl4_commit_async(eng);
+            } else {
+                [enc_fix endEncoding];
+                [cb_fix commit];
+                eng->pending_fix_cb = cb_fix;
+            }
         }
 
-        if (eng->cfg.has_ple && accepted < eff_k) {
-            eng->ple_prev_tokens[0] = ple_prev_after[accepted][0];
-            eng->ple_prev_tokens[1] = ple_prev_after[accepted][1];
+        // Update host PLE prev mirror deterministically for both UMA & NVMe paths!
+        if (eng->cfg.has_ple) {
+            if (use_ple_uma) {
+                uint32_t p2 = prev_ple_before[0];
+                uint32_t p1 = prev_ple_before[1];
+                for (uint32_t i = 0U; i <= accepted; ++i) {
+                    p2 = p1;
+                    p1 = verify_tokens[i];
+                }
+                eng->ple_prev_tokens[0] = p2;
+                eng->ple_prev_tokens[1] = p1;
+                if (eng->bound_slot) {
+                    eng->bound_slot->ple_prev_tokens[0] = p2;
+                    eng->bound_slot->ple_prev_tokens[1] = p1;
+                }
+            } else if (accepted < eff_k) {
+                eng->ple_prev_tokens[0] = ple_prev_after[accepted][0];
+                eng->ple_prev_tokens[1] = ple_prev_after[accepted][1];
+            }
         }
 
-        // Update 3-State SpecCtl Adaptive-K live timings & state machine!
-        // On stochastic runs pass 0.0 ms so SpecCtl uses deterministic analytical timings across runs.
-        if (eng->adaptive_k_enabled) {
+        // Update Shared-Cost Context-Bucketed VCAP (`after_full` + free `k+1` counterfactual label + Landing!)
+        if (used_vcap && !used_ngram && eff_k > 0U && eng->bound_slot) {
+            const bool has_extra = used_df2 && is_greedy && (accepted == eff_k) && (df2_walk.num_drafts > eff_k);
+            const bool extra_hit = has_extra && (bonus_tok == df2_walk.draft_ids[eff_k]);
+            strata_dflash2_accept_observe_round(
+                &eng->vcap_solo_bank.accept, &eng->bound_slot->vcap_accept,
+                eff_k, accepted, has_extra, extra_hit, is_greedy);
+            if (used_df2 && solo_planner) {
+                strata_dflash2_vcap_observe_round(solo_planner, !is_greedy, df2_walk.chances, eff_k, accepted);
+            } else if (solo_planner) {
+                strata_dflash2_vcap_observe_round(solo_planner, !is_greedy, vcap_raw_chances, eff_k, accepted);
+            }
+            const double k0_ms   = solo_planner ? std::max(1.0, solo_planner->verify_ms[1]) : 6.7;
+            const double est_h   = used_df2
+                ? eng->vcap_solo_bank.hold_blk_ms[1][std::clamp<uint32_t>(df2_block_len, 1U, STRATA_DFLASH2_BLOCK_SIZE)]
+                : (eng->vcap_solo_bank.draft_step_ms[1] * static_cast<double>(eff_k));
+            const double est_tot = std::max(1.0, est_h + (solo_planner ? solo_planner->verify_ms[M] : k0_ms));
+            double eff_step_ms   = draft_gpu_ms + ver_gpu_ms;
+            if (!std::isfinite(eff_step_ms) || eff_step_ms <= 0.5 || eff_step_ms > est_tot * 2.5) {
+                eff_step_ms = est_tot;
+            }
+            const double gain = (static_cast<double>(1U + accepted) * k0_ms) / std::max(1.0, eff_step_ms);
+            eng->bound_slot->vcap_gain_ema = 0.80 * eng->bound_slot->vcap_gain_ema + 0.20 * gain;
+            if (accepted >= 1U) {
+                eng->bound_slot->vcap_skip_backoff = 4U;
+            }
+        } else if (!used_vcap && !used_df2 && eng->adaptive_k_enabled) {
             const double ctl_ver_ms   = is_greedy ? ver_gpu_ms   : 0.0;
             const double ctl_draft_ms = is_greedy ? draft_gpu_ms : 0.0;
             if (is_cooldown_k0) {
@@ -7764,8 +16570,24 @@ int strata_qwen_flash_gpu_spec_decode_step(
 
         eng->seq_pos     = cur_pos + 1U + accepted;
         eng->mtp_seq_pos = mtp_base_pos + 1U + accepted;
+        if (accepted < eff_k && eng->bound_slot && eng->bound_slot->mflashkv && eng->bound_slot->mf_slot) {
+            strata_mflashkv_slot_rewind(eng->bound_slot->mf_slot, eng->seq_pos);
+        }
+        const uint32_t comp_rat_spec = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
+        sqf_prune_tail_blk(eng->tail_blk_idx, eng->seq_pos, comp_rat_spec);
+        sqf_prune_tail_blk(eng->mtp_tail_blk_idx, eng->mtp_seq_pos, comp_rat_spec);
         strata_qwen_flash_gpu_penalties_record(eng, emitted_tokens_out, 1U + accepted);
         if (eng->bound_slot) {
+            eng->bound_slot->seq_pos          = eng->seq_pos;
+            eng->bound_slot->mtp_seq_pos      = eng->mtp_seq_pos;
+            eng->bound_slot->tail_blk_idx     = eng->tail_blk_idx;
+            eng->bound_slot->mtp_tail_blk_idx = eng->mtp_tail_blk_idx;
+            eng->bound_slot->sample_step      = eng->sample_step;
+            eng->bound_slot->mtp_synced       = !eng->dflash2_enabled;
+            if (do_df2_ver_cap) {
+                sqf_df2_slot_mark_ingested(eng->bound_slot, cur_pos, 1U + accepted,
+                                           eng->dflash2_sidecar.hdr.cfg.sliding_window);
+            }
             if (used_ngram) {
                 eng->bound_slot->ngram_cooldown = (accepted < 2U) ? 2U : 0U;
             }
@@ -7817,9 +16639,18 @@ struct StrataQwenFlashCheckpoint {
     uint64_t            ple_len;
     uint64_t            mtp_off;
     uint64_t            mtp_len;
+    uint64_t            df2_off;
+    uint64_t            df2_len;
     uint64_t            total_bytes;
     uint32_t            seq_pos;
     uint32_t            mtp_seq_pos;
+    uint32_t            df2_from_pos;
+    uint32_t            df2_end_pos;
+    int32_t             rope_delta;
+    uint32_t            tail_blk_idx;
+    uint32_t            tail_blk_pos3d[3];
+    uint32_t            mtp_tail_blk_idx;
+    uint32_t            mtp_tail_blk_pos3d[3];
     uint32_t            ple_prev_tokens[2];
     uint64_t            sample_step;
     bool                valid;
@@ -7832,6 +16663,13 @@ StrataQwenFlashCheckpoint* strata_qwen_flash_checkpoint_create(const StrataQwenF
         ckpt->residency_set      = eng->residency_set;
         ckpt->seq_pos            = 0U;
         ckpt->mtp_seq_pos        = 0U;
+        ckpt->rope_delta         = 0;
+        ckpt->tail_blk_idx       = 0xFFFFFFFFU;
+        ckpt->mtp_tail_blk_idx   = 0xFFFFFFFFU;
+        for (int k = 0; k < 3; ++k) {
+            ckpt->tail_blk_pos3d[k]     = 0U;
+            ckpt->mtp_tail_blk_pos3d[k] = 0U;
+        }
         ckpt->ple_prev_tokens[0] = eng->cfg.ple_eos_token_id;
         ckpt->ple_prev_tokens[1] = eng->cfg.ple_eos_token_id;
         ckpt->sample_step        = 0ULL;
@@ -7852,7 +16690,13 @@ StrataQwenFlashCheckpoint* strata_qwen_flash_checkpoint_create(const StrataQwenF
 
         ckpt->mtp_off = cur;
         ckpt->mtp_len = eng->b_mtp_hc_prev ? static_cast<uint64_t>([eng->b_mtp_hc_prev length]) : 0ULL;
-        cur = sqf_align_up_u64(cur + ckpt->mtp_len, 4096ULL);
+        cur = sqf_align_up_u64(cur + ckpt->mtp_len, 256ULL);
+
+        ckpt->df2_off = cur;
+        ckpt->df2_len = (eng->dflash2_enabled && eng->bound_slot && eng->bound_slot->b_df2_kv_ring)
+                            ? static_cast<uint64_t>([eng->bound_slot->b_df2_kv_ring length])
+                            : 0ULL;
+        cur = sqf_align_up_u64(cur + ckpt->df2_len, 4096ULL);
 
         ckpt->total_bytes = std::max<uint64_t>(4096ULL, cur);
         ckpt->b_arena     = sqf_alloc_private_aligned(eng->device, static_cast<size_t>(ckpt->total_bytes));
@@ -7892,6 +16736,15 @@ int strata_qwen_flash_checkpoint_save(StrataQwenFlashGpuEngine* eng, StrataQwenF
         if (!sqf_drain_pending_fix(eng)) return -1;
         ckpt->seq_pos            = eng->seq_pos;
         ckpt->mtp_seq_pos        = eng->mtp_seq_pos;
+        ckpt->df2_from_pos       = eng->bound_slot ? eng->bound_slot->df2_from_pos : 0U;
+        ckpt->df2_end_pos        = eng->bound_slot ? eng->bound_slot->df2_end_pos  : 0U;
+        ckpt->rope_delta         = eng->rope_delta;
+        ckpt->tail_blk_idx       = eng->tail_blk_idx;
+        ckpt->mtp_tail_blk_idx   = eng->mtp_tail_blk_idx;
+        for (int k = 0; k < 3; ++k) {
+            ckpt->tail_blk_pos3d[k]     = eng->tail_blk_pos3d[k];
+            ckpt->mtp_tail_blk_pos3d[k] = eng->mtp_tail_blk_pos3d[k];
+        }
         ckpt->ple_prev_tokens[0] = eng->ple_prev_tokens[0];
         ckpt->ple_prev_tokens[1] = eng->ple_prev_tokens[1];
         ckpt->sample_step        = eng->sample_step;
@@ -7922,6 +16775,12 @@ int strata_qwen_flash_checkpoint_save(StrataQwenFlashGpuEngine* eng, StrataQwenF
                                    ckpt->b_arena, static_cast<NSUInteger>(ckpt->mtp_off),
                                    ckpt->mtp_len);
         }
+        if (ckpt->df2_len > 0ULL && eng->bound_slot && eng->bound_slot->b_df2_kv_ring) {
+            sqf_encode_copy_buffer(enc, eng->pso_copy_u32,
+                                   eng->bound_slot->b_df2_kv_ring, 0,
+                                   ckpt->b_arena, static_cast<NSUInteger>(ckpt->df2_off),
+                                   ckpt->df2_len);
+        }
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -7937,9 +16796,35 @@ int strata_qwen_flash_checkpoint_restore(StrataQwenFlashGpuEngine* eng, const St
         if (!sqf_drain_pending_fix(eng)) return -1;
         eng->seq_pos            = ckpt->seq_pos;
         eng->mtp_seq_pos        = ckpt->mtp_seq_pos;
+        eng->rope_delta         = ckpt->rope_delta;
+        eng->tail_blk_idx       = ckpt->tail_blk_idx;
+        eng->mtp_tail_blk_idx   = ckpt->mtp_tail_blk_idx;
+        for (int k = 0; k < 3; ++k) {
+            eng->tail_blk_pos3d[k]     = ckpt->tail_blk_pos3d[k];
+            eng->mtp_tail_blk_pos3d[k] = ckpt->mtp_tail_blk_pos3d[k];
+        }
         eng->ple_prev_tokens[0] = ckpt->ple_prev_tokens[0];
         eng->ple_prev_tokens[1] = ckpt->ple_prev_tokens[1];
+        sqf_sync_ple_prev_to_gpu(eng);
         eng->sample_step        = ckpt->sample_step;
+        if (eng->bound_slot) {
+            eng->bound_slot->seq_pos            = eng->seq_pos;
+            eng->bound_slot->mtp_seq_pos        = eng->mtp_seq_pos;
+            eng->bound_slot->rope_delta         = eng->rope_delta;
+            eng->bound_slot->tail_blk_idx       = eng->tail_blk_idx;
+            eng->bound_slot->mtp_tail_blk_idx   = eng->mtp_tail_blk_idx;
+            for (int k = 0; k < 3; ++k) {
+                eng->bound_slot->tail_blk_pos3d[k]     = eng->tail_blk_pos3d[k];
+                eng->bound_slot->mtp_tail_blk_pos3d[k] = eng->mtp_tail_blk_pos3d[k];
+            }
+            eng->bound_slot->ple_prev_tokens[0] = eng->ple_prev_tokens[0];
+            eng->bound_slot->ple_prev_tokens[1] = eng->ple_prev_tokens[1];
+            eng->bound_slot->sample_step        = eng->sample_step;
+            eng->bound_slot->mtp_synced         = false;
+            eng->bound_slot->df2_from_pos       = (ckpt->df2_len > 0ULL) ? ckpt->df2_from_pos : 0U;
+            eng->bound_slot->df2_end_pos        = (ckpt->df2_len > 0ULL) ? ckpt->df2_end_pos  : 0U;
+            strata_dflash2_slot_accept_reset(&eng->bound_slot->vcap_accept);
+        }
         eng->frspec_widened     = false;
         eng->shortlist_miss_mask = 0U;
         eng->shortlist_obs_count = 0U;
@@ -7976,6 +16861,12 @@ int strata_qwen_flash_checkpoint_restore(StrataQwenFlashGpuEngine* eng, const St
                                    eng->b_mtp_hc_prev, 0,
                                    ckpt->mtp_len);
         }
+        if (ckpt->df2_len > 0ULL && eng->bound_slot && eng->bound_slot->b_df2_kv_ring) {
+            sqf_encode_copy_buffer(enc, eng->pso_copy_u32,
+                                   ckpt->b_arena, static_cast<NSUInteger>(ckpt->df2_off),
+                                   eng->bound_slot->b_df2_kv_ring, 0,
+                                   ckpt->df2_len);
+        }
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -7991,10 +16882,11 @@ uint64_t strata_qwen_flash_checkpoint_bytes(const StrataQwenFlashCheckpoint* ckp
  * Step 4 Public Slot ABI (Tier 1 O(1) RCU binding + Tier 2 paged KV)
  * ============================================================================ */
 
-StrataQwenFlashContextSlot* strata_qwen_flash_slot_create(
+StrataQwenFlashContextSlot* strata_qwen_flash_slot_create_ex(
     StrataQwenFlashGpuEngine* eng,
     uint32_t                  uma_kv_pool_tokens,
-    const char*               nvme_swap_path
+    const char*               nvme_swap_path,
+    uint32_t                  kv_dtype
 ) {
     if (!eng || !eng->default_slot) return nullptr;
     if (uma_kv_pool_tokens != 0U && uma_kv_pool_tokens < STRATA_QWEN_FLASH_COMPACT_MIN_POOL_TOKENS) {
@@ -8008,9 +16900,18 @@ StrataQwenFlashContextSlot* strata_qwen_flash_slot_create(
         const uint32_t full_slots = std::max<uint32_t>(1U, eng->cfg.num_full_attn_layers + (eng->cfg.has_mtp ? 1U : 0U));
         const uint32_t n_kv       = std::max<uint32_t>(1U, eng->cfg.num_key_value_heads);
         const uint32_t head_dim   = std::max<uint32_t>(64U, eng->cfg.head_dim);
+        const uint32_t idx_hd     = std::max<uint32_t>(64U, eng->cfg.indexer_head_dim);
+        // Tier 2 NVMe paged KV uses canonical F16 8 KiB blocks; MFlashKV uses shared global Q8_0 4 KiB pool;
+        // linear slots honor `kv_dtype` (F16 or Q8_0).
+        const bool use_mflash = (uma_kv_pool_tokens == 0U) && eng->mflashkv_enabled && (eng->mflashkv_pool != nullptr);
+        uint32_t eff_kv_dtype = (use_mflash || kv_dtype == STRATA_QWEN_FLASH_KV_DTYPE_Q8_0)
+            ? STRATA_QWEN_FLASH_KV_DTYPE_Q8_0 : STRATA_QWEN_FLASH_KV_DTYPE_F16;
+        if (uma_kv_pool_tokens != 0U) eff_kv_dtype = STRATA_QWEN_FLASH_KV_DTYPE_F16;
+        const bool kv_is_q8 = (eff_kv_dtype == STRATA_QWEN_FLASH_KV_DTYPE_Q8_0);
 
         auto* s = new StrataQwenFlashContextSlot();
         s->eng        = eng;
+        s->kv_dtype   = eff_kv_dtype;
         s->n_layers   = full_slots;
         s->max_blocks = eng->max_blocks_alloc;
 
@@ -8019,20 +16920,72 @@ StrataQwenFlashContextSlot* strata_qwen_flash_slot_create(
         s->b_ple_conv_state = sqf_alloc_private_aligned(dev, [ds->b_ple_conv_state length]);
         s->b_mtp_hc_prev    = sqf_alloc_private_aligned(dev, [ds->b_mtp_hc_prev length]);
         s->b_idx_raw_k      = sqf_alloc_private_aligned(dev, [ds->b_idx_raw_k length]);
+        s->b_ple_prev       = sqf_alloc_shared_prefaulted(dev, 256U);
+        s->b_ple_prev_snaps = sqf_alloc_shared_prefaulted(dev, 256U);
         s->bytes = [ds->b_conv_state length] + [ds->b_rec_state length] + [ds->b_ple_conv_state length] +
                    [ds->b_mtp_hc_prev length] + [ds->b_idx_raw_k length];
 
-        if (uma_kv_pool_tokens == 0U) {
-            s->paged            = false;
-            s->mtp_unpaged      = false;
-            s->paged_layers     = full_slots;
-            s->kv_stride_tokens = eng->max_seq_alloc;
-            s->kv_layer_stride  = ds->kv_layer_stride;
-            s->b_k_cache        = sqf_alloc_private_aligned(dev, [ds->b_k_cache length]);
-            s->b_v_cache        = sqf_alloc_private_aligned(dev, [ds->b_v_cache length]);
-            s->b_idx_block_k    = sqf_alloc_private_aligned(dev, [ds->b_idx_block_k length]);
-            s->b_block_loc      = eng->b_block_loc_dummy;
-            s->bytes += [ds->b_k_cache length] * 2U + [ds->b_idx_block_k length];
+        if (use_mflash) {
+            const size_t idx_blk_b    = static_cast<size_t>(full_slots) * eng->max_blocks_alloc * idx_hd;
+            const size_t idx_blk_sc_b = static_cast<size_t>(full_slots) * eng->max_blocks_alloc * sizeof(uint16_t);
+            const size_t loc_bytes    = static_cast<size_t>(full_slots) * s->max_blocks * sizeof(uint32_t);
+            s->paged                  = true;
+            s->mflashkv               = true;
+            s->mtp_unpaged            = false;
+            s->paged_layers           = full_slots;
+            s->pool_tokens            = strata_mflashkv_pool_stride_tokens(eng->mflashkv_pool);
+            s->pool_blocks            = strata_mflashkv_pool_total_blocks(eng->mflashkv_pool);
+            s->kv_stride_tokens       = s->pool_tokens;
+            s->kv_layer_stride        = 0ULL;
+            s->kv_scale_layer_stride  = 0ULL;
+            /* Borrow the engine's single global shared MFlashKV Q8_0 buffers (0 duplicate KV RAM!) */
+            s->b_k_cache              = (__bridge id<MTLBuffer>)strata_mflashkv_pool_k_q8_buf(eng->mflashkv_pool);
+            s->b_v_cache              = (__bridge id<MTLBuffer>)strata_mflashkv_pool_v_q8_buf(eng->mflashkv_pool);
+            s->b_k_scales             = (__bridge id<MTLBuffer>)strata_mflashkv_pool_k_scales_buf(eng->mflashkv_pool);
+            s->b_v_scales             = (__bridge id<MTLBuffer>)strata_mflashkv_pool_v_scales_buf(eng->mflashkv_pool);
+            s->b_idx_block_k          = sqf_alloc_shared_prefaulted(dev, idx_blk_b);
+            s->b_idx_block_k_scales   = sqf_alloc_shared_prefaulted(dev, idx_blk_sc_b);
+            s->b_block_loc            = sqf_alloc_shared_prefaulted(dev, loc_bytes);
+            s->bytes += idx_blk_b + idx_blk_sc_b + loc_bytes;
+            if (s->b_block_loc) {
+                s->mf_slot = strata_mflashkv_slot_attach(
+                    eng->mflashkv_pool, (__bridge void*)s->b_block_loc, s->max_blocks);
+            }
+            if (!s->mf_slot) {
+                delete s;
+                return nullptr;
+            }
+            s->probe_grp = dispatch_group_create();
+            s->scratch_mgroups.resize(2U);
+            s->scratch_mine.reserve(1024U);
+            s->scratch_ane_lc.resize(std::max<uint32_t>(1U, eng->cfg.num_full_attn_layers));
+            StrataMFlashKvStats mfs{};
+            strata_mflashkv_pool_get_stats(eng->mflashkv_pool, &mfs);
+            std::snprintf(s->stats.nvme_swap_path, sizeof(s->stats.nvme_swap_path), "%s", mfs.swap_path);
+        } else if (uma_kv_pool_tokens == 0U) {
+            const uint64_t kv_elem_b  = kv_is_q8 ? 1ULL : sizeof(uint16_t);
+            s->paged                  = false;
+            s->mtp_unpaged            = false;
+            s->paged_layers           = full_slots;
+            s->kv_stride_tokens       = eng->max_seq_alloc;
+            s->kv_layer_stride        = static_cast<uint64_t>(n_kv) * eng->max_seq_alloc * head_dim * kv_elem_b;
+            s->kv_scale_layer_stride  = kv_is_q8
+                ? (static_cast<uint64_t>(n_kv) * eng->max_seq_alloc * sizeof(uint16_t)) : 0ULL;
+            const size_t kv_bytes     = static_cast<size_t>(full_slots) * s->kv_layer_stride;
+            const size_t kv_sc_bytes  = static_cast<size_t>(full_slots) * s->kv_scale_layer_stride;
+            const size_t idx_blk_b    = static_cast<size_t>(full_slots) * eng->max_blocks_alloc * idx_hd * kv_elem_b;
+            const size_t idx_blk_sc_b = kv_is_q8
+                ? (static_cast<size_t>(full_slots) * eng->max_blocks_alloc * sizeof(uint16_t)) : 0U;
+            s->b_k_cache              = sqf_alloc_private_aligned(dev, kv_bytes);
+            s->b_v_cache              = sqf_alloc_private_aligned(dev, kv_bytes);
+            s->b_idx_block_k          = sqf_alloc_private_aligned(dev, idx_blk_b);
+            if (kv_is_q8) {
+                s->b_k_scales           = sqf_alloc_private_aligned(dev, kv_sc_bytes);
+                s->b_v_scales           = sqf_alloc_private_aligned(dev, kv_sc_bytes);
+                s->b_idx_block_k_scales = sqf_alloc_private_aligned(dev, idx_blk_sc_b);
+            }
+            s->b_block_loc            = eng->b_block_loc_dummy;
+            s->bytes += kv_bytes * 2U + kv_sc_bytes * 2U + idx_blk_b + idx_blk_sc_b;
         } else {
             uint32_t pool_tok = (uma_kv_pool_tokens / 64U) * 64U;
             pool_tok          = std::min<uint32_t>(pool_tok, eng->max_seq_alloc);
@@ -8043,13 +16996,15 @@ StrataQwenFlashContextSlot* strata_qwen_flash_slot_create(
             s->pool_blocks      = pool_tok / STRATA_QWEN_FLASH_KV_BLOCK_TOKENS;
             s->kv_stride_tokens = pool_tok;
             s->kv_layer_stride  = static_cast<uint64_t>(n_kv) * pool_tok * head_dim * sizeof(uint16_t);
+            s->kv_scale_layer_stride = 0ULL;
             const size_t kv_bytes  = static_cast<size_t>(s->paged_layers) * s->kv_layer_stride;
             const size_t loc_bytes = static_cast<size_t>(s->paged_layers) * s->max_blocks * sizeof(uint32_t);
+            const size_t idx_blk_f16 = static_cast<size_t>(full_slots) * eng->max_blocks_alloc * idx_hd * sizeof(uint16_t);
             s->b_k_cache     = sqf_alloc_shared_prefaulted(dev, kv_bytes);
             s->b_v_cache     = sqf_alloc_shared_prefaulted(dev, kv_bytes);
-            s->b_idx_block_k = sqf_alloc_shared_prefaulted(dev, [ds->b_idx_block_k length]); /* 100% linear + UMA-resident */
+            s->b_idx_block_k = sqf_alloc_shared_prefaulted(dev, idx_blk_f16); /* 100% linear + UMA-resident */
             s->b_block_loc   = sqf_alloc_shared_prefaulted(dev, loc_bytes);
-            s->bytes += kv_bytes * 2U + [ds->b_idx_block_k length] + loc_bytes;
+            s->bytes += kv_bytes * 2U + idx_blk_f16 + loc_bytes;
             if (s->mtp_unpaged) {
                 const size_t mtp_kv_b = static_cast<size_t>(n_kv) * eng->max_seq_alloc * head_dim * sizeof(uint16_t);
                 s->b_mtp_k_cache = sqf_alloc_private_aligned(dev, mtp_kv_b);
@@ -8121,8 +17076,11 @@ StrataQwenFlashContextSlot* strata_qwen_flash_slot_create(
 
         if (!s->b_conv_state || !s->b_rec_state || !s->b_ple_conv_state || !s->b_mtp_hc_prev || !s->b_idx_raw_k ||
             !s->b_k_cache || !s->b_v_cache || !s->b_idx_block_k || !s->b_block_loc ||
+            !s->b_ple_prev || !s->b_ple_prev_snaps ||
+            (kv_is_q8 && (!s->b_k_scales || !s->b_v_scales || !s->b_idx_block_k_scales)) ||
             (s->mtp_unpaged && (!s->b_mtp_k_cache || !s->b_mtp_v_cache))) {
             std::fprintf(stderr, "[strata_qwen_flash_gpu] failed to allocate context slot buffers\n");
+            if (s->mf_slot) strata_mflashkv_slot_detach(s->mf_slot);
             if (s->io_stage) free(s->io_stage);
             if (s->ane_stage) free(s->ane_stage);
             if (s->swap_fd >= 0) ::close(s->swap_fd);
@@ -8130,17 +17088,31 @@ StrataQwenFlashContextSlot* strata_qwen_flash_slot_create(
             return nullptr;
         }
 
-        NSMutableArray<id<MTLBuffer>>* bufs = [NSMutableArray arrayWithObjects:
-            s->b_mtp_hc_prev, s->b_idx_raw_k, s->b_k_cache, s->b_v_cache, s->b_idx_block_k, nil];
-        if (s->paged) [bufs addObject:s->b_block_loc];
-        if (s->mtp_unpaged) {
-            [bufs addObject:s->b_mtp_k_cache];
-            [bufs addObject:s->b_mtp_v_cache];
+        if (@available(macOS 15.0, *)) {
+            if (eng->slots_residency_set) {
+                [eng->slots_residency_set addAllocation:s->b_conv_state];
+                [eng->slots_residency_set addAllocation:s->b_rec_state];
+                [eng->slots_residency_set addAllocation:s->b_ple_conv_state];
+                [eng->slots_residency_set addAllocation:s->b_mtp_hc_prev];
+                [eng->slots_residency_set addAllocation:s->b_idx_raw_k];
+                if (!s->mflashkv) {
+                    [eng->slots_residency_set addAllocation:s->b_k_cache];
+                    [eng->slots_residency_set addAllocation:s->b_v_cache];
+                    if (s->b_k_scales) [eng->slots_residency_set addAllocation:s->b_k_scales];
+                    if (s->b_v_scales) [eng->slots_residency_set addAllocation:s->b_v_scales];
+                }
+                [eng->slots_residency_set addAllocation:s->b_idx_block_k];
+                [eng->slots_residency_set addAllocation:s->b_ple_prev];
+                [eng->slots_residency_set addAllocation:s->b_ple_prev_snaps];
+                if (s->b_idx_block_k_scales) [eng->slots_residency_set addAllocation:s->b_idx_block_k_scales];
+                if (s->paged)                [eng->slots_residency_set addAllocation:s->b_block_loc];
+                if (s->mtp_unpaged) {
+                    [eng->slots_residency_set addAllocation:s->b_mtp_k_cache];
+                    [eng->slots_residency_set addAllocation:s->b_mtp_v_cache];
+                }
+                [eng->slots_residency_set commit];
+            }
         }
-        s->rset     = sqf_create_residency_set(dev, eng->queue, bufs);
-        s->rec_rset = sqf_create_residency_set(dev, eng->queue, @[
-            s->b_conv_state, s->b_rec_state, s->b_ple_conv_state
-        ]);
 
         /* Zero DeltaNet / PLE / MTP state on GPU (slot starts at seq_pos = 0) */
         id<MTLCommandBuffer> cb          = [eng->queue commandBuffer];
@@ -8157,16 +17129,28 @@ StrataQwenFlashContextSlot* strata_qwen_flash_slot_create(
         s->mtp_seq_pos        = 0U;
         s->ple_prev_tokens[0] = eng->cfg.ple_eos_token_id;
         s->ple_prev_tokens[1] = eng->cfg.ple_eos_token_id;
+        if (s->b_ple_prev) {
+            uint32_t* p = reinterpret_cast<uint32_t*>([s->b_ple_prev contents]);
+            p[0] = s->ple_prev_tokens[0];
+            p[1] = s->ple_prev_tokens[1];
+        }
         s->sample_step        = 0ULL;
+        s->mtp_synced         = false;
+        strata_dflash2_slot_accept_reset(&s->vcap_accept);
+        if (eng->dflash2_enabled) {
+            (void)sqf_ensure_slot_df2_ring(eng, s);
+        }
         if (s->paged) {
-            /* Warm F_NOCACHE kv_swap pack/pwrite/pread/unpack path once before steady-state fault tracking */
-            static std::atomic<bool> s_swap_io_warmed{false};
-            if (!s_swap_io_warmed.exchange(true, std::memory_order_relaxed)) {
-                std::vector<std::pair<uint32_t, uint32_t>> wp = {{0U, 0U}};
-                SqfPagedCounters wc{};
-                (void)sqf_paged_io_batch(s, 0U, wp, /*write=*/true, s->io_stage, kMaxIoBatchBlocks, wc);
-                (void)sqf_paged_io_batch(s, 0U, wp, /*write=*/false, s->io_stage, kMaxIoBatchBlocks, wc);
-                (void)::ftruncate(s->swap_fd, 0);
+            if (!s->mflashkv) {
+                /* Warm F_NOCACHE kv_swap pack/pwrite/pread/unpack path once before steady-state fault tracking */
+                static std::atomic<bool> s_swap_io_warmed{false};
+                if (!s_swap_io_warmed.exchange(true, std::memory_order_relaxed)) {
+                    std::vector<std::pair<uint32_t, uint32_t>> wp = {{0U, 0U}};
+                    SqfPagedCounters wc{};
+                    (void)sqf_paged_io_batch(s, 0U, wp, /*write=*/true, s->io_stage, kMaxIoBatchBlocks, wc);
+                    (void)sqf_paged_io_batch(s, 0U, wp, /*write=*/false, s->io_stage, kMaxIoBatchBlocks, wc);
+                    (void)::ftruncate(s->swap_fd, 0);
+                }
             }
             sqf_paged_reset_tables(s);
             sqf_ane_probe_init(eng);
@@ -8177,40 +17161,80 @@ StrataQwenFlashContextSlot* strata_qwen_flash_slot_create(
     }
 }
 
+StrataQwenFlashContextSlot* strata_qwen_flash_slot_create(
+    StrataQwenFlashGpuEngine* eng,
+    uint32_t                  uma_kv_pool_tokens,
+    const char*               nvme_swap_path
+) {
+    const uint32_t kvd = eng ? eng->kv_dtype : STRATA_QWEN_FLASH_KV_DTYPE_F16;
+    return strata_qwen_flash_slot_create_ex(eng, uma_kv_pool_tokens, nvme_swap_path, kvd);
+}
+
+StrataQwenFlashContextSlot* strata_qwen_flash_default_slot(StrataQwenFlashGpuEngine* eng) {
+    return eng ? eng->default_slot : nullptr;
+}
+
 void strata_qwen_flash_bind_slot(StrataQwenFlashGpuEngine* eng, StrataQwenFlashContextSlot* slot) {
     if (!eng || !eng->default_slot) return;
-    (void)sqf_drain_pending_fix(eng);
     StrataQwenFlashContextSlot* tgt = slot ? slot : eng->default_slot;
     if (tgt->eng != eng) return;
     StrataQwenFlashContextSlot* cur = eng->bound_slot;
     if (cur == tgt) return;
+    (void)sqf_drain_pending_fix(eng);
     if (cur) {
         if (cur->probe_pending) sqf_paged_join_probe(cur);
         cur->seq_pos            = eng->seq_pos;
         cur->mtp_seq_pos        = eng->mtp_seq_pos;
+        cur->rope_delta         = eng->rope_delta;
+        cur->tail_blk_idx       = eng->tail_blk_idx;
+        cur->mtp_tail_blk_idx   = eng->mtp_tail_blk_idx;
+        for (int k = 0; k < 3; ++k) {
+            cur->tail_blk_pos3d[k]     = eng->tail_blk_pos3d[k];
+            cur->mtp_tail_blk_pos3d[k] = eng->mtp_tail_blk_pos3d[k];
+        }
         cur->ple_prev_tokens[0] = eng->ple_prev_tokens[0];
         cur->ple_prev_tokens[1] = eng->ple_prev_tokens[1];
         cur->sample_step        = eng->sample_step;
+        cur->pen_hist           = eng->pen_hist;
     }
-    /* O(1) RCU pointer/binding swap: 9 buffer bindings + 5 scalars (0 B copied, 0 B weights duplicated) */
-    eng->b_conv_state       = tgt->b_conv_state;
-    eng->b_rec_state        = tgt->b_rec_state;
-    eng->b_ple_conv_state   = tgt->b_ple_conv_state;
-    eng->b_k_cache          = tgt->b_k_cache;
-    eng->b_v_cache          = tgt->b_v_cache;
-    eng->b_idx_raw_k        = tgt->b_idx_raw_k;
-    eng->b_idx_block_k      = tgt->b_idx_block_k;
-    eng->b_mtp_hc_prev      = tgt->b_mtp_hc_prev;
-    eng->b_block_loc        = tgt->b_block_loc;
-    eng->kv_stride_tokens   = tgt->kv_stride_tokens;
-    eng->kv_layer_stride    = tgt->kv_layer_stride;
-    eng->kv_paged           = tgt->paged;
-    eng->seq_pos            = tgt->seq_pos;
-    eng->mtp_seq_pos        = tgt->mtp_seq_pos;
-    eng->ple_prev_tokens[0] = tgt->ple_prev_tokens[0];
-    eng->ple_prev_tokens[1] = tgt->ple_prev_tokens[1];
-    eng->sample_step        = tgt->sample_step;
-    eng->bound_slot         = tgt;
+    /* O(1) RCU pointer/binding swap: zero buffer copies, zero weight duplication */
+    eng->b_conv_state          = tgt->b_conv_state;
+    eng->b_rec_state           = tgt->b_rec_state;
+    eng->b_ple_conv_state      = tgt->b_ple_conv_state;
+    eng->b_k_cache             = tgt->b_k_cache;
+    eng->b_v_cache             = tgt->b_v_cache;
+    eng->b_k_scales            = tgt->b_k_scales;
+    eng->b_v_scales            = tgt->b_v_scales;
+    eng->b_idx_raw_k           = tgt->b_idx_raw_k;
+    eng->b_idx_block_k         = tgt->b_idx_block_k;
+    eng->b_idx_block_k_scales  = tgt->b_idx_block_k_scales;
+    eng->b_mtp_hc_prev         = tgt->b_mtp_hc_prev;
+    eng->b_block_loc           = tgt->b_block_loc;
+    eng->b_ple_prev            = tgt->b_ple_prev;
+    eng->b_ple_prev_snaps      = tgt->b_ple_prev_snaps;
+    eng->kv_dtype              = tgt->kv_dtype;
+    eng->kv_stride_tokens      = tgt->kv_stride_tokens;
+    eng->kv_layer_stride       = tgt->kv_layer_stride;
+    eng->kv_scale_layer_stride = tgt->kv_scale_layer_stride;
+    eng->kv_paged              = tgt->paged;
+    eng->seq_pos               = tgt->seq_pos;
+    eng->mtp_seq_pos           = tgt->mtp_seq_pos;
+    eng->rope_delta            = tgt->rope_delta;
+    eng->tail_blk_idx          = tgt->tail_blk_idx;
+    eng->mtp_tail_blk_idx      = tgt->mtp_tail_blk_idx;
+    for (int k = 0; k < 3; ++k) {
+        eng->tail_blk_pos3d[k]     = tgt->tail_blk_pos3d[k];
+        eng->mtp_tail_blk_pos3d[k] = tgt->mtp_tail_blk_pos3d[k];
+    }
+    eng->ple_prev_tokens[0]    = tgt->ple_prev_tokens[0];
+    eng->ple_prev_tokens[1]    = tgt->ple_prev_tokens[1];
+    sqf_sync_ple_prev_to_gpu(eng);
+    eng->sample_step           = tgt->sample_step;
+    sqf_penalties_clear_active(eng);
+    eng->pen_hist              = tgt->pen_hist;
+    eng->pen_window_start      = 0U;
+    eng->pen_window_end        = 0U;
+    eng->bound_slot            = tgt;
 }
 
 StrataQwenFlashContextSlot* strata_qwen_flash_bound_slot(const StrataQwenFlashGpuEngine* eng) {
@@ -8226,18 +17250,43 @@ void strata_qwen_flash_slot_destroy(StrataQwenFlashContextSlot* slot) {
             strata_qwen_flash_bind_slot(eng, nullptr);
         }
         sqf_paged_join_probe(slot);
+        if (slot->mf_slot) {
+            strata_mflashkv_slot_detach(slot->mf_slot);
+            slot->mf_slot = nullptr;
+        }
         if (slot->io_stage) { free(slot->io_stage); slot->io_stage = nullptr; }
         if (slot->ane_stage) { free(slot->ane_stage); slot->ane_stage = nullptr; }
         if (slot->swap_fd >= 0) {
             ::close(slot->swap_fd);
             slot->swap_fd = -1;
         }
-        if (eng) {
-            sqf_detach_residency_set(eng->queue, slot->rset);
-            sqf_detach_residency_set(eng->queue, slot->rec_rset);
+        if (eng && eng->slots_residency_set) {
+            if (@available(macOS 15.0, *)) {
+                id<MTLResidencySet> rs = eng->slots_residency_set;
+                if (slot->b_conv_state)         [rs removeAllocation:slot->b_conv_state];
+                if (slot->b_rec_state)          [rs removeAllocation:slot->b_rec_state];
+                if (slot->b_ple_conv_state)     [rs removeAllocation:slot->b_ple_conv_state];
+                if (slot->b_mtp_hc_prev)        [rs removeAllocation:slot->b_mtp_hc_prev];
+                if (slot->b_idx_raw_k)          [rs removeAllocation:slot->b_idx_raw_k];
+                if (!slot->mflashkv) {
+                    if (slot->b_k_cache)        [rs removeAllocation:slot->b_k_cache];
+                    if (slot->b_v_cache)        [rs removeAllocation:slot->b_v_cache];
+                    if (slot->b_k_scales)       [rs removeAllocation:slot->b_k_scales];
+                    if (slot->b_v_scales)       [rs removeAllocation:slot->b_v_scales];
+                }
+                if (slot->b_idx_block_k)        [rs removeAllocation:slot->b_idx_block_k];
+                if (slot->b_ple_prev)           [rs removeAllocation:slot->b_ple_prev];
+                if (slot->b_ple_prev_snaps)     [rs removeAllocation:slot->b_ple_prev_snaps];
+                if (slot->b_idx_block_k_scales) [rs removeAllocation:slot->b_idx_block_k_scales];
+                if (slot->paged && slot->b_block_loc) [rs removeAllocation:slot->b_block_loc];
+                if (slot->b_mtp_k_cache)        [rs removeAllocation:slot->b_mtp_k_cache];
+                if (slot->b_mtp_v_cache)        [rs removeAllocation:slot->b_mtp_v_cache];
+                if (slot->b_pen_ids)            [rs removeAllocation:slot->b_pen_ids];
+                if (slot->b_pen_counts)         [rs removeAllocation:slot->b_pen_counts];
+                if (slot->b_df2_kv_ring)        [rs removeAllocation:slot->b_df2_kv_ring];
+                [rs commit];
+            }
         }
-        slot->rset     = nil;
-        slot->rec_rset = nil;
         delete slot;
     }
 }
@@ -8247,12 +17296,31 @@ uint32_t strata_qwen_flash_slot_seq_pos(const StrataQwenFlashContextSlot* slot) 
     return (slot->eng && slot->eng->bound_slot == slot) ? slot->eng->seq_pos : slot->seq_pos;
 }
 
+int32_t strata_qwen_flash_slot_rope_delta(const StrataQwenFlashContextSlot* slot) {
+    if (!slot) return 0;
+    return (slot->eng && slot->eng->bound_slot == slot) ? slot->eng->rope_delta : slot->rope_delta;
+}
+
 bool strata_qwen_flash_slot_is_paged(const StrataQwenFlashContextSlot* slot) {
     return slot ? slot->paged : false;
 }
 
+bool strata_qwen_flash_slot_mtp_synced(const StrataQwenFlashContextSlot* slot) {
+    return slot ? slot->mtp_synced : false;
+}
+
+bool strata_qwen_flash_slot_dflash2_synced(const StrataQwenFlashContextSlot* slot) {
+    if (!slot || !slot->eng || !slot->eng->dflash2_enabled || !slot->b_df2_kv_ring) return false;
+    const uint32_t sp = strata_qwen_flash_slot_seq_pos(slot);
+    return (sp > 0U) && (slot->df2_end_pos == sp);
+}
+
 uint64_t strata_qwen_flash_slot_bytes(const StrataQwenFlashContextSlot* slot) {
     return slot ? slot->bytes : 0ULL;
+}
+
+size_t strata_qwen_flash_slot_memory_bytes(const StrataQwenFlashGpuEngine* eng) {
+    return eng ? eng->slot_mem_bytes : 0U;
 }
 
 void strata_qwen_flash_slot_get_stats(const StrataQwenFlashContextSlot* slot, StrataQwenFlashCompactionStats* out) {
@@ -8271,7 +17339,23 @@ void strata_qwen_flash_slot_get_stats(const StrataQwenFlashContextSlot* slot, St
     const uint32_t pos       = strata_qwen_flash_slot_seq_pos(slot);
     out->logical_seq_pos     = pos;
     out->logical_blocks      = (pos + STRATA_QWEN_FLASH_KV_BLOCK_TOKENS - 1U) / STRATA_QWEN_FLASH_KV_BLOCK_TOKENS;
-    if (s->paged) {
+    if (s->mflashkv && s->mf_slot && s->eng && s->eng->mflashkv_pool) {
+        StrataMFlashKvStats mfs{};
+        strata_mflashkv_pool_get_stats(s->eng->mflashkv_pool, &mfs);
+        out->uma_kv_blocks_capacity = mfs.total_blocks;
+        out->uma_kv_blocks_used     = strata_mflashkv_slot_total_resident_count(s->mf_slot);
+        out->nvme_blocks_now_paged  = strata_mflashkv_slot_total_paged_count(s->mf_slot);
+        out->nvme_blocks_paged_out  = mfs.nvme_blocks_written;
+        out->nvme_blocks_recalled   = mfs.nvme_blocks_recalled;
+        out->nvme_bytes_written     = mfs.nvme_bytes_written;
+        out->nvme_bytes_read        = mfs.nvme_bytes_read;
+        out->nvme_write_ms          = mfs.nvme_write_ms;
+        out->nvme_read_ms           = mfs.nvme_read_ms;
+        out->sync_recall_misses     = mfs.sync_recalls;
+        out->ane_prefetch_issued    = mfs.ane_prefetch_issued;
+        out->ane_prefetch_hits      = mfs.ane_prefetch_hits;
+        std::snprintf(out->nvme_swap_path, sizeof(out->nvme_swap_path), "%s", mfs.swap_path);
+    } else if (s->paged) {
         uint32_t max_res = 0U;
         uint32_t paged_now = 0U;
         for (const auto& L : s->layers) {
@@ -8373,7 +17457,23 @@ struct SqfStateHdr {
     uint64_t ple_bytes;
     uint64_t mtp_hc_bytes;
 };
-constexpr uint64_t kSqfStateMagic = 0x31565346514D5453ULL; /* "STMQFSV1" */
+struct SqfStateHdrV2Ext {
+    uint32_t kv_dtype;
+    uint32_t raw_k_ring_len;
+};
+struct SqfStateHdrV3Ext {
+    uint32_t kv_dtype;
+    uint32_t raw_k_ring_len;
+    int32_t  rope_delta;
+    uint32_t tail_blk_idx;
+    uint32_t tail_blk_pos3d[3];
+    uint32_t mtp_tail_blk_idx;
+    uint32_t mtp_tail_blk_pos3d[3];
+    uint32_t pad0;
+};
+constexpr uint64_t kSqfStateMagic   = 0x31565346514D5453ULL; /* "STMQFSV1" */
+constexpr uint64_t kSqfStateMagicV2 = 0x32565346514D5453ULL; /* "STMQFSV2" */
+constexpr uint64_t kSqfStateMagicV3 = 0x33565346514D5453ULL; /* "STMQFSV3" */
 
 } // namespace
 
@@ -8388,9 +17488,16 @@ int strata_qwen_flash_state_save_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
         const uint32_t n_kv       = std::max<uint32_t>(1U, eng->cfg.num_key_value_heads);
         const uint32_t head_dim   = std::max<uint32_t>(64U, eng->cfg.head_dim);
         const uint32_t idx_hd     = std::max<uint32_t>(64U, eng->cfg.indexer_head_dim);
+        const bool     kv_is_q8   = (eng->kv_dtype == STRATA_QWEN_FLASH_KV_DTYPE_Q8_0) && (!s->paged || s->mflashkv);
+        const bool     use_v3     = (eng->rope_delta != 0) ||
+                                    (eng->tail_blk_idx != 0xFFFFFFFFU) ||
+                                    (eng->mtp_tail_blk_idx != 0xFFFFFFFFU);
+        const bool     use_v2     = !use_v3 && (kv_is_q8 || (eng->raw_k_ring_len > 0U));
+        const size_t   kv_elem_b  = kv_is_q8 ? 1U : sizeof(uint16_t);
         const size_t   blk_toks   = STRATA_QWEN_FLASH_KV_BLOCK_TOKENS;
-        const size_t   chunk_b    = blk_toks * head_dim * sizeof(uint16_t);
-        const size_t   blk_bytes  = 2U * n_kv * chunk_b;
+        const size_t   chunk_b    = blk_toks * head_dim * kv_elem_b;
+        const size_t   sc_chunk_b = kv_is_q8 ? (blk_toks * sizeof(uint16_t)) : 0U;
+        const size_t   blk_bytes  = 2U * n_kv * (chunk_b + sc_chunk_b);
 
         constexpr size_t kStageBytes = 16ULL << 20;
         if (blk_bytes == 0U || blk_bytes > kStageBytes) return -2;
@@ -8400,7 +17507,7 @@ int strata_qwen_flash_state_save_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
         if (!stage) return -2;
 
         SqfStateHdr sh{
-            kSqfStateMagic,
+            use_v3 ? kSqfStateMagicV3 : (use_v2 ? kSqfStateMagicV2 : kSqfStateMagic),
             eng->seq_pos,
             eng->mtp_seq_pos,
             eng->ple_prev_tokens[0],
@@ -8417,6 +17524,24 @@ int strata_qwen_flash_state_save_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
         };
         if (!sqf_io_all(fd, &sh, sizeof(sh), true)) return -3;
         uint64_t tot = sizeof(sh);
+        if (use_v3) {
+            SqfStateHdrV3Ext ext3{};
+            ext3.kv_dtype         = eng->kv_dtype;
+            ext3.raw_k_ring_len   = eng->raw_k_ring_len;
+            ext3.rope_delta       = eng->rope_delta;
+            ext3.tail_blk_idx     = eng->tail_blk_idx;
+            ext3.mtp_tail_blk_idx = eng->mtp_tail_blk_idx;
+            for (int k = 0; k < 3; ++k) {
+                ext3.tail_blk_pos3d[k]     = eng->tail_blk_pos3d[k];
+                ext3.mtp_tail_blk_pos3d[k] = eng->mtp_tail_blk_pos3d[k];
+            }
+            if (!sqf_io_all(fd, &ext3, sizeof(ext3), true)) return -3;
+            tot += sizeof(ext3);
+        } else if (use_v2) {
+            SqfStateHdrV2Ext ext{eng->kv_dtype, eng->raw_k_ring_len};
+            if (!sqf_io_all(fd, &ext, sizeof(ext), true)) return -3;
+            tot += sizeof(ext);
+        }
 
         if (!sqf_blit_buf_io(eng, eng->b_conv_state, 0U, sh.conv_bytes, stage, fd, true) ||
             !sqf_blit_buf_io(eng, eng->b_rec_state, 0U, sh.rec_bytes, stage, fd, true) ||
@@ -8433,8 +17558,11 @@ int strata_qwen_flash_state_save_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
             const uint32_t num_blks  = (valid_pos + 3U) / 4U;
             const uint32_t comp_blks = valid_pos / 4U;
 
-            const size_t raw_bytes = static_cast<size_t>(valid_pos) * idx_hd * sizeof(uint16_t);
-            const size_t blk_k_b   = static_cast<size_t>(comp_blks) * idx_hd * sizeof(uint16_t);
+            const size_t raw_toks  = (eng->raw_k_ring_len > 0U)
+                ? static_cast<size_t>(eng->raw_k_ring_len)
+                : static_cast<size_t>(valid_pos);
+            const size_t raw_bytes = raw_toks * idx_hd * sizeof(uint16_t);
+            const size_t blk_k_b   = static_cast<size_t>(comp_blks) * idx_hd * kv_elem_b;
             if (!sqf_blit_buf_io(eng, eng->b_idx_raw_k, static_cast<NSUInteger>(ls * eng->idx_raw_layer_stride),
                                  raw_bytes, stage, fd, true) ||
                 !sqf_blit_buf_io(eng, eng->b_idx_block_k, static_cast<NSUInteger>(ls * eng->idx_blk_layer_stride),
@@ -8442,6 +17570,15 @@ int strata_qwen_flash_state_save_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
                 return -5;
             }
             tot += raw_bytes + blk_k_b;
+            if (kv_is_q8 && eng->b_idx_block_k_scales) {
+                const size_t blk_sc_b = static_cast<size_t>(comp_blks) * sizeof(uint16_t);
+                if (!sqf_blit_buf_io(eng, eng->b_idx_block_k_scales,
+                                     static_cast<NSUInteger>(ls * eng->idx_blk_scale_layer_stride),
+                                     blk_sc_b, stage, fd, true)) {
+                    return -5;
+                }
+                tot += blk_sc_b;
+            }
             if (num_blks == 0U) continue;
 
             const bool ls_unpaged = (!s->paged) || (s->mtp_unpaged && ls >= s->paged_layers);
@@ -8451,19 +17588,31 @@ int strata_qwen_flash_state_save_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
                 id<MTLBuffer>  k_src       = use_mtp_buf ? s->b_mtp_k_cache : eng->b_k_cache;
                 id<MTLBuffer>  v_src       = use_mtp_buf ? s->b_mtp_v_cache : eng->b_v_cache;
                 const uint64_t lyr_off     = use_mtp_buf ? 0ULL : (static_cast<uint64_t>(ls) * eng->kv_layer_stride);
+                const uint64_t sc_lyr_off  = static_cast<uint64_t>(ls) * eng->kv_scale_layer_stride;
                 const uint32_t kv_str      = use_mtp_buf ? eng->max_seq_alloc : eng->kv_stride_tokens;
                 const uint32_t kBatchBlks  = kStageBatchBlks;
                 uint8_t* sp = static_cast<uint8_t*>([stage contents]);
                 for (uint32_t b0 = 0U; b0 < num_blks; b0 += kBatchBlks) {
-                    const uint32_t cnt     = std::min<uint32_t>(kBatchBlks, num_blks - b0);
-                    const size_t   tok_off = static_cast<size_t>(b0) * blk_toks * head_dim * sizeof(uint16_t);
-                    const size_t   h_bytes = static_cast<size_t>(cnt) * chunk_b;
+                    const uint32_t cnt      = std::min<uint32_t>(kBatchBlks, num_blks - b0);
+                    const size_t   tok_off  = static_cast<size_t>(b0) * blk_toks * head_dim * kv_elem_b;
+                    const size_t   h_bytes  = static_cast<size_t>(cnt) * chunk_b;
+                    const size_t   sc_off   = static_cast<size_t>(b0) * blk_toks * sizeof(uint16_t);
+                    const size_t   sh_bytes = static_cast<size_t>(cnt) * sc_chunk_b;
+                    const size_t   sc_base  = static_cast<size_t>(2U * n_kv) * h_bytes;
                     for (uint32_t h = 0U; h < n_kv; ++h) {
                         const NSUInteger src_off = static_cast<NSUInteger>(
-                            lyr_off + static_cast<size_t>(h) * kv_str * head_dim * sizeof(uint16_t) + tok_off);
+                            lyr_off + static_cast<size_t>(h) * kv_str * head_dim * kv_elem_b + tok_off);
                         if (!sqf_blit_copy(eng, k_src, src_off, stage, h * h_bytes, h_bytes) ||
                             !sqf_blit_copy(eng, v_src, src_off, stage, (n_kv + h) * h_bytes, h_bytes)) {
                             return -6;
+                        }
+                        if (kv_is_q8 && eng->b_k_scales && eng->b_v_scales) {
+                            const NSUInteger s_src_off = static_cast<NSUInteger>(
+                                sc_lyr_off + static_cast<size_t>(h) * kv_str * sizeof(uint16_t) + sc_off);
+                            if (!sqf_blit_copy(eng, eng->b_k_scales, s_src_off, stage, sc_base + h * sh_bytes, sh_bytes) ||
+                                !sqf_blit_copy(eng, eng->b_v_scales, s_src_off, stage, sc_base + (n_kv + h) * sh_bytes, sh_bytes)) {
+                                return -6;
+                            }
                         }
                     }
                     for (uint32_t bi = 0U; bi < cnt; ++bi) {
@@ -8471,9 +17620,31 @@ int strata_qwen_flash_state_save_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
                         for (uint32_t h = 0U; h < 2U * n_kv; ++h) {
                             std::memcpy(dst + h * chunk_b, sp + h * h_bytes + static_cast<size_t>(bi) * chunk_b, chunk_b);
                         }
+                        if (kv_is_q8) {
+                            uint8_t* sdst = dst + static_cast<size_t>(2U * n_kv) * chunk_b;
+                            for (uint32_t h = 0U; h < 2U * n_kv; ++h) {
+                                std::memcpy(sdst + h * sc_chunk_b,
+                                            sp + sc_base + h * sh_bytes + static_cast<size_t>(bi) * sc_chunk_b,
+                                            sc_chunk_b);
+                            }
+                        }
                     }
                     const size_t out_b = static_cast<size_t>(cnt) * blk_bytes;
                     if (!sqf_io_all(fd, pack_buf.data(), out_b, true)) return -6;
+                    tot += out_b;
+                }
+            } else if (s->mflashkv && s->mf_slot) {
+                const size_t data_b     = 2U * n_kv * chunk_b;
+                const uint32_t kBatchBlks = kStageBatchBlks;
+                for (uint32_t b0 = 0U; b0 < num_blks; b0 += kBatchBlks) {
+                    const uint32_t cnt = std::min<uint32_t>(kBatchBlks, num_blks - b0);
+                    for (uint32_t bi = 0U; bi < cnt; ++bi) {
+                        uint8_t*  dst  = pack_buf.data() + static_cast<size_t>(bi) * blk_bytes;
+                        uint16_t* sdst = reinterpret_cast<uint16_t*>(dst + data_b);
+                        if (strata_mflashkv_read_logical_block(s->mf_slot, ls, b0 + bi, dst, sdst) != 0) return -7;
+                    }
+                    const size_t out_b = static_cast<size_t>(cnt) * blk_bytes;
+                    if (!sqf_io_all(fd, pack_buf.data(), out_b, true)) return -7;
                     tot += out_b;
                 }
             } else {
@@ -8514,15 +17685,36 @@ int strata_qwen_flash_state_load_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
         SqfStateHdr sh{};
         if (!sqf_io_all(fd, &sh, sizeof(sh), false)) return -2;
 
+        const bool is_v3 = (sh.magic == kSqfStateMagicV3);
+        const bool is_v2 = (sh.magic == kSqfStateMagicV2);
+        const bool is_v1 = (sh.magic == kSqfStateMagic);
+        if (!is_v1 && !is_v2 && !is_v3) return -3;
+
+        SqfStateHdrV2Ext ext{STRATA_QWEN_FLASH_KV_DTYPE_F16, 0U};
+        SqfStateHdrV3Ext ext3{};
+        ext3.tail_blk_idx     = 0xFFFFFFFFU;
+        ext3.mtp_tail_blk_idx = 0xFFFFFFFFU;
+        uint64_t tot = sizeof(sh);
+        if (is_v3) {
+            if (!sqf_io_all(fd, &ext3, sizeof(ext3), false)) return -2;
+            ext.kv_dtype       = ext3.kv_dtype;
+            ext.raw_k_ring_len = ext3.raw_k_ring_len;
+            tot += sizeof(ext3);
+        } else if (is_v2) {
+            if (!sqf_io_all(fd, &ext, sizeof(ext), false)) return -2;
+            tot += sizeof(ext);
+        }
+
         const uint32_t full_slots = std::max<uint32_t>(1U, eng->cfg.num_full_attn_layers + (eng->cfg.has_mtp ? 1U : 0U));
         const uint32_t n_kv       = std::max<uint32_t>(1U, eng->cfg.num_key_value_heads);
         const uint32_t head_dim   = std::max<uint32_t>(64U, eng->cfg.head_dim);
         const uint32_t idx_hd     = std::max<uint32_t>(64U, eng->cfg.indexer_head_dim);
-        if (sh.magic != kSqfStateMagic || sh.full_slots != full_slots || sh.n_kv != n_kv ||
+        if (sh.full_slots != full_slots || sh.n_kv != n_kv ||
             sh.head_dim != head_dim || sh.idx_hd != idx_hd ||
             sh.seq_pos > eng->max_seq_len || sh.mtp_seq_pos > eng->max_seq_len ||
             sh.conv_bytes != [eng->b_conv_state length] || sh.rec_bytes != [eng->b_rec_state length] ||
-            sh.ple_bytes != [eng->b_ple_conv_state length] || sh.mtp_hc_bytes != [eng->b_mtp_hc_prev length]) {
+            sh.ple_bytes != [eng->b_ple_conv_state length] || sh.mtp_hc_bytes != [eng->b_mtp_hc_prev length] ||
+            ext.kv_dtype != eng->kv_dtype || ext.raw_k_ring_len != eng->raw_k_ring_len) {
             return -3;
         }
 
@@ -8532,7 +17724,6 @@ int strata_qwen_flash_state_load_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
 
         strata_qwen_flash_gpu_reset(eng);
         StrataQwenFlashContextSlot* s = eng->bound_slot;
-        uint64_t tot = sizeof(sh);
 
         if (!sqf_blit_buf_io(eng, eng->b_conv_state, 0U, sh.conv_bytes, stage, fd, false) ||
             !sqf_blit_buf_io(eng, eng->b_rec_state, 0U, sh.rec_bytes, stage, fd, false) ||
@@ -8542,9 +17733,12 @@ int strata_qwen_flash_state_load_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
         }
         tot += sh.conv_bytes + sh.rec_bytes + sh.ple_bytes + sh.mtp_hc_bytes;
 
-        const size_t blk_toks  = STRATA_QWEN_FLASH_KV_BLOCK_TOKENS;
-        const size_t chunk_b   = blk_toks * head_dim * sizeof(uint16_t);
-        const size_t blk_bytes = 2U * n_kv * chunk_b;
+        const bool   kv_is_q8   = (ext.kv_dtype == STRATA_QWEN_FLASH_KV_DTYPE_Q8_0) && (!s->paged || s->mflashkv);
+        const size_t kv_elem_b  = kv_is_q8 ? 1U : sizeof(uint16_t);
+        const size_t blk_toks   = STRATA_QWEN_FLASH_KV_BLOCK_TOKENS;
+        const size_t chunk_b    = blk_toks * head_dim * kv_elem_b;
+        const size_t sc_chunk_b = kv_is_q8 ? (blk_toks * sizeof(uint16_t)) : 0U;
+        const size_t blk_bytes  = 2U * n_kv * (chunk_b + sc_chunk_b);
         if (blk_bytes == 0U || blk_bytes > kStageBytes) return -4;
         const uint32_t kStageBatchBlks = std::max<uint32_t>(
             1U, std::min<uint32_t>(256U, static_cast<uint32_t>(kStageBytes / blk_bytes)));
@@ -8555,8 +17749,11 @@ int strata_qwen_flash_state_load_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
             const uint32_t num_blks  = (valid_pos + 3U) / 4U;
             const uint32_t comp_blks = valid_pos / 4U;
 
-            const size_t raw_bytes = static_cast<size_t>(valid_pos) * idx_hd * sizeof(uint16_t);
-            const size_t blk_k_b   = static_cast<size_t>(comp_blks) * idx_hd * sizeof(uint16_t);
+            const size_t raw_toks  = (ext.raw_k_ring_len > 0U)
+                ? static_cast<size_t>(ext.raw_k_ring_len)
+                : static_cast<size_t>(valid_pos);
+            const size_t raw_bytes = raw_toks * idx_hd * sizeof(uint16_t);
+            const size_t blk_k_b   = static_cast<size_t>(comp_blks) * idx_hd * kv_elem_b;
             if (!sqf_blit_buf_io(eng, eng->b_idx_raw_k, static_cast<NSUInteger>(ls * eng->idx_raw_layer_stride),
                                  raw_bytes, stage, fd, false) ||
                 !sqf_blit_buf_io(eng, eng->b_idx_block_k, static_cast<NSUInteger>(ls * eng->idx_blk_layer_stride),
@@ -8564,6 +17761,15 @@ int strata_qwen_flash_state_load_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
                 return -6;
             }
             tot += raw_bytes + blk_k_b;
+            if (kv_is_q8 && eng->b_idx_block_k_scales) {
+                const size_t blk_sc_b = static_cast<size_t>(comp_blks) * sizeof(uint16_t);
+                if (!sqf_blit_buf_io(eng, eng->b_idx_block_k_scales,
+                                     static_cast<NSUInteger>(ls * eng->idx_blk_scale_layer_stride),
+                                     blk_sc_b, stage, fd, false)) {
+                    return -6;
+                }
+                tot += blk_sc_b;
+            }
             if (num_blks == 0U) continue;
 
             const bool ls_unpaged = (!s->paged) || (s->mtp_unpaged && ls >= s->paged_layers);
@@ -8572,14 +17778,18 @@ int strata_qwen_flash_state_load_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
                 id<MTLBuffer>  k_dst       = use_mtp_buf ? s->b_mtp_k_cache : eng->b_k_cache;
                 id<MTLBuffer>  v_dst       = use_mtp_buf ? s->b_mtp_v_cache : eng->b_v_cache;
                 const uint64_t lyr_off     = use_mtp_buf ? 0ULL : (static_cast<uint64_t>(ls) * eng->kv_layer_stride);
+                const uint64_t sc_lyr_off  = static_cast<uint64_t>(ls) * eng->kv_scale_layer_stride;
                 const uint32_t kv_str      = use_mtp_buf ? eng->max_seq_alloc : eng->kv_stride_tokens;
                 const uint32_t kBatchBlks  = kStageBatchBlks;
                 uint8_t* sp = static_cast<uint8_t*>([stage contents]);
                 for (uint32_t b0 = 0U; b0 < num_blks; b0 += kBatchBlks) {
-                    const uint32_t cnt     = std::min<uint32_t>(kBatchBlks, num_blks - b0);
-                    const size_t   in_b    = static_cast<size_t>(cnt) * blk_bytes;
-                    const size_t   tok_off = static_cast<size_t>(b0) * blk_toks * head_dim * sizeof(uint16_t);
-                    const size_t   h_bytes = static_cast<size_t>(cnt) * chunk_b;
+                    const uint32_t cnt      = std::min<uint32_t>(kBatchBlks, num_blks - b0);
+                    const size_t   in_b     = static_cast<size_t>(cnt) * blk_bytes;
+                    const size_t   tok_off  = static_cast<size_t>(b0) * blk_toks * head_dim * kv_elem_b;
+                    const size_t   h_bytes  = static_cast<size_t>(cnt) * chunk_b;
+                    const size_t   sc_off   = static_cast<size_t>(b0) * blk_toks * sizeof(uint16_t);
+                    const size_t   sh_bytes = static_cast<size_t>(cnt) * sc_chunk_b;
+                    const size_t   sc_base  = static_cast<size_t>(2U * n_kv) * h_bytes;
                     if (!sqf_io_all(fd, pack_buf.data(), in_b, false)) return -7;
                     tot += in_b;
                     for (uint32_t bi = 0U; bi < cnt; ++bi) {
@@ -8587,13 +17797,48 @@ int strata_qwen_flash_state_load_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
                         for (uint32_t h = 0U; h < 2U * n_kv; ++h) {
                             std::memcpy(sp + h * h_bytes + static_cast<size_t>(bi) * chunk_b, src + h * chunk_b, chunk_b);
                         }
+                        if (kv_is_q8) {
+                            const uint8_t* ssrc = src + static_cast<size_t>(2U * n_kv) * chunk_b;
+                            for (uint32_t h = 0U; h < 2U * n_kv; ++h) {
+                                std::memcpy(sp + sc_base + h * sh_bytes + static_cast<size_t>(bi) * sc_chunk_b,
+                                            ssrc + h * sc_chunk_b, sc_chunk_b);
+                            }
+                        }
                     }
                     for (uint32_t h = 0U; h < n_kv; ++h) {
                         const NSUInteger dst_off = static_cast<NSUInteger>(
-                            lyr_off + static_cast<size_t>(h) * kv_str * head_dim * sizeof(uint16_t) + tok_off);
+                            lyr_off + static_cast<size_t>(h) * kv_str * head_dim * kv_elem_b + tok_off);
                         if (!sqf_blit_copy(eng, stage, h * h_bytes, k_dst, dst_off, h_bytes) ||
                             !sqf_blit_copy(eng, stage, (n_kv + h) * h_bytes, v_dst, dst_off, h_bytes)) {
                             return -7;
+                        }
+                        if (kv_is_q8 && eng->b_k_scales && eng->b_v_scales) {
+                            const NSUInteger s_dst_off = static_cast<NSUInteger>(
+                                sc_lyr_off + static_cast<size_t>(h) * kv_str * sizeof(uint16_t) + sc_off);
+                            if (!sqf_blit_copy(eng, stage, sc_base + h * sh_bytes, eng->b_k_scales, s_dst_off, sh_bytes) ||
+                                !sqf_blit_copy(eng, stage, sc_base + (n_kv + h) * sh_bytes, eng->b_v_scales, s_dst_off, sh_bytes)) {
+                                return -7;
+                            }
+                        }
+                    }
+                }
+            } else if (s->mflashkv && s->mf_slot) {
+                const size_t data_b       = 2U * n_kv * chunk_b;
+                const uint32_t kBatchBlks = kStageBatchBlks;
+                const uint32_t sink_keep  = std::min<uint32_t>(STRATA_QWEN_FLASH_COMPACT_SINK_BLOCKS, num_blks);
+                const uint32_t tail_keep  = std::min<uint32_t>(64U, num_blks);
+                for (uint32_t b0 = 0U; b0 < num_blks; b0 += kBatchBlks) {
+                    const uint32_t cnt  = std::min<uint32_t>(kBatchBlks, num_blks - b0);
+                    const size_t   in_b = static_cast<size_t>(cnt) * blk_bytes;
+                    if (!sqf_io_all(fd, pack_buf.data(), in_b, false)) return -8;
+                    tot += in_b;
+                    for (uint32_t bi = 0U; bi < cnt; ++bi) {
+                        const uint32_t b    = b0 + bi;
+                        const uint8_t* src  = pack_buf.data() + static_cast<size_t>(bi) * blk_bytes;
+                        const uint16_t* ssrc = reinterpret_cast<const uint16_t*>(src + data_b);
+                        const bool keep_res = (b < sink_keep) || (b + tail_keep >= num_blks);
+                        if (strata_mflashkv_write_logical_block_paged(s->mf_slot, ls, b, src, ssrc, keep_res) != 0) {
+                            return -8;
                         }
                     }
                 }
@@ -8644,15 +17889,3494 @@ int strata_qwen_flash_state_load_fd(StrataQwenFlashGpuEngine* eng, int fd, uint6
 
         eng->seq_pos            = sh.seq_pos;
         eng->mtp_seq_pos        = sh.mtp_seq_pos;
+        eng->rope_delta         = ext3.rope_delta;
+        eng->tail_blk_idx       = ext3.tail_blk_idx;
+        eng->mtp_tail_blk_idx   = ext3.mtp_tail_blk_idx;
+        for (int k = 0; k < 3; ++k) {
+            eng->tail_blk_pos3d[k]     = ext3.tail_blk_pos3d[k];
+            eng->mtp_tail_blk_pos3d[k] = ext3.mtp_tail_blk_pos3d[k];
+        }
         eng->ple_prev_tokens[0] = sh.ple_prev0;
         eng->ple_prev_tokens[1] = sh.ple_prev1;
+        sqf_sync_ple_prev_to_gpu(eng);
         eng->sample_step        = sh.sample_step;
         s->seq_pos              = sh.seq_pos;
         s->mtp_seq_pos          = sh.mtp_seq_pos;
+        s->rope_delta           = ext3.rope_delta;
+        s->tail_blk_idx         = ext3.tail_blk_idx;
+        s->mtp_tail_blk_idx     = ext3.mtp_tail_blk_idx;
+        for (int k = 0; k < 3; ++k) {
+            s->tail_blk_pos3d[k]     = ext3.tail_blk_pos3d[k];
+            s->mtp_tail_blk_pos3d[k] = ext3.mtp_tail_blk_pos3d[k];
+        }
         s->ple_prev_tokens[0]   = sh.ple_prev0;
         s->ple_prev_tokens[1]   = sh.ple_prev1;
         s->sample_step          = sh.sample_step;
+        s->mtp_synced           = false;
         if (bytes_read_out) *bytes_read_out = tot;
+        return 0;
+    }
+}
+
+} // extern "C"
+
+/* ============================================================================
+ * 7. Continuous Batching / Swarm (`B = 1..64` AR, `B = 1..16` MTP+VCAP+BV & Cold Ragged Prefill)
+ * ============================================================================ */
+
+namespace {
+
+struct SqfRaggedBatchPlan {
+    uint32_t                    num_streams   = 0U;
+    uint32_t                    M_total       = 0U;
+    uint32_t                    M_padded      = 0U;
+    uint32_t                    M_q_pad       = 0U;
+    uint32_t                    total_chunks  = 0U;
+    uint32_t                    num_qsa_tiles = 0U;
+    uint32_t                    max_q_pos     = 0U;
+    bool                        is_prefill               = false;
+    bool                        use_paged_sparse_prefill = false;
+    bool                        force_gemv               = true;
+    bool                        save_snaps    = false;
+    uint32_t                    snaps_cap     = 0U;
+    id<MTLBuffer>               tok_ids_buf   = nil;
+    NSUInteger                  tok_ids_off   = 0U;
+    NSUInteger                  descs_off     = 0U;
+    NSUInteger                  tiles_off     = 0U;
+    StrataQwenFlashContextSlot* slots[kMaxSwarmBatch]       = {};
+    uint32_t                    row_start[kMaxSwarmBatch]   = {};
+    uint32_t                    row_count[kMaxSwarmBatch]   = {};
+    uint32_t                    pos_start[kMaxSwarmBatch]   = {};
+    uint32_t                    q_pad_start[kMaxSwarmBatch] = {};
+    uint32_t                    snap_off[kMaxSwarmBatch]    = {};
+    uint32_t                    snap_mask[kMaxSwarmBatch]   = {};
+};
+
+inline void sqf_sync_bound_slot_state(StrataQwenFlashGpuEngine* eng) {
+    if (!eng || !eng->bound_slot) return;
+    StrataQwenFlashContextSlot* cur = eng->bound_slot;
+    cur->seq_pos            = eng->seq_pos;
+    cur->mtp_seq_pos        = eng->mtp_seq_pos;
+    cur->rope_delta         = eng->rope_delta;
+    cur->tail_blk_idx       = eng->tail_blk_idx;
+    cur->mtp_tail_blk_idx   = eng->mtp_tail_blk_idx;
+    for (int k = 0; k < 3; ++k) {
+        cur->tail_blk_pos3d[k]     = eng->tail_blk_pos3d[k];
+        cur->mtp_tail_blk_pos3d[k] = eng->mtp_tail_blk_pos3d[k];
+    }
+    cur->ple_prev_tokens[0] = eng->ple_prev_tokens[0];
+    cur->ple_prev_tokens[1] = eng->ple_prev_tokens[1];
+    cur->sample_step        = eng->sample_step;
+    cur->pen_hist           = eng->pen_hist;
+}
+
+inline void sqf_resync_engine_from_bound_slot(StrataQwenFlashGpuEngine* eng) {
+    if (!eng || !eng->bound_slot) return;
+    StrataQwenFlashContextSlot* cur = eng->bound_slot;
+    eng->seq_pos            = cur->seq_pos;
+    eng->mtp_seq_pos        = cur->mtp_seq_pos;
+    eng->rope_delta         = cur->rope_delta;
+    eng->tail_blk_idx       = cur->tail_blk_idx;
+    eng->mtp_tail_blk_idx   = cur->mtp_tail_blk_idx;
+    for (int k = 0; k < 3; ++k) {
+        eng->tail_blk_pos3d[k]     = cur->tail_blk_pos3d[k];
+        eng->mtp_tail_blk_pos3d[k] = cur->mtp_tail_blk_pos3d[k];
+    }
+    eng->ple_prev_tokens[0] = cur->ple_prev_tokens[0];
+    eng->ple_prev_tokens[1] = cur->ple_prev_tokens[1];
+    sqf_sync_ple_prev_to_gpu(eng);
+    eng->sample_step        = cur->sample_step;
+    sqf_penalties_clear_active(eng);
+    eng->pen_hist           = cur->pen_hist;
+    eng->pen_window_start   = 0U;
+    eng->pen_window_end     = 0U;
+}
+
+inline bool sqf_can_ragged_q8_decode(const StrataQwenFlashGpuEngine* eng,
+                                     StrataQwenFlashContextSlot* const* slots,
+                                     uint32_t n_slots) {
+    if (!eng || n_slots < 2U) return false;
+    const uint32_t n_q      = eng->cfg.num_attention_heads;
+    const uint32_t n_kv     = eng->cfg.num_key_value_heads;
+    const uint32_t head_dim = eng->cfg.head_dim;
+    if (n_kv == 0U || n_q != 8U * n_kv || head_dim != 256U) return false;
+    if (!eng->pso_qsa_kv_write_q8 || !eng->pso_qsa_decode_split_gqa8_q8_ragged ||
+        !eng->pso_qsa_decode_reduce_ragged || !eng->pso_qsa_idx_build_blocks_q8 ||
+        !eng->pso_qsa_idx_score_decode_q8 || !eng->pso_qsa_idx_topk_1m ||
+        !eng->pso_deltanet_conv1d_ragged || !eng->pso_deltanet_rec_2tile_f4_ragged) {
+        return false;
+    }
+    if (eng->cfg.has_ple && !eng->pso_ple_dilated_conv1d_add_ragged) return false;
+    const uint32_t comp_ratio = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
+    const uint32_t block_topk = std::max<uint32_t>(1U, eng->cfg.indexer_budget / comp_ratio);
+    uint32_t n_mf_slots = 0U;
+    for (uint32_t s = 0U; s < n_slots; ++s) {
+        const StrataQwenFlashContextSlot* sl = slots[s];
+        const bool is_mf = sl && sl->mflashkv && (sl->mf_slot != nullptr);
+        if (is_mf) ++n_mf_slots;
+        if (!sl || (sl->paged && !is_mf) || sl->kv_dtype != STRATA_QWEN_FLASH_KV_DTYPE_Q8_0 ||
+            !sl->b_k_scales || !sl->b_v_scales || !sl->b_idx_block_k_scales) {
+            if (sl && (sl->kv_dtype != STRATA_QWEN_FLASH_KV_DTYPE_Q8_0 || (sl->paged && !is_mf))) {
+                static std::atomic<bool> s_logged_f16_dec_fb{false};
+                if (!s_logged_f16_dec_fb.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr,
+                        "[strata_qwen_flash_gpu] note: Swarm batched decode requires unpaged Q8_0 or MFlashKV KV "
+                        "(slot kv_dtype=%u, paged=%d, mflashkv=%d); falling back to sequential solo decode\n",
+                        sl->kv_dtype, sl->paged ? 1 : 0, sl->mflashkv ? 1 : 0);
+                }
+            }
+            return false;
+        }
+    }
+    if (n_mf_slots > 0U && eng->mflashkv_pool) {
+        const uint32_t pool_tot = strata_mflashkv_pool_total_blocks(eng->mflashkv_pool);
+        if (static_cast<uint64_t>(n_mf_slots) * (block_topk + 8U) > pool_tot) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline void sqf_encode_decoder_layer_ragged(
+    id<MTLComputeCommandEncoder> __strong& enc,
+    id<MTLCommandBuffer> __strong&         cb,
+    StrataQwenFlashGpuEngine*              eng,
+    const StrataQwenFlashLayerDesc&        ld,
+    id<MTLBuffer>                          hc_buf,
+    uint32_t                               lin_slot,
+    uint32_t                               full_slot,
+    uint32_t                               qsa_slot_bank,
+    const SqfRaggedBatchPlan&              plan,
+    bool                                   kv_only = false
+) {
+    id<MTLBuffer>  w_buf    = sqf_part_buf(eng, ld.part_id);
+    const uint32_t D        = eng->cfg.hidden_size;
+    const uint32_t H        = eng->cfg.hc_count;
+    const uint32_t hc_dim   = H * D;
+    const float    eps      = eng->cfg.rms_norm_eps;
+    const uint32_t M_valid  = plan.M_total;
+    const uint32_t M_padded = plan.M_padded;
+    const uint32_t B        = plan.num_streams;
+    const bool     fg       = plan.force_gemv;
+
+    // 0. Optional Per-Layer Embedding (`PLE` at `layer_idx == 1`)
+    if (ld.has_ple != 0U) {
+        const uint32_t ple_dim = eng->cfg.ple_embed_dim;
+        if (sqf_use_ple_uma(eng) && plan.tok_ids_buf != nil) {
+            // Note: `sqf_ple_hash_gather_dequant` reads `ragged` from offset 0 (`plan.descs_off` is always 0 for main layers)
+            sqf_encode_ple_uma_gather(
+                enc, eng, plan.tok_ids_buf, plan.tok_ids_off, eng->b_ragged_descs,
+                eng->b_batch_ple_prev, eng->b_ple_prev_tmp,
+                plan.save_snaps ? eng->b_batch_ple_prev_snaps : nil,
+                M_valid, B, /*is_ragged=*/true,
+                plan.save_snaps ? 0x7FU : 0U, /*tree_mode=*/0U, /*update_prev=*/true);
+            if (M_padded > M_valid) {
+                sqf_encode_zero_buffer_off(
+                    enc, eng->pso_zero_u32, eng->b_ple_emb_f16,
+                    static_cast<NSUInteger>(M_valid) * ple_dim * sizeof(uint16_t),
+                    static_cast<size_t>(M_padded - M_valid) * ple_dim * sizeof(uint16_t));
+            }
+        } else {
+            SqfPadCastParamsHost cp{M_valid, M_padded, ple_dim, 0U};
+            [enc setComputePipelineState:eng->pso_f32_to_f16_pad];
+            [enc setBuffer:eng->b_ple_emb_f32 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_ple_emb_f16 offset:0 atIndex:1];
+            [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+            const uint32_t d4 = ple_dim / 4U;
+            [enc dispatchThreadgroups:MTLSizeMake((d4 + 255U) / 256U, M_padded, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        sqf_encode_f16_linear(enc, eng, w_buf, ld.ple.key_proj,
+                              eng->b_ple_emb_f16, 0, nil, 0, eng->b_hc_up_f32, 0,
+                              M_valid, M_padded, kOutF32, fg);
+        sqf_encode_f16_linear(enc, eng, w_buf, ld.ple.value_proj,
+                              eng->b_ple_emb_f16, 0, nil, 0, eng->b_block_y_f32, 0,
+                              M_valid, M_padded, kOutF32, fg);
+        {
+            SqfPleGateParamsHost gp{M_valid, D, H, eps};
+            [enc setComputePipelineState:eng->pso_ple_gate_gv];
+            [enc setBuffer:eng->b_hc_up_f32 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_block_y_f32 offset:0 atIndex:1];
+            [enc setBuffer:hc_buf offset:0 atIndex:2];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.ple.norm_key.offset) atIndex:3];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.ple.norm_query.offset) atIndex:4];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.ple.norm_conv.offset) atIndex:5];
+            [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:6];
+            [enc setBuffer:eng->b_ple_gvn_f32 offset:0 atIndex:7];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(H, M_valid, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        {
+            const uint64_t ple_snap_stride = std::max<uint64_t>(4096ULL, eng->ple_state_bytes);
+            auto* pslots = reinterpret_cast<SqfPleRaggedSlotHost*>([eng->b_ple_ragged_slots contents]);
+            for (uint32_t s = 0U; s < B; ++s) {
+                pslots[s].ple_state      = [plan.slots[s]->b_ple_conv_state gpuAddress];
+                pslots[s].ple_snaps      = (plan.save_snaps && plan.snap_mask[s] != 0U && eng->b_batch_ple_snaps)
+                    ? ([eng->b_batch_ple_snaps gpuAddress] + static_cast<uint64_t>(plan.snap_off[s]) * ple_snap_stride)
+                    : 0ULL;
+                pslots[s].row_start      = plan.row_start[s];
+                pslots[s].row_count      = plan.row_count[s];
+                pslots[s].save_snap_mask = plan.snap_mask[s];
+                pslots[s].pad0           = 0U;
+            }
+            SqfPleConvParamsHost pc{B, hc_dim, eng->cfg.ngram_size, 0U, 0U, 0U, 0U, 0U};
+            [enc setComputePipelineState:eng->pso_ple_dilated_conv1d_add_ragged];
+            [enc setBuffer:eng->b_hc_norm_f32 offset:0 atIndex:0];
+            [enc setBuffer:eng->b_ple_gvn_f32 offset:0 atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.ple.conv1d_weight.offset) atIndex:2];
+            [enc setBuffer:hc_buf offset:0 atIndex:3];
+            [enc setBuffer:eng->b_ple_ragged_slots offset:0 atIndex:4];
+            [enc setBytes:&pc length:sizeof(pc) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((hc_dim + 255U) / 256U, B, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    }
+
+    // 1. Pre-Attention 4-Stream Hyper-Connection
+    sqf_encode_hc_pre(enc, eng, w_buf, ld.attn_hc, hc_buf, M_valid, M_padded, false, fg);
+    if (eng->dflash2_enabled && eng->df2_capture_active && eng->b_df2_taps_chunk && eng->pso_df2_capture_tap_f16) {
+        const uint32_t nt = eng->dflash2_sidecar.hdr.cfg.num_taps;
+        for (uint32_t ti = 0U; ti < nt; ++ti) {
+            if (ld.global_layer_idx == eng->dflash2_capture_layers[ti]) {
+                SqfDf2CaptureTapParamsHost tp{M_valid, D, nt, ti};
+                [enc setComputePipelineState:eng->pso_df2_capture_tap_f16];
+                [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:0];
+                [enc setBuffer:eng->b_df2_taps_chunk offset:0 atIndex:1];
+                [enc setBytes:&tp length:sizeof(tp) atIndex:2];
+                const uint32_t d4 = D / 4U;
+                [enc dispatchThreadgroups:MTLSizeMake((d4 + 255U) / 256U, M_valid, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                break;
+            }
+        }
+    }
+
+    // 2. Hybrid Attention Block (`GatedDeltaNet` OR `QSA + QSAIndexer`)
+    if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) {
+        const uint32_t n_k      = eng->cfg.linear_num_key_heads;
+        const uint32_t n_v      = eng->cfg.linear_num_value_heads;
+        const uint32_t k_dim    = n_k * eng->cfg.linear_key_head_dim;
+        const uint32_t v_dim    = n_v * eng->cfg.linear_value_head_dim;
+        const uint32_t conv_dim = 2U * k_dim + v_dim;
+
+        if ((fg || !eng->has_nax) && M_valid <= kMaxSpecBatch &&
+            sqf_qmat_is_q4a(&ld.lin_in_proj_qkv) && sqf_qmat_is_q4a(&ld.lin_in_proj_z)) {
+            SqfLinQzGemvParamsHost qp{M_valid, conv_dim, v_dim, D};
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q4_gemv_lin_qz_m[M_valid - 1U], "sqf_q4_gemv_lin_qz_batch", M_valid)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_qkv.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_qkv.scales_off) atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_qkv.biases_off) atIndex:2];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_z.weight_off) atIndex:3];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_z.scales_off) atIndex:4];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_z.biases_off) atIndex:5];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:6];
+            [enc setBuffer:eng->b_qkv offset:0 atIndex:7];
+            [enc setBuffer:eng->b_z offset:0 atIndex:8];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake((conv_dim + v_dim + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if ((fg || !eng->has_nax) && M_valid <= kMaxSpecBatch &&
+            sqf_qmat_is_q8(&ld.lin_in_proj_qkv) && sqf_qmat_is_q8(&ld.lin_in_proj_z)) {
+            SqfLinQzGemvParamsHost qp{M_valid, conv_dim, v_dim, D};
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q8_gemv_lin_qz_m[M_valid - 1U], "sqf_q8_gemv_lin_qz_batch", M_valid)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_qkv.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_qkv.scales_off) atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_z.weight_off) atIndex:2];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_z.scales_off) atIndex:3];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:4];
+            [enc setBuffer:eng->b_qkv offset:0 atIndex:5];
+            [enc setBuffer:eng->b_z offset:0 atIndex:6];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((conv_dim + v_dim + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            const bool reuse_x = sqf_can_reuse_x_i8(eng, ld.lin_in_proj_qkv, M_valid, M_padded, fg) &&
+                                 (sqf_qmat_dtype(&ld.lin_in_proj_qkv) == sqf_qmat_dtype(&ld.lin_in_proj_z)) &&
+                                 (ld.lin_in_proj_qkv.cols == ld.lin_in_proj_z.cols);
+            sqf_encode_q4_linear(enc, eng, w_buf, ld.lin_in_proj_qkv,
+                                 eng->b_x_in_f16, 0, eng->b_qkv, 0, nil, 0,
+                                 M_valid, M_padded, kOutF16, fg, false);
+            sqf_encode_q4_linear(enc, eng, w_buf, ld.lin_in_proj_z,
+                                 eng->b_x_in_f16, 0, eng->b_z, 0, nil, 0,
+                                 M_valid, M_padded, kOutF16, fg, reuse_x);
+        }
+
+        if (fg && M_valid >= 1U && M_valid <= kMaxSpecBatch &&
+            ((ld.lin_in_proj_a.shape1 % 8U) == 0U) &&
+            ld.lin_in_proj_a.shape1 == ld.lin_in_proj_b.shape1) {
+            SqfLinAbParamsHost abp{
+                M_valid, ld.lin_in_proj_a.shape0, ld.lin_in_proj_b.shape0, ld.lin_in_proj_a.shape1
+            };
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_f16_lin_ab_m[M_valid - 1U], "sqf_f16_lin_ab_batch", M_valid)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_a.offset) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_b.offset) atIndex:1];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_a offset:0 atIndex:3];
+            [enc setBuffer:eng->b_b offset:0 atIndex:4];
+            [enc setBytes:&abp length:sizeof(abp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(abp.a_rows + abp.b_rows, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (!fg && eng->has_nax && M_valid > kMaxSpecBatch &&
+            eng->q8_dense_regnax_enabled && eng->pso_f16_lin_ab_nax_prefill != nil &&
+            ld.lin_in_proj_a.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
+            ld.lin_in_proj_b.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
+            ((ld.lin_in_proj_a.shape0 % 32U) == 0U) &&
+            ((ld.lin_in_proj_b.shape0 % 32U) == 0U) &&
+            ((ld.lin_in_proj_a.shape1 % 64U) == 0U) &&
+            ((M_padded % 32U) == 0U) &&
+            ld.lin_in_proj_a.shape1 == ld.lin_in_proj_b.shape1) {
+            SqfLinAbParamsHost abp{
+                M_valid, ld.lin_in_proj_a.shape0, ld.lin_in_proj_b.shape0, ld.lin_in_proj_a.shape1
+            };
+            [enc setComputePipelineState:eng->pso_f16_lin_ab_nax_prefill];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_a.offset) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_b.offset) atIndex:1];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_a offset:0 atIndex:3];
+            [enc setBuffer:eng->b_b offset:0 atIndex:4];
+            [enc setBytes:&abp length:sizeof(abp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((abp.a_rows / 32U) + (abp.b_rows / 32U), M_padded / 32U, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else if (!fg && M_valid > kMaxSpecBatch &&
+            ld.lin_in_proj_a.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
+            ld.lin_in_proj_b.dtype == STRATA_QWEN_FLASH_DTYPE_F16 &&
+            ((ld.lin_in_proj_a.shape1 % 8U) == 0U) &&
+            ld.lin_in_proj_a.shape1 == ld.lin_in_proj_b.shape1) {
+            SqfLinAbParamsHost abp{
+                M_valid, ld.lin_in_proj_a.shape0, ld.lin_in_proj_b.shape0, ld.lin_in_proj_a.shape1
+            };
+            [enc setComputePipelineState:eng->pso_f16_lin_ab_prefill];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_a.offset) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_in_proj_b.offset) atIndex:1];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:2];
+            [enc setBuffer:eng->b_a offset:0 atIndex:3];
+            [enc setBuffer:eng->b_b offset:0 atIndex:4];
+            [enc setBytes:&abp length:sizeof(abp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(abp.a_rows + abp.b_rows, (M_valid + 7U) / 8U, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            sqf_encode_f16_linear(enc, eng, w_buf, ld.lin_in_proj_a,
+                                  eng->b_x_in_f16, 0, nil, 0, eng->b_a, 0,
+                                  M_valid, M_padded, kOutF32, fg);
+            sqf_encode_f16_linear(enc, eng, w_buf, ld.lin_in_proj_b,
+                                  eng->b_x_in_f16, 0, nil, 0, eng->b_b, 0,
+                                  M_valid, M_padded, kOutF32, fg);
+        }
+
+        const NSUInteger dslot_off =
+            static_cast<NSUInteger>(static_cast<uint64_t>(lin_slot) * kMaxSwarmBatch * sizeof(SqfDeltaRaggedSlotHost));
+        auto* dslots = reinterpret_cast<SqfDeltaRaggedSlotHost*>(
+            reinterpret_cast<uint8_t*>([eng->b_delta_ragged_slots contents]) + dslot_off);
+        const uint64_t conv_lo = static_cast<uint64_t>(lin_slot) * eng->conv_layer_stride;
+        const uint64_t rec_lo  = static_cast<uint64_t>(lin_slot) * eng->rec_layer_stride;
+        for (uint32_t s = 0U; s < B; ++s) {
+            StrataQwenFlashContextSlot* sl = plan.slots[s];
+            dslots[s].conv_state = [sl->b_conv_state gpuAddress] + conv_lo;
+            dslots[s].rec_state  = [sl->b_rec_state gpuAddress] + rec_lo;
+            if (plan.save_snaps && plan.snap_mask[s] != 0U && eng->b_batch_conv_snaps && eng->b_batch_rec_snaps) {
+                const uint64_t idx_slot = static_cast<uint64_t>(lin_slot) * plan.snaps_cap + plan.snap_off[s];
+                dslots[s].conv_snaps = [eng->b_batch_conv_snaps gpuAddress] + idx_slot * eng->conv_layer_stride;
+                dslots[s].rec_snaps  = [eng->b_batch_rec_snaps gpuAddress] + idx_slot * eng->rec_layer_stride;
+            } else {
+                dslots[s].conv_snaps = 0ULL;
+                dslots[s].rec_snaps  = 0ULL;
+            }
+            dslots[s].row_start      = plan.row_start[s];
+            dslots[s].row_count      = plan.row_count[s];
+            dslots[s].chunk_start    = plan.q_pad_start[s] / 32U;
+            dslots[s].num_chunks     = (plan.row_count[s] + 31U) / 32U;
+            dslots[s].save_snap_mask = plan.snap_mask[s];
+            dslots[s].pad0           = 0U;
+            dslots[s].pad1           = 0U;
+            dslots[s].pad2           = 0U;
+        }
+
+        SqfDeltaNetRaggedParams rp{};
+        rp.M_total          = M_valid;
+        rp.num_streams      = B;
+        rp.n_k              = n_k;
+        rp.n_v              = n_v;
+        rp.head_dim         = 128U;
+        rp.conv_dim         = conv_dim;
+        rp.conv_kernel      = 4U;
+        rp.output_gate_sig  = eng->cfg.linear_output_gate_sigmoid;
+        rp.save_snap_mask   = 0U;
+        rp.is_ragged        = 1U;
+        rp.v_tiles_per_head = 2U;
+        rp.rms_norm_eps     = eps;
+        rp.layer_lin_idx    = lin_slot;
+        rp.tree_mode        = 0U;
+        rp.pad0             = plan.total_chunks;
+        rp.pad1             = 0U;
+
+        [enc setComputePipelineState:eng->pso_deltanet_conv1d_ragged];
+        [enc setBuffer:eng->b_qkv offset:0 atIndex:0];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_conv1d_weight.offset) atIndex:1];
+        [enc setBuffer:eng->b_qkv_conv offset:0 atIndex:2];
+        [enc setBuffer:eng->b_delta_ragged_slots offset:dslot_off atIndex:3];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((conv_dim + 255U) / 256U, B, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        if (plan.is_prefill) {
+            const uint32_t tot_c     = plan.total_chunks;
+            const uint32_t tot_pad   = tot_c * 32U;
+            const uint64_t qk_bytes  = static_cast<uint64_t>(n_k) * tot_pad * 128ULL * sizeof(uint16_t);
+            const uint64_t dot_bytes = static_cast<uint64_t>(n_k) * tot_c * 1024ULL * sizeof(float);
+            const uint64_t wu_bytes  = static_cast<uint64_t>(n_v) * tot_pad * 128ULL * sizeof(uint16_t);
+
+            const NSUInteger off_q_norm = 0U;
+            const NSUInteger off_k_hat  = static_cast<NSUInteger>(qk_bytes);
+            const NSUInteger off_kk_dot = static_cast<NSUInteger>(2ULL * qk_bytes);
+            const NSUInteger off_qk_dot = static_cast<NSUInteger>(2ULL * qk_bytes + dot_bytes);
+            const NSUInteger off_W      = static_cast<NSUInteger>(2ULL * qk_bytes + 2ULL * dot_bytes);
+            const NSUInteger off_U      = static_cast<NSUInteger>(2ULL * qk_bytes + 2ULL * dot_bytes + wu_bytes);
+            const NSUInteger off_P      = static_cast<NSUInteger>(2ULL * qk_bytes + 2ULL * dot_bytes + 2ULL * wu_bytes);
+
+            [enc setComputePipelineState:eng->pso_deltanet_wy_qk_ragged];
+            [enc setBuffer:eng->b_qkv_conv offset:0 atIndex:0];
+            [enc setBuffer:eng->b_moe_down_part offset:off_q_norm atIndex:1];
+            [enc setBuffer:eng->b_moe_down_part offset:off_k_hat atIndex:2];
+            [enc setBuffer:eng->b_moe_down_part offset:off_kk_dot atIndex:3];
+            [enc setBuffer:eng->b_moe_down_part offset:off_qk_dot atIndex:4];
+            [enc setBuffer:eng->b_delta_ragged_slots offset:dslot_off atIndex:5];
+            [enc setBuffer:eng->b_delta_chunk_map offset:0 atIndex:6];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(tot_c, n_k, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            [enc setComputePipelineState:eng->pso_deltanet_wy_prep_hv_ragged];
+            [enc setBuffer:eng->b_qkv_conv offset:0 atIndex:0];
+            [enc setBuffer:eng->b_a offset:0 atIndex:1];
+            [enc setBuffer:eng->b_b offset:0 atIndex:2];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_A_log.offset) atIndex:3];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_dt_bias.offset) atIndex:4];
+            [enc setBuffer:eng->b_moe_down_part offset:off_k_hat atIndex:5];
+            [enc setBuffer:eng->b_moe_down_part offset:off_kk_dot atIndex:6];
+            [enc setBuffer:eng->b_moe_down_part offset:off_qk_dot atIndex:7];
+            [enc setBuffer:eng->b_dn_gates offset:0 atIndex:8];
+            [enc setBuffer:eng->b_moe_down_part offset:off_W atIndex:9];
+            [enc setBuffer:eng->b_moe_down_part offset:off_U atIndex:10];
+            [enc setBuffer:eng->b_moe_down_part offset:off_P atIndex:11];
+            [enc setBuffer:eng->b_delta_ragged_slots offset:dslot_off atIndex:12];
+            [enc setBuffer:eng->b_delta_chunk_map offset:0 atIndex:13];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:14];
+            [enc dispatchThreadgroups:MTLSizeMake(tot_c, n_v, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            [enc setComputePipelineState:eng->pso_deltanet_wy_recur_ragged];
+            [enc setBuffer:eng->b_dn_gates offset:0 atIndex:0];
+            [enc setBuffer:eng->b_moe_down_part offset:off_q_norm atIndex:1];
+            [enc setBuffer:eng->b_moe_down_part offset:off_k_hat atIndex:2];
+            [enc setBuffer:eng->b_moe_down_part offset:off_W atIndex:3];
+            [enc setBuffer:eng->b_moe_down_part offset:off_U atIndex:4];
+            [enc setBuffer:eng->b_moe_down_part offset:off_P atIndex:5];
+            [enc setBuffer:eng->b_dn_raw_out offset:0 atIndex:6];
+            [enc setBuffer:eng->b_delta_ragged_slots offset:dslot_off atIndex:7];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(4, n_v, B)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
+            [enc setComputePipelineState:eng->pso_deltanet_rec_2tile_f4_ragged];
+            [enc setBuffer:eng->b_qkv_conv offset:0 atIndex:0];
+            [enc setBuffer:eng->b_a offset:0 atIndex:1];
+            [enc setBuffer:eng->b_b offset:0 atIndex:2];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_A_log.offset) atIndex:3];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_dt_bias.offset) atIndex:4];
+            [enc setBuffer:eng->b_dn_raw_out offset:0 atIndex:5];
+            [enc setBuffer:eng->b_delta_ragged_slots offset:dslot_off atIndex:6];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(2, n_v, B)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        SqfDeltaNetParamsHost dp{
+            M_valid, M_padded, n_k, n_v, eps,
+            eng->cfg.linear_output_gate_sigmoid,
+            0U, lin_slot, eng->cfg.num_linear_layers, 0U, 0U, 0U
+        };
+        [enc setComputePipelineState:eng->pso_deltanet_post_batch];
+        [enc setBuffer:eng->b_dn_raw_out offset:0 atIndex:0];
+        [enc setBuffer:eng->b_z offset:0 atIndex:1];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.lin_norm.offset) atIndex:2];
+        [enc setBuffer:eng->b_attn_out offset:0 atIndex:3];
+        [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(n_v, M_padded, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        const bool use_alt_lo = sqf_use_alt_attn_out(eng, ld.global_layer_idx);
+        sqf_encode_q4_linear(enc, eng,
+                             use_alt_lo ? eng->b_alt_out : w_buf,
+                             use_alt_lo ? eng->alt_attn_qmat[ld.global_layer_idx] : ld.lin_out_proj,
+                             eng->b_attn_out, 0, nil, 0, eng->b_block_y_f32, 0,
+                             M_valid, M_padded, kOutF32, fg);
+    } else {
+        const uint32_t n_q        = eng->cfg.num_attention_heads;
+        const uint32_t n_kv       = eng->cfg.num_key_value_heads;
+        const uint32_t head_dim   = eng->cfg.head_dim;
+        const uint32_t rot_dim    = eng->cfg.rotary_dim;
+        const uint32_t idx_nh     = eng->cfg.indexer_n_heads;
+        const uint32_t idx_hd     = eng->cfg.indexer_head_dim;
+        const uint32_t comp_ratio = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
+        const uint32_t block_topk = std::max<uint32_t>(1U, eng->cfg.indexer_budget / comp_ratio);
+        const uint32_t idx_out    = (idx_nh + 1U) * idx_hd;
+        const uint32_t q_rows     = n_q * 2U * head_dim;
+        const uint32_t kv_rows    = n_kv * head_dim;
+
+        if (kv_only) {
+            sqf_encode_q4_linear(enc, eng, w_buf, ld.attn_k_proj,
+                                 eng->b_x_in_f16, 0, eng->b_k_raw, 0, nil, 0,
+                                 M_valid, M_padded, kOutF16, fg);
+            sqf_encode_q4_linear(enc, eng, w_buf, ld.attn_v_proj,
+                                 eng->b_x_in_f16, 0, eng->b_v_raw, 0, nil, 0,
+                                 M_valid, M_padded, kOutF16, fg);
+        } else if ((fg || !eng->has_nax) && M_valid <= kMaxSpecBatch &&
+                   sqf_qmat_is_q4a(&ld.attn_q_proj) && sqf_qmat_is_q4a(&ld.attn_k_proj) && sqf_qmat_is_q4a(&ld.attn_v_proj)) {
+            SqfAttnQkvGemvParamsHost qvp{M_valid, q_rows, kv_rows, D};
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q4_gemv_attn_qkv_m[M_valid - 1U], "sqf_q4_gemv_attn_qkv_batch", M_valid)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_proj.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_proj.scales_off) atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_proj.biases_off) atIndex:2];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_proj.weight_off) atIndex:3];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_proj.scales_off) atIndex:4];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_proj.biases_off) atIndex:5];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_v_proj.weight_off) atIndex:6];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_v_proj.scales_off) atIndex:7];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_v_proj.biases_off) atIndex:8];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:9];
+            [enc setBuffer:eng->b_qkv offset:0 atIndex:10];
+            [enc setBuffer:eng->b_k_raw offset:0 atIndex:11];
+            [enc setBuffer:eng->b_v_raw offset:0 atIndex:12];
+            [enc setBytes:&qvp length:sizeof(qvp) atIndex:13];
+            [enc dispatchThreadgroups:MTLSizeMake((q_rows + 2U * kv_rows + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if ((fg || !eng->has_nax) && M_valid <= kMaxSpecBatch &&
+                   sqf_qmat_is_q8(&ld.attn_q_proj) && sqf_qmat_is_q8(&ld.attn_k_proj) && sqf_qmat_is_q8(&ld.attn_v_proj)) {
+            SqfAttnQkvGemvParamsHost qvp{M_valid, q_rows, kv_rows, D};
+            [enc setComputePipelineState:sqf_get_pso_m(eng, eng->pso_q8_gemv_attn_qkv_m[M_valid - 1U], "sqf_q8_gemv_attn_qkv_batch", M_valid)];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_proj.weight_off) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_proj.scales_off) atIndex:1];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_proj.weight_off) atIndex:2];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_proj.scales_off) atIndex:3];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_v_proj.weight_off) atIndex:4];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_v_proj.scales_off) atIndex:5];
+            [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:6];
+            [enc setBuffer:eng->b_qkv offset:0 atIndex:7];
+            [enc setBuffer:eng->b_k_raw offset:0 atIndex:8];
+            [enc setBuffer:eng->b_v_raw offset:0 atIndex:9];
+            [enc setBytes:&qvp length:sizeof(qvp) atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake((q_rows + 2U * kv_rows + 7U) / 8U, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            const bool reuse_q_x = sqf_can_reuse_x_i8(eng, ld.attn_q_proj, M_valid, M_padded, fg);
+            const uint32_t q_dt  = sqf_qmat_dtype(&ld.attn_q_proj);
+            sqf_encode_q4_linear(enc, eng, w_buf, ld.attn_q_proj,
+                                 eng->b_x_in_f16, 0, eng->b_qkv, 0, nil, 0,
+                                 M_valid, M_padded, kOutF16, fg, false);
+            sqf_encode_q4_linear(enc, eng, w_buf, ld.attn_k_proj,
+                                 eng->b_x_in_f16, 0, eng->b_k_raw, 0, nil, 0,
+                                 M_valid, M_padded, kOutF16, fg,
+                                 reuse_q_x && (sqf_qmat_dtype(&ld.attn_k_proj) == q_dt) && (ld.attn_k_proj.cols == ld.attn_q_proj.cols));
+            sqf_encode_q4_linear(enc, eng, w_buf, ld.attn_v_proj,
+                                 eng->b_x_in_f16, 0, eng->b_v_raw, 0, nil, 0,
+                                 M_valid, M_padded, kOutF16, fg,
+                                 reuse_q_x && (sqf_qmat_dtype(&ld.attn_v_proj) == q_dt) && (ld.attn_v_proj.cols == ld.attn_q_proj.cols));
+        }
+
+        const NSUInteger qslot_off =
+            static_cast<NSUInteger>(static_cast<uint64_t>(qsa_slot_bank) * kMaxSwarmBatch * sizeof(SqfQsaRaggedSlotHost));
+        auto* qslots = reinterpret_cast<SqfQsaRaggedSlotHost*>(
+            reinterpret_cast<uint8_t*>([eng->b_qsa_ragged_slots contents]) + qslot_off);
+        bool                any_mf = false;
+        StrataMFlashKvSlot* mf_slots[kMaxSwarmBatch] = {};
+        uint32_t            mf_pos[kMaxSwarmBatch]   = {};
+        uint32_t            mf_cnt[kMaxSwarmBatch]   = {};
+        uint32_t            mf_sidx[kMaxSwarmBatch]  = {};
+        uint32_t            n_mf = 0U;
+        for (uint32_t s = 0U; s < B; ++s) {
+            StrataQwenFlashContextSlot* sl = plan.slots[s];
+            const bool s_mf = sl->mflashkv && (sl->mf_slot != nullptr);
+            if (s_mf) {
+                any_mf         = true;
+                mf_slots[n_mf] = sl->mf_slot;
+                mf_pos[n_mf]   = plan.pos_start[s];
+                mf_cnt[n_mf]   = plan.row_count[s];
+                mf_sidx[n_mf]  = s;
+                ++n_mf;
+            }
+            const uint64_t kv_lo  = static_cast<uint64_t>(full_slot) * sl->kv_layer_stride;
+            const uint64_t sc_lo  = static_cast<uint64_t>(full_slot) * sl->kv_scale_layer_stride;
+            qslots[s].k_q8          = [sl->b_k_cache gpuAddress] + kv_lo;
+            qslots[s].k_scales      = [sl->b_k_scales gpuAddress] + sc_lo;
+            qslots[s].v_q8          = [sl->b_v_cache gpuAddress] + kv_lo;
+            qslots[s].v_scales      = [sl->b_v_scales gpuAddress] + sc_lo;
+            qslots[s].block_loc     = s_mf
+                ? ([sl->b_block_loc gpuAddress] + static_cast<uint64_t>(full_slot) * sl->max_blocks * sizeof(uint32_t))
+                : 0ULL;
+            qslots[s].kv_stride     = sl->kv_stride_tokens;
+            qslots[s].seq_pos_start = plan.pos_start[s];
+            qslots[s].row_start     = plan.row_start[s];
+            qslots[s].row_count     = plan.row_count[s];
+            qslots[s].q_pad_start   = plan.q_pad_start[s];
+            qslots[s].rope_delta    = sl->rope_delta;
+        }
+
+        // Indexer projection (`[M_valid, (idx_nh + 1) * idx_hd]` F32) + per-stream ring & block_k maintenance
+        // (Encoded BEFORE KV write so MFlashKV can run exact top-K sync & coalesced MTLIO recall in ONE pass!)
+        sqf_encode_f16_linear(enc, eng, w_buf, ld.indexer_qk_proj,
+                              eng->b_x_in_f16, 0, nil, 0, eng->b_idx_qk_f32, 0,
+                              M_valid, M_padded, kOutF32, fg);
+
+        const NSUInteger raw_lo    = static_cast<NSUInteger>(static_cast<uint64_t>(full_slot) * eng->idx_raw_layer_stride);
+        const NSUInteger blk_lo    = static_cast<NSUInteger>(static_cast<uint64_t>(full_slot) * eng->idx_blk_layer_stride);
+        const NSUInteger blk_sc_lo = static_cast<NSUInteger>(static_cast<uint64_t>(full_slot) * eng->idx_blk_scale_layer_stride);
+
+        const bool is_mtp_ragged = (full_slot == eng->cfg.num_full_attn_layers);
+        for (uint32_t s = 0U; s < B; ++s) {
+            StrataQwenFlashContextSlot* sl = plan.slots[s];
+            const uint32_t rs = plan.row_start[s];
+            const uint32_t rc = plan.row_count[s];
+            const uint32_t ps = plan.pos_start[s];
+            const bool use_chunk = (eng->raw_k_ring_len > 0U) && (rc > eng->raw_k_ring_len);
+            const uint32_t first_new_blk = ps / comp_ratio;
+            const uint32_t end_blk       = (ps + rc) / comp_ratio;
+            const uint32_t num_new_blks  = (end_blk > first_new_blk) ? (end_blk - first_new_blk) : 0U;
+            const int32_t  s_rope_delta  = sl->rope_delta;
+
+            SqfIndexerParamsHost ip{
+                rc, idx_nh, idx_hd, rot_dim, comp_ratio, block_topk,
+                ps, first_new_blk, num_new_blks, eps,
+                eng->max_blocks_alloc, 0U, rc,
+                use_chunk ? 0U : eng->raw_k_ring_len,
+                static_cast<uint32_t>(s_rope_delta), 0U
+            };
+            [enc setComputePipelineState:eng->pso_qsa_idx_prep];
+            [enc setBuffer:eng->b_idx_qk_f32 offset:static_cast<NSUInteger>(rs) * idx_out * sizeof(float) atIndex:0];
+            [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_q_norm.offset) atIndex:1];
+            [enc setBuffer:eng->b_inv_freq offset:0 atIndex:2];
+            if (use_chunk) {
+                [enc setBuffer:eng->b_idx_raw_k_chunk offset:static_cast<NSUInteger>(rs) * idx_hd * sizeof(uint16_t) atIndex:3];
+            } else {
+                [enc setBuffer:sl->b_idx_raw_k offset:raw_lo atIndex:3];
+            }
+            [enc setBuffer:eng->b_idx_q_rot offset:static_cast<NSUInteger>(rs) * idx_nh * idx_hd * sizeof(float) atIndex:4];
+            [enc setBytes:&ip length:sizeof(ip) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(idx_nh + 1U, rc, 1)
+                threadsPerThreadgroup:MTLSizeMake(idx_hd, 1, 1)];
+
+            if (num_new_blks > 0U) {
+                SqfIndexerTopk1mParams bp{};
+                bp.M_valid           = use_chunk ? rc : 0U;
+                bp.seq_pos_start     = ps;
+                bp.max_blocks_stride = eng->max_blocks_alloc;
+                bp.block_topk        = block_topk;
+                bp.compress_ratio    = comp_ratio;
+                bp.idx_n_heads       = idx_nh;
+                bp.idx_head_dim      = idx_hd;
+                bp.raw_k_ring_len    = eng->raw_k_ring_len;
+                bp.is_q8_block_k     = 1U;
+                bp.is_ragged         = 0U;
+                bp.tree_mode         = 0U;
+                bp.block_offset      = first_new_blk;
+                const uint32_t s_tail_blk = is_mtp_ragged ? sl->mtp_tail_blk_idx : sl->tail_blk_idx;
+                const bool has_tail_3d =
+                    (s_tail_blk != 0xFFFFFFFFU) && (first_new_blk == s_tail_blk) && (eng->b_blk_pos_ids_3d != nil);
+                if ((has_tail_3d || s_rope_delta != 0) && eng->pso_qsa_idx_build_blocks_q8_mrope != nil) {
+                    NSUInteger blk_off_bytes = 0U;
+                    if (has_tail_3d) {
+                        const uint32_t* t_p3 = is_mtp_ragged ? sl->mtp_tail_blk_pos3d : sl->tail_blk_pos3d;
+                        const uint32_t base_u4 = (is_mtp_ragged ? (kMaxPrefillChunk + 8U) : 0U) + s * 8U;
+                        uint32_t* dst = reinterpret_cast<uint32_t*>([eng->b_blk_pos_ids_3d contents]) +
+                                        static_cast<size_t>(base_u4) * 4U;
+                        dst[0] = t_p3[0]; dst[1] = t_p3[1]; dst[2] = t_p3[2]; dst[3] = 0U;
+                        for (uint32_t bi = 1U; bi < num_new_blks && bi < 8U; ++bi) {
+                            const uint32_t bpos = (first_new_blk + bi) * comp_ratio;
+                            const uint32_t r1   = static_cast<uint32_t>(std::max<int32_t>(0, static_cast<int32_t>(bpos) + s_rope_delta));
+                            dst[bi * 4U + 0U] = r1; dst[bi * 4U + 1U] = r1; dst[bi * 4U + 2U] = r1; dst[bi * 4U + 3U] = 0U;
+                        }
+                        blk_off_bytes = static_cast<NSUInteger>(base_u4) * 4U * sizeof(uint32_t);
+                    }
+                    const int32_t mrope_cfg[2] = {has_tail_3d ? 1 : 0, s_rope_delta};
+                    [enc setComputePipelineState:eng->pso_qsa_idx_build_blocks_q8_mrope];
+                    [enc setBuffer:sl->b_idx_raw_k offset:raw_lo atIndex:0];
+                    [enc setBuffer:(use_chunk ? eng->b_idx_raw_k_chunk : sl->b_idx_raw_k)
+                            offset:(use_chunk ? static_cast<NSUInteger>(rs) * idx_hd * sizeof(uint16_t) : raw_lo) atIndex:1];
+                    [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_k_norm.offset) atIndex:2];
+                    [enc setBuffer:eng->b_inv_freq offset:0 atIndex:3];
+                    [enc setBuffer:sl->b_idx_block_k offset:blk_lo atIndex:4];
+                    [enc setBuffer:sl->b_idx_block_k_scales offset:blk_sc_lo atIndex:5];
+                    [enc setBuffer:sl->b_idx_block_k offset:blk_lo atIndex:6];
+                    [enc setBytes:&bp length:sizeof(bp) atIndex:7];
+                    [enc setBuffer:eng->b_blk_pos_ids_3d offset:blk_off_bytes atIndex:8];
+                    [enc setBytes:mrope_cfg length:sizeof(mrope_cfg) atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(num_new_blks, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(idx_hd, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:eng->pso_qsa_idx_build_blocks_q8];
+                    [enc setBuffer:sl->b_idx_raw_k offset:raw_lo atIndex:0];
+                    [enc setBuffer:(use_chunk ? eng->b_idx_raw_k_chunk : sl->b_idx_raw_k)
+                            offset:(use_chunk ? static_cast<NSUInteger>(rs) * idx_hd * sizeof(uint16_t) : raw_lo) atIndex:1];
+                    [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.indexer_k_norm.offset) atIndex:2];
+                    [enc setBuffer:eng->b_inv_freq offset:0 atIndex:3];
+                    [enc setBuffer:sl->b_idx_block_k offset:blk_lo atIndex:4];
+                    [enc setBuffer:sl->b_idx_block_k_scales offset:blk_sc_lo atIndex:5];
+                    [enc setBuffer:sl->b_idx_block_k offset:blk_lo atIndex:6];
+                    [enc setBytes:&bp length:sizeof(bp) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(num_new_blks, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(idx_hd, 1, 1)];
+                }
+            }
+            if (use_chunk && eng->pso_qsa_idx_save_ring) {
+                SqfIndexerTopk1mParams sp_r{};
+                sp_r.M_valid        = rc;
+                sp_r.seq_pos_start  = ps;
+                sp_r.idx_head_dim   = idx_hd;
+                sp_r.raw_k_ring_len = eng->raw_k_ring_len;
+                const uint32_t save_cnt = std::min<uint32_t>(rc, eng->raw_k_ring_len);
+                [enc setComputePipelineState:eng->pso_qsa_idx_save_ring];
+                [enc setBuffer:eng->b_idx_raw_k_chunk offset:static_cast<NSUInteger>(rs) * idx_hd * sizeof(uint16_t) atIndex:0];
+                [enc setBuffer:sl->b_idx_raw_k offset:raw_lo atIndex:1];
+                [enc setBytes:&sp_r length:sizeof(sp_r) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(save_cnt, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(idx_hd, 1, 1)];
+            }
+        }
+
+        const uint32_t max_comp = (plan.max_q_pos + 1U) / comp_ratio;
+        if (!kv_only && !plan.is_prefill && max_comp > block_topk) {
+            const NSUInteger islot_off =
+                static_cast<NSUInteger>(static_cast<uint64_t>(qsa_slot_bank) * kMaxSwarmBatch * sizeof(SqfIdxRaggedSlotHost));
+            auto* islots = reinterpret_cast<SqfIdxRaggedSlotHost*>(
+                reinterpret_cast<uint8_t*>([eng->b_idx_ragged_slots contents]) + islot_off);
+            for (uint32_t s = 0U; s < B; ++s) {
+                StrataQwenFlashContextSlot* sl = plan.slots[s];
+                islots[s].block_k_q8        = [sl->b_idx_block_k gpuAddress] + blk_lo;
+                islots[s].block_k_scales    = [sl->b_idx_block_k_scales gpuAddress] + blk_sc_lo;
+                islots[s].max_blocks_stride = eng->max_blocks_alloc;
+                islots[s].pad0              = 0U;
+                islots[s].pad1              = 0U;
+                islots[s].pad2              = 0U;
+            }
+            SqfIndexerTopk1mParams tp{};
+            tp.M_valid           = M_valid;
+            tp.seq_pos_start     = 0U;
+            tp.max_blocks_stride = eng->max_blocks_alloc;
+            tp.block_topk        = block_topk;
+            tp.compress_ratio    = comp_ratio;
+            tp.idx_n_heads       = idx_nh;
+            tp.idx_head_dim      = idx_hd;
+            tp.raw_k_ring_len    = eng->raw_k_ring_len;
+            tp.is_q8_block_k     = 1U;
+            tp.is_ragged         = 1U;
+            tp.tree_mode         = 0U;
+            tp.block_offset      = 0U;
+
+            [enc setComputePipelineState:eng->pso_qsa_idx_score_decode_q8];
+            [enc setBuffer:eng->b_idx_q_rot offset:0 atIndex:0];
+            [enc setBuffer:plan.slots[0]->b_idx_block_k offset:0 atIndex:1];
+            [enc setBuffer:plan.slots[0]->b_idx_block_k_scales offset:0 atIndex:2];
+            [enc setBuffer:eng->b_idx_scores offset:0 atIndex:3];
+            [enc setBuffer:eng->b_idx_blk_branch_b offset:0 atIndex:4];
+            [enc setBuffer:eng->b_idx_blk_branch_b_sc offset:0 atIndex:5];
+            [enc setBuffer:eng->b_ragged_descs offset:plan.descs_off atIndex:6];
+            [enc setBuffer:eng->b_idx_ragged_slots offset:islot_off atIndex:7];
+            [enc setBytes:&tp length:sizeof(tp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((max_comp + 31U) / 32U, M_valid, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:eng->pso_qsa_idx_topk_1m];
+            [enc setBuffer:eng->b_idx_scores offset:0 atIndex:0];
+            [enc setBuffer:eng->b_idx_sel_blocks offset:0 atIndex:1];
+            [enc setBuffer:eng->b_ragged_descs offset:plan.descs_off atIndex:2];
+            [enc setBytes:&tp length:sizeof(tp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(M_valid, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        }
+
+        // Apple Silicon MFlashKV Multi-Chat Residency Gate:
+        //   - In-pool fast path: 0 GPU syncs, 0 evictions, 0 recalls!
+        //   - Contended / paged-out path: 1 GPU sync + 1 coalesced MTLIOCommandQueue recall batch across all B streams!
+        if (any_mf && eng->mflashkv_pool) {
+            const bool fast_ok = strata_mflashkv_layer_fast_resident_ok(
+                eng->mflashkv_pool, mf_slots, mf_pos, mf_cnt, n_mf, full_slot);
+            if (fast_ok) {
+                if (strata_mflashkv_alloc_write_ranges(
+                        eng->mflashkv_pool, mf_slots, mf_pos, mf_cnt, n_mf, full_slot) != 0) {
+                    eng->paged_error = true;
+                }
+            } else {
+                sqf_paged_commit_wait(eng, enc, cb);
+                std::vector<std::vector<uint32_t>> r_lists(n_mf);
+                std::vector<std::vector<uint32_t>> w_lists(n_mf);
+                std::vector<StrataMFlashBlockReq>  reqs;
+                reqs.reserve(static_cast<size_t>(n_mf) * 2U);
+                const uint32_t* sel_all = reinterpret_cast<const uint32_t*>([eng->b_idx_sel_blocks contents]);
+                const float*    sc_all  = reinterpret_cast<const float*>([eng->b_idx_scores contents]);
+                for (uint32_t i = 0U; i < n_mf; ++i) {
+                    const uint32_t s = mf_sidx[i];
+                    StrataQwenFlashContextSlot* sl = plan.slots[s];
+                    const uint32_t rs = plan.row_start[s];
+                    const uint32_t rc = plan.row_count[s];
+                    const uint32_t ps = plan.pos_start[s];
+                    const uint32_t b0 = ps / comp_ratio;
+                    const uint32_t b1 = std::min<uint32_t>(sl->max_blocks - 1U, (ps + rc - 1U) / comp_ratio);
+                    w_lists[i].reserve(b1 - b0 + 1U);
+                    for (uint32_t b = b0; b <= b1; ++b) w_lists[i].push_back(b);
+
+                    if (!kv_only && !plan.is_prefill) {
+                        auto& rl = r_lists[i];
+                        for (uint32_t t = 0U; t < rc; ++t) {
+                            const uint32_t m_row = rs + t;
+                            const uint32_t q_pos = ps + t;
+                            const uint32_t nc    = (q_pos + 1U) / comp_ratio;
+                            if (nc > block_topk) {
+                                const uint32_t* row = sel_all + static_cast<size_t>(m_row) * block_topk;
+                                for (uint32_t k = 0U; k < block_topk; ++k) {
+                                    if (row[k] < sl->max_blocks) rl.push_back(row[k]);
+                                }
+                                if (t + 1U == rc) {
+                                    uint32_t u_len = 0U;
+                                    float* u_ptr = strata_mflashkv_slot_layer_importance(sl->mf_slot, full_slot, &u_len);
+                                    if (u_ptr) {
+                                        const float* sc = sc_all + static_cast<size_t>(m_row) * eng->max_blocks_alloc;
+                                        const uint32_t lim = std::min<uint32_t>(nc, u_len);
+                                        for (uint32_t b = 0U; b < lim; ++b) u_ptr[b] = 0.98f * u_ptr[b] + sc[b];
+                                    }
+                                }
+                            } else {
+                                for (uint32_t b = 0U; b < nc && b < sl->max_blocks; ++b) rl.push_back(b);
+                            }
+                        }
+                        if (!rl.empty()) {
+                            reqs.push_back(StrataMFlashBlockReq{
+                                sl->mf_slot, full_slot, rl.data(), static_cast<uint32_t>(rl.size()),
+                                b1, false, true, false, sl->step_epoch
+                            });
+                        }
+                    } else if (!kv_only && plan.is_prefill && b0 > 0U) {
+                        auto& rl = r_lists[i];
+                        rl.reserve(b0);
+                        for (uint32_t b = 0U; b < b0; ++b) rl.push_back(b);
+                        reqs.push_back(StrataMFlashBlockReq{
+                            sl->mf_slot, full_slot, rl.data(), static_cast<uint32_t>(rl.size()),
+                            b1, false, true, false, sl->step_epoch
+                        });
+                    }
+                    reqs.push_back(StrataMFlashBlockReq{
+                        sl->mf_slot, full_slot, w_lists[i].data(), static_cast<uint32_t>(w_lists[i].size()),
+                        b1, true, false, false, sl->step_epoch
+                    });
+                }
+                if (!reqs.empty()) {
+                    if (strata_mflashkv_ensure_batch(eng->mflashkv_pool, reqs.data(), static_cast<uint32_t>(reqs.size())) != 0) {
+                        eng->paged_error = true;
+                    }
+                }
+            }
+        }
+
+        SqfQsaQ8Params qp8{};
+        qp8.M_valid        = M_valid;
+        qp8.n_q            = n_q;
+        qp8.n_kv           = n_kv;
+        qp8.head_dim       = head_dim;
+        qp8.seq_pos_start  = 0U;
+        qp8.max_seq_stride = eng->max_seq_alloc;
+        qp8.block_topk     = block_topk;
+        qp8.compress_ratio = comp_ratio;
+        qp8.num_splits     = kMaxDecodeSplits;
+        qp8.is_sparse      = (max_comp > block_topk) ? 1U : 0U;
+        qp8.is_paged       = any_mf ? 1U : 0U;
+        qp8.is_ragged      = 1U;
+        qp8.num_streams    = B;
+        qp8.tree_mode      = 0U;
+        qp8.attn_scale     = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        qp8.pad0           = plan.M_q_pad;
+
+        uint32_t eps_u32 = 0U;
+        std::memcpy(&eps_u32, &eps, sizeof(uint32_t));
+        const uint32_t rot_flags   = rot_dim | (plan.use_paged_sparse_prefill ? 0x80000000U : 0U);
+        const uint32_t kv_extra[4] = {plan.M_q_pad, rot_flags, 0U, eps_u32};
+
+        [enc setComputePipelineState:eng->pso_qsa_kv_write_q8];
+        [enc setBuffer:eng->b_qkv offset:0 atIndex:0];
+        [enc setBuffer:eng->b_k_raw offset:0 atIndex:1];
+        [enc setBuffer:eng->b_v_raw offset:0 atIndex:2];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_q_norm.offset) atIndex:3];
+        [enc setBuffer:w_buf offset:static_cast<NSUInteger>(ld.attn_k_norm.offset) atIndex:4];
+        [enc setBuffer:eng->b_inv_freq offset:0 atIndex:5];
+        [enc setBuffer:eng->b_q_rope offset:0 atIndex:6];
+        [enc setBuffer:plan.slots[0]->b_k_cache offset:0 atIndex:7];
+        [enc setBuffer:plan.slots[0]->b_k_scales offset:0 atIndex:8];
+        [enc setBuffer:plan.slots[0]->b_v_cache offset:0 atIndex:9];
+        [enc setBuffer:plan.slots[0]->b_v_scales offset:0 atIndex:10];
+        [enc setBuffer:eng->b_block_loc_dummy offset:0 atIndex:11];
+        [enc setBuffer:eng->b_ragged_descs offset:plan.descs_off atIndex:12];
+        [enc setBuffer:eng->b_qsa_ragged_slots offset:qslot_off atIndex:13];
+        [enc setBytes:&qp8 length:sizeof(qp8) atIndex:14];
+        [enc setBytes:kv_extra length:sizeof(kv_extra) atIndex:15];
+        [enc dispatchThreadgroups:MTLSizeMake(n_q + 2U * n_kv, M_valid, 1)
+            threadsPerThreadgroup:MTLSizeMake(head_dim, 1, 1)];
+
+        if (kv_only) return;
+
+        if (plan.is_prefill) {
+            if (plan.use_paged_sparse_prefill && eng->pso_qsa_sparse_prefill_nax_q8_gqa8 != nil) {
+                [enc setComputePipelineState:eng->pso_qsa_sparse_prefill_nax_q8_gqa8];
+                [enc setBuffer:eng->b_q_rope offset:0 atIndex:0];
+                [enc setBuffer:plan.slots[0]->b_k_cache offset:0 atIndex:1];
+                [enc setBuffer:plan.slots[0]->b_k_scales offset:0 atIndex:2];
+                [enc setBuffer:plan.slots[0]->b_v_cache offset:0 atIndex:3];
+                [enc setBuffer:plan.slots[0]->b_v_scales offset:0 atIndex:4];
+                [enc setBuffer:eng->b_idx_sel_blocks offset:0 atIndex:5];
+                [enc setBuffer:eng->b_qkv offset:0 atIndex:6];
+                [enc setBuffer:eng->b_attn_out offset:0 atIndex:7];
+                [enc setBuffer:eng->b_block_loc_dummy offset:0 atIndex:8];
+                [enc setBuffer:eng->b_qsa_ragged_slots offset:qslot_off atIndex:9];
+                [enc setBuffer:eng->b_qsa_ragged_tiles offset:plan.tiles_off atIndex:10];
+                [enc setBytes:&qp8 length:sizeof(qp8) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(plan.num_qsa_tiles, n_kv, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:eng->pso_qsa_dense_prefill_nax_q8];
+                [enc setBuffer:eng->b_q_rope offset:0 atIndex:0];
+                [enc setBuffer:plan.slots[0]->b_k_cache offset:0 atIndex:1];
+                [enc setBuffer:plan.slots[0]->b_k_scales offset:0 atIndex:2];
+                [enc setBuffer:plan.slots[0]->b_v_cache offset:0 atIndex:3];
+                [enc setBuffer:plan.slots[0]->b_v_scales offset:0 atIndex:4];
+                [enc setBuffer:eng->b_qkv offset:0 atIndex:5];
+                [enc setBuffer:eng->b_attn_out offset:0 atIndex:6];
+                [enc setBuffer:eng->b_block_loc_dummy offset:0 atIndex:7];
+                [enc setBuffer:eng->b_qsa_ragged_slots offset:qslot_off atIndex:8];
+                [enc setBuffer:eng->b_qsa_ragged_tiles offset:plan.tiles_off atIndex:9];
+                [enc setBytes:&qp8 length:sizeof(qp8) atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake(plan.num_qsa_tiles, n_q, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            if (M_padded > M_valid) {
+                const size_t row_b = static_cast<size_t>(n_q) * head_dim * sizeof(uint16_t);
+                sqf_encode_zero_buffer_off(
+                    enc, eng->pso_zero_u32, eng->b_attn_out,
+                    static_cast<NSUInteger>(M_valid) * row_b,
+                    static_cast<size_t>(M_padded - M_valid) * row_b);
+            }
+        } else {
+            const uint32_t max_n_tok = (max_comp > block_topk)
+                ? std::min<uint32_t>(plan.max_q_pos + 1U, block_topk * comp_ratio + comp_ratio)
+                : (plan.max_q_pos + 1U);
+            const uint32_t launch_splits = std::max<uint32_t>(
+                1U, std::min<uint32_t>(kMaxDecodeSplits, (max_n_tok + 7U) / 8U));
+
+            [enc setComputePipelineState:eng->pso_qsa_decode_split_gqa8_q8_ragged];
+            [enc setBuffer:eng->b_q_rope offset:0 atIndex:0];
+            [enc setBuffer:eng->b_ragged_descs offset:plan.descs_off atIndex:1];
+            [enc setBuffer:eng->b_qsa_ragged_slots offset:qslot_off atIndex:2];
+            [enc setBuffer:eng->b_idx_sel_blocks offset:0 atIndex:3];
+            [enc setBuffer:eng->b_part_m offset:0 atIndex:4];
+            [enc setBuffer:eng->b_part_l offset:0 atIndex:5];
+            [enc setBuffer:eng->b_part_o offset:0 atIndex:6];
+            [enc setBytes:&qp8 length:sizeof(qp8) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(launch_splits, n_kv, M_valid)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            qp8.pad0 = M_padded;
+            [enc setComputePipelineState:eng->pso_qsa_decode_reduce_ragged];
+            [enc setBuffer:eng->b_part_m offset:0 atIndex:0];
+            [enc setBuffer:eng->b_part_l offset:0 atIndex:1];
+            [enc setBuffer:eng->b_part_o offset:0 atIndex:2];
+            [enc setBuffer:eng->b_qkv offset:0 atIndex:3];
+            [enc setBuffer:eng->b_attn_out offset:0 atIndex:4];
+            [enc setBuffer:eng->b_ragged_descs offset:plan.descs_off atIndex:5];
+            [enc setBytes:&qp8 length:sizeof(qp8) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(n_q, M_padded, 1)
+                threadsPerThreadgroup:MTLSizeMake(head_dim, 1, 1)];
+        }
+
+        const bool use_alt_ao = sqf_use_alt_attn_out(eng, ld.global_layer_idx);
+        sqf_encode_q4_linear(enc, eng,
+                             use_alt_ao ? eng->b_alt_out : w_buf,
+                             use_alt_ao ? eng->alt_attn_qmat[ld.global_layer_idx] : ld.attn_o_proj,
+                             eng->b_attn_out, 0, nil, 0, eng->b_block_y_f32, 0,
+                             M_valid, M_padded, kOutF32, fg);
+    }
+
+    if (kv_only) return;
+    sqf_encode_decoder_layer_post_attn_and_moe(enc, cb, eng, ld, hc_buf, M_valid, M_padded, fg);
+}
+
+inline void sqf_encode_mtp_pass_ragged(
+    id<MTLComputeCommandEncoder> __strong& enc,
+    id<MTLCommandBuffer> __strong&         cb,
+    StrataQwenFlashGpuEngine*              eng,
+    id<MTLBuffer>                          hc_prev_buf,
+    NSUInteger                             hc_prev_off,
+    id<MTLBuffer>                          tok_ids_buf,
+    NSUInteger                             tok_byte_off,
+    uint32_t                               qsa_slot_bank,
+    const SqfRaggedBatchPlan&              plan,
+    bool                                   run_head,
+    bool                                   use_shortlist,
+    id<MTLBuffer>                          logits_out_buf,
+    NSUInteger                             logits_out_off
+) {
+    if (!eng->cfg.has_mtp || !eng->hdr1.mtp.enabled || plan.M_total == 0U) return;
+    const StrataQwenFlashMtpDesc& mtp = eng->hdr1.mtp;
+    const uint32_t D        = eng->cfg.hidden_size;
+    const uint32_t H        = eng->cfg.hc_count;
+    const float    eps      = eng->cfg.rms_norm_eps;
+    const uint32_t M_valid  = plan.M_total;
+    const uint32_t M_padded = plan.M_padded;
+    const bool     fg       = plan.force_gemv;
+
+    sqf_encode_embed_lookup(enc, eng, tok_ids_buf, tok_byte_off, eng->b_x_in_f32, M_valid, 1U);
+    {
+        SqfGroupedNormParamsHost np{M_valid, M_padded, 1U, D, eps, 0U, 0U, 0U};
+        [enc setComputePipelineState:eng->pso_grouped_rmsnorm];
+        [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:0];
+        [enc setBuffer:eng->b_part1 offset:static_cast<NSUInteger>(mtp.pre_fc_norm_embedding.offset) atIndex:1];
+        [enc setBuffer:eng->b_x_in_f16 offset:0 atIndex:2];
+        [enc setBuffer:eng->b_x_in_f32 offset:0 atIndex:3];
+        [enc setBytes:&np length:sizeof(np) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(1, M_padded, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    sqf_encode_f16_linear(enc, eng, eng->b_part1, mtp.fc_embedding,
+                          eng->b_x_in_f16, 0, nil, 0, eng->b_block_y_f32, 0,
+                          M_valid, M_padded, kOutF32, fg);
+
+    const uint32_t mh_valid  = M_valid * H;
+    const uint32_t mh_padded = (!fg && eng->has_nax) ? ((mh_valid + 63U) & ~63U) : mh_valid;
+    {
+        const uint32_t grouped_flag = strata_qwen_flash_is_qwen4_moe(&eng->cfg) ? 1U : 0U;
+        SqfMtpNormHiddenParamsHost hp{M_valid, mh_padded, D, H, eps, grouped_flag, 0U, 0U};
+        [enc setComputePipelineState:eng->pso_mtp_norm_split];
+        [enc setBuffer:hc_prev_buf offset:hc_prev_off atIndex:0];
+        [enc setBuffer:eng->b_part1 offset:static_cast<NSUInteger>(mtp.pre_fc_norm_hidden.offset) atIndex:1];
+        [enc setBuffer:eng->b_hc_norm_f16 offset:0 atIndex:2];
+        [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+        const uint32_t grid_m = std::max<uint32_t>(M_valid, (mh_padded + H - 1U) / H);
+        [enc dispatchThreadgroups:MTLSizeMake(1, grid_m, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    sqf_encode_f16_linear(enc, eng, eng->b_part1, mtp.fc_hidden,
+                          eng->b_hc_norm_f16, 0, nil, 0, eng->b_hc_up_f32, 0,
+                          mh_valid, mh_padded, kOutF32, fg);
+    {
+        SqfMtpAddParamsHost ap{M_valid, D, H, 0U};
+        [enc setComputePipelineState:eng->pso_mtp_add_bcast];
+        [enc setBuffer:eng->b_block_y_f32 offset:0 atIndex:0];
+        [enc setBuffer:eng->b_hc_up_f32 offset:0 atIndex:1];
+        [enc setBuffer:eng->b_mtp_hc offset:0 atIndex:2];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+        const uint32_t d4 = D / 4U;
+        [enc dispatchThreadgroups:MTLSizeMake((d4 + 255U) / 256U, M_valid, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    sqf_encode_decoder_layer_ragged(
+        enc, cb, eng, mtp.layer0, eng->b_mtp_hc,
+        0U, eng->cfg.num_full_attn_layers, qsa_slot_bank, plan, /*kv_only=*/!run_head);
+
+    if (run_head) {
+        sqf_encode_mixer(enc, eng, eng->b_part1, mtp.mixer, eng->b_mtp_hc, 0, M_valid, M_valid, true);
+        if (use_shortlist && sqf_frspec_active(eng)) {
+            sqf_encode_q4_linear(enc, eng, eng->b_frspec_lm_head, eng->frspec_lm_head_desc,
+                                 eng->b_x_in_f16, 0, nil, 0, logits_out_buf, logits_out_off,
+                                 M_valid, M_valid, kOutF32, true);
+        } else {
+            sqf_encode_q4_linear(enc, eng, eng->b_part1, eng->hdr1.lm_head,
+                                 eng->b_x_in_f16, 0, nil, 0, logits_out_buf, logits_out_off,
+                                 M_valid, M_valid, kOutF32, true);
+        }
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+int strata_qwen_flash_gpu_prefill_batch(
+    StrataQwenFlashGpuEngine*        eng,
+    StrataQwenFlashPrefillBatchItem* items,
+    uint32_t                         n_items
+) {
+    if (!eng || !items || n_items == 0U || n_items > kMaxSwarmSpecBatch) return -1;
+    const bool alt_avail = sqf_alt_overlay_available(eng);
+    bool any_alt = false, any_stk = false;
+    for (uint32_t i = 0U; i < n_items; ++i) {
+        if (items[i].use_alt_out && alt_avail) any_alt = true;
+        else any_stk = true;
+    }
+    if (any_alt && any_stk) {
+        StrataQwenFlashPrefillBatchItem stk_items[kMaxSwarmSpecBatch]{};
+        StrataQwenFlashPrefillBatchItem alt_items[kMaxSwarmSpecBatch]{};
+        uint32_t stk_map[kMaxSwarmSpecBatch]{};
+        uint32_t alt_map[kMaxSwarmSpecBatch]{};
+        uint32_t n_stk = 0U, n_alt = 0U;
+        for (uint32_t i = 0U; i < n_items; ++i) {
+            if (items[i].use_alt_out && alt_avail) {
+                alt_map[n_alt]     = i;
+                alt_items[n_alt++] = items[i];
+            } else {
+                stk_map[n_stk]     = i;
+                stk_items[n_stk++] = items[i];
+            }
+        }
+        int rc = strata_qwen_flash_gpu_prefill_batch(eng, stk_items, n_stk);
+        if (rc != 0) return rc;
+        for (uint32_t i = 0U; i < n_stk; ++i) items[stk_map[i]].first_token_out = stk_items[i].first_token_out;
+        rc = strata_qwen_flash_gpu_prefill_batch(eng, alt_items, n_alt);
+        if (rc != 0) return rc;
+        for (uint32_t i = 0U; i < n_alt; ++i) items[alt_map[i]].first_token_out = alt_items[i].first_token_out;
+        return 0;
+    }
+    struct AltOutGuard {
+        StrataQwenFlashGpuEngine* e;
+        bool                      prev;
+        ~AltOutGuard() { if (e) e->alt_out_active = prev; }
+    } alt_guard{eng, eng->alt_out_active};
+    eng->alt_out_active = any_alt && alt_avail;
+    @autoreleasepool {
+        if (!sqf_drain_pending_fix(eng)) return -4;
+        sqf_flush_deferred_vcap_timings(eng, /*wait_if_needed=*/false);
+        sqf_sync_bound_slot_state(eng);
+
+        for (uint32_t i = 0U; i < n_items; ++i) {
+            StrataQwenFlashContextSlot* sl = items[i].slot;
+            if (!sl || sl->eng != eng || !items[i].token_ids || items[i].num_tokens == 0U) return -1;
+            if (sl->seq_pos + items[i].num_tokens > eng->max_seq_len) return -2;
+            for (uint32_t j = 0U; j < i; ++j) {
+                if (items[j].slot == sl) return -1;
+            }
+        }
+
+        StrataQwenFlashContextSlot* const prev_bound = eng->bound_slot;
+        auto run_solo_item = [&](StrataQwenFlashPrefillBatchItem& it) -> int {
+            strata_qwen_flash_bind_slot(eng, it.slot);
+            uint32_t first_tok = 0U;
+            const int rc = sqf_prefill_impl(eng, it.token_ids, it.num_tokens, it.sampling, &first_tok, nullptr, true);
+            if (rc == 0) it.first_token_out = first_tok;
+            return rc;
+        };
+
+        const uint32_t wave_cap = std::min<uint32_t>(eng->prefill_chunk_cap, eng->cfg.indexer_budget);
+        const uint32_t n_k      = eng->cfg.linear_num_key_heads;
+        const uint32_t n_v      = eng->cfg.linear_num_value_heads;
+        const bool ragged_ops_ok =
+            (n_items >= 2U) && eng->has_nax &&
+            (!eng->cfg.has_ple || (sqf_use_ple_uma(eng) && eng->pso_ple_dilated_conv1d_add_ragged != nil)) &&
+            eng->pso_qsa_kv_write_q8 != nil && eng->pso_qsa_dense_prefill_nax_q8 != nil &&
+            eng->pso_qsa_idx_build_blocks_q8 != nil && eng->pso_qsa_idx_save_ring != nil &&
+            eng->pso_deltanet_conv1d_ragged != nil &&
+            eng->pso_deltanet_wy_qk_ragged != nil &&
+            eng->pso_deltanet_wy_prep_hv_ragged != nil &&
+            eng->pso_deltanet_wy_recur_ragged != nil;
+
+        const bool mf_ragged_ok =
+            eng->mflashkv_enabled && (eng->mflashkv_pool != nullptr) &&
+            (eng->pso_qsa_sparse_prefill_nax_q8_gqa8 != nil) &&
+            (eng->cfg.num_key_value_heads > 0U) &&
+            (eng->cfg.num_attention_heads == 8U * eng->cfg.num_key_value_heads) &&
+            (eng->cfg.head_dim == 256U) && (eng->cfg.indexer_compress_ratio == 4U);
+        const uint32_t mf_pool_tot = (eng->mflashkv_pool != nullptr)
+            ? strata_mflashkv_pool_total_blocks(eng->mflashkv_pool) : 0U;
+
+        // Partition into ragged-eligible cold waves (`8 < len <= wave_cap`, `pos == 0`, `Q8_0` or MFlashKV) vs solo fallback
+        std::vector<uint32_t> ragged_idx;
+        std::vector<uint32_t> solo_idx;
+        ragged_idx.reserve(n_items);
+        solo_idx.reserve(n_items);
+        for (uint32_t i = 0U; i < n_items; ++i) {
+            const StrataQwenFlashContextSlot* sl = items[i].slot;
+            const bool is_mf_slot = sl->mflashkv && (sl->mf_slot != nullptr);
+            const uint32_t need_blks = (items[i].num_tokens + 3U) / 4U;
+            const bool kv_ok = (!sl->paged) || (is_mf_slot && mf_ragged_ok && need_blks <= mf_pool_tot);
+            const bool elig = ragged_ops_ok && kv_ok &&
+                              sl->kv_dtype == STRATA_QWEN_FLASH_KV_DTYPE_Q8_0 &&
+                              sl->b_k_scales != nil && sl->b_v_scales != nil &&
+                              sl->b_idx_block_k_scales != nil &&
+                              sl->seq_pos == 0U &&
+                              items[i].num_tokens > kMaxSpecBatch &&
+                              items[i].num_tokens <= wave_cap;
+            if (elig) {
+                ragged_idx.push_back(i);
+            } else {
+                if (ragged_ops_ok && (sl->kv_dtype != STRATA_QWEN_FLASH_KV_DTYPE_Q8_0 || (sl->paged && !is_mf_slot))) {
+                    static std::atomic<bool> s_logged_f16_pf_fb{false};
+                    if (!s_logged_f16_pf_fb.exchange(true, std::memory_order_relaxed)) {
+                        std::fprintf(stderr,
+                            "[strata_qwen_flash_gpu] note: Swarm ragged prefill_batch requires unpaged Q8_0 or MFlashKV KV "
+                            "(slot kv_dtype=%u, paged=%d, mflashkv=%d); falling back to sequential solo prefill\n",
+                            sl->kv_dtype, sl->paged ? 1 : 0, sl->mflashkv ? 1 : 0);
+                    }
+                }
+                solo_idx.push_back(i);
+            }
+        }
+
+        // Pack ragged-eligible prompts into greedy waves fitting `sum(align32(len)) <= wave_cap`, WY scratch, & MFlashKV pool!
+        size_t cursor = 0U;
+        while (cursor < ragged_idx.size()) {
+            std::vector<uint32_t> wave;
+            uint32_t sum_tok  = 0U;
+            uint32_t sum_q32  = 0U;
+            uint32_t sum_blks = 0U;
+            bool     wave_mf  = false;
+            while (cursor < ragged_idx.size()) {
+                const uint32_t idx  = ragged_idx[cursor];
+                const uint32_t len  = items[idx].num_tokens;
+                const uint32_t q32  = (len + 31U) & ~31U;
+                const uint32_t blks = (len + 3U) / 4U;
+                const bool     s_mf = items[idx].slot->mflashkv && (items[idx].slot->mf_slot != nullptr);
+                const uint32_t n_q  = sum_q32 + q32;
+                const uint32_t n_m  = ((sum_tok + len) + 63U) & ~63U;
+                const uint32_t nc   = n_q / 32U;
+                const uint64_t wy_need =
+                    2ULL * static_cast<uint64_t>(n_k) * n_q * 128ULL * sizeof(uint16_t) +
+                    2ULL * static_cast<uint64_t>(n_k) * nc * 1024ULL * sizeof(float) +
+                    2ULL * static_cast<uint64_t>(n_v) * n_q * 128ULL * sizeof(uint16_t) +
+                    static_cast<uint64_t>(n_v) * nc * 1024ULL * sizeof(uint16_t);
+                const uint64_t g_need = static_cast<uint64_t>(n_v) * n_q * sizeof(float);
+                if (!wave.empty() &&
+                    (n_q > wave_cap || n_m > eng->prefill_chunk_cap ||
+                     wy_need > [eng->b_moe_down_part length] ||
+                     g_need > [eng->b_dn_gates length] ||
+                     ((wave_mf || s_mf) && mf_pool_tot > 0U && (sum_blks + blks) > mf_pool_tot))) {
+                    break;
+                }
+                wave.push_back(idx);
+                sum_tok  += len;
+                sum_q32  += q32;
+                sum_blks += blks;
+                if (s_mf) wave_mf = true;
+                ++cursor;
+            }
+            if (wave.size() < 2U) {
+                for (uint32_t idx : wave) solo_idx.push_back(idx);
+                continue;
+            }
+
+            const uint32_t W          = static_cast<uint32_t>(wave.size());
+            const uint32_t D          = eng->cfg.hidden_size;
+            const uint32_t H          = eng->cfg.hc_count;
+            const uint32_t hc_dim     = H * D;
+            const uint32_t V          = eng->cfg.vocab_size;
+            const uint32_t num_layers = eng->cfg.num_hidden_layers;
+            const uint32_t M_total    = sum_tok;
+            const uint32_t M_padded   = (M_total + 63U) & ~63U;
+
+            if (!sqf_ensure_batch_workspaces(eng, W)) return -3;
+
+            SqfRaggedBatchPlan plan{};
+            plan.num_streams              = W;
+            plan.M_total                  = M_total;
+            plan.M_padded                 = M_padded;
+            plan.M_q_pad                  = sum_q32;
+            plan.is_prefill               = true;
+            plan.use_paged_sparse_prefill = wave_mf;
+            plan.force_gemv               = false;
+            plan.save_snaps               = false;
+            plan.tok_ids_buf              = eng->b_token_ids;
+            plan.tok_ids_off              = 0U;
+            plan.descs_off                = 0U;
+            plan.tiles_off                = 0U;
+
+            auto* tok_host   = reinterpret_cast<uint32_t*>([eng->b_token_ids contents]);
+            auto* desc_host  = reinterpret_cast<SqfRaggedTokenDesc*>([eng->b_ragged_descs contents]);
+            auto* prev_host  = reinterpret_cast<uint32_t*>([eng->b_batch_ple_prev contents]);
+            auto* cmap_host  = reinterpret_cast<uint32_t*>([eng->b_delta_chunk_map contents]);
+            auto* tile_host  = reinterpret_cast<SqfQsaRaggedTileHost*>([eng->b_qsa_ragged_tiles contents]);
+
+            uint32_t cur_row  = 0U;
+            uint32_t cur_qpad = 0U;
+            uint32_t cur_chk  = 0U;
+            uint32_t cur_tile = 0U;
+            for (uint32_t s = 0U; s < W; ++s) {
+                StrataQwenFlashPrefillBatchItem& it = items[wave[s]];
+                StrataQwenFlashContextSlot* sl      = it.slot;
+                const uint32_t len = it.num_tokens;
+                const uint32_t nc  = (len + 31U) / 32U;
+
+                if (sl->mflashkv && sl->mf_slot) {
+                    ++sl->step_epoch;
+                    strata_mflashkv_slot_set_active(sl->mf_slot, true, (len - 1U) / STRATA_MFLASHKV_BLOCK_TOKENS);
+                }
+                sqf_slot_penalties_reset(eng, sl);
+                sqf_ngram_reset(sl);
+                sqf_ngram_append(sl, it.token_ids, len);
+
+                plan.slots[s]       = sl;
+                plan.row_start[s]   = cur_row;
+                plan.row_count[s]   = len;
+                plan.pos_start[s]   = 0U;
+                plan.q_pad_start[s] = cur_qpad;
+                if (len - 1U > plan.max_q_pos) plan.max_q_pos = len - 1U;
+
+                std::memcpy(tok_host + cur_row, it.token_ids, static_cast<size_t>(len) * sizeof(uint32_t));
+                for (uint32_t t = 0U; t < len; ++t) {
+                    SqfRaggedTokenDesc& d = desc_host[cur_row + t];
+                    d.slot_idx   = s;
+                    d.seq_pos    = t;
+                    d.local_t    = t;
+                    d.tok_start  = cur_row;
+                    d.tok_len    = len;
+                    d.parent_row = 0xFFFFFFFFU;
+                }
+                prev_host[2U * s + 0U] = sl->ple_prev_tokens[0];
+                prev_host[2U * s + 1U] = sl->ple_prev_tokens[1];
+
+                for (uint32_t lc = 0U; lc < nc; ++lc) {
+                    cmap_host[2U * (cur_chk + lc) + 0U] = s;
+                    cmap_host[2U * (cur_chk + lc) + 1U] = lc;
+                }
+                if (plan.use_paged_sparse_prefill) {
+                    const uint32_t nc4 = (len + 3U) / 4U;
+                    for (uint32_t lc = 0U; lc < nc4; ++lc) {
+                        SqfQsaRaggedTileHost& tl = tile_host[cur_tile + lc];
+                        tl.stream_idx     = s;
+                        tl.q_m0_in_stream = lc * 4U;
+                        tl.q_pad_m0       = cur_qpad + lc * 4U;
+                        tl.pad0           = 0U;
+                    }
+                    cur_tile += nc4;
+                } else {
+                    for (uint32_t lc = 0U; lc < nc; ++lc) {
+                        SqfQsaRaggedTileHost& tl = tile_host[cur_tile + lc];
+                        tl.stream_idx     = s;
+                        tl.q_m0_in_stream = lc * 32U;
+                        tl.q_pad_m0       = cur_qpad + lc * 32U;
+                        tl.pad0           = 0U;
+                    }
+                    cur_tile += nc;
+                }
+                cur_row  += len;
+                cur_qpad += nc * 32U;
+                cur_chk  += nc;
+            }
+            plan.total_chunks  = cur_chk;
+            plan.num_qsa_tiles = cur_tile;
+
+            id<MTLCommandBuffer>         cb  = [eng->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            // 1. Token embeddings for all `M_total` tokens -> `b_hc`
+            sqf_encode_embed_lookup(enc, eng, eng->b_token_ids, 0U, eng->b_hc, M_total, H);
+
+            // 2. Shared 40-layer ragged forward pass (weights read 1x across all `W` streams!)
+            const bool do_df2_pb = eng->dflash2_enabled;
+            if (do_df2_pb) {
+                for (uint32_t s = 0U; s < W; ++s) (void)sqf_ensure_slot_df2_ring(eng, plan.slots[s]);
+            }
+            {
+                SqfDf2CaptureGuard df2_pb_guard(eng, do_df2_pb);
+                uint32_t lin_slot  = 0U;
+                uint32_t full_slot = 0U;
+                for (uint32_t l = 0U; l < num_layers; ++l) {
+                    const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
+                    sqf_encode_decoder_layer_ragged(enc, cb, eng, ld, eng->b_hc, lin_slot, full_slot, full_slot, plan, false);
+                    if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
+                    else ++full_slot;
+                }
+            }
+
+            // 3. Save each stream's last-token `hc` -> `slot->b_mtp_hc_prev` AND compact into `b_mtp_hc[0..W-1]`
+            const size_t hc_row_bytes = static_cast<size_t>(hc_dim) * sizeof(float);
+            for (uint32_t s = 0U; s < W; ++s) {
+                const NSUInteger src_off = static_cast<NSUInteger>(plan.row_start[s] + plan.row_count[s] - 1U) * hc_row_bytes;
+                sqf_encode_copy_buffer(enc, eng->pso_copy_u32, eng->b_hc, src_off,
+                                       plan.slots[s]->b_mtp_hc_prev, 0, hc_row_bytes);
+                sqf_encode_copy_buffer(enc, eng->pso_copy_u32, eng->b_hc, src_off,
+                                       eng->b_mtp_hc, static_cast<NSUInteger>(s) * hc_row_bytes, hc_row_bytes);
+            }
+
+            // 4. Batched `final_mixer` + `lm_head` + per-stream sampling (`force_gemv = true` => bit-exact to solo!)
+            id<MTLBuffer> logits_buf = (W <= kMaxSpecBatch) ? eng->b_logits : eng->b_batch_logits;
+            id<MTLBuffer> sv_buf     = (W <= kMaxSpecBatch) ? eng->b_sample_stage_v : eng->b_batch_sample_v;
+            id<MTLBuffer> si_buf     = (W <= kMaxSpecBatch) ? eng->b_sample_stage_i : eng->b_batch_sample_i;
+            id<MTLBuffer> slse_buf   = (W <= kMaxSpecBatch) ? eng->b_sample_stage_lse : eng->b_batch_sample_lse;
+            sqf_encode_mixer(enc, eng, eng->b_part1, eng->hdr1.final_mixer, eng->b_mtp_hc, 0, W, W, true);
+            sqf_encode_q4_linear(enc, eng, eng->b_part1, eng->hdr1.lm_head,
+                                 eng->b_x_in_f16, 0, nil, 0, logits_buf, 0, W, W, kOutF32, true);
+            for (uint32_t s = 0U; s < W; ++s) {
+                StrataQwenFlashPrefillBatchItem& it = items[wave[s]];
+                plan.slots[s]->sample_step = static_cast<uint64_t>(it.num_tokens) << 8U;
+                sqf_encode_sample_batch_ext(
+                    enc, eng, it.sampling, 1U,
+                    logits_buf, static_cast<NSUInteger>(s) * V * sizeof(float),
+                    sv_buf, static_cast<NSUInteger>(s) * 64ULL * 64ULL * sizeof(float),
+                    si_buf, static_cast<NSUInteger>(s) * 64ULL * 64ULL * sizeof(uint32_t),
+                    slse_buf, static_cast<NSUInteger>(s) * 64ULL * sizeof(float),
+                    eng->b_batch_next_tokens, static_cast<NSUInteger>(s) * sizeof(uint32_t),
+                    nil, 0U, nil, 0U, nil, 0U,
+                    false, 0U, nil, 0U, &plan.slots[s]->sample_step);
+            }
+
+            // 5. Batched DFlash2 SWA-2048 Context KV Ingest (when DFlash2 active) OR Batched MTP KV priming!
+            if (do_df2_pb) {
+                const uint32_t swa = eng->dflash2_sidecar.hdr.cfg.sliding_window;
+                std::vector<SqfDf2IngestMetaHost> imeta;
+                std::vector<id<MTLResource>>      rres;
+                imeta.reserve(M_total);
+                rres.reserve(W);
+                for (uint32_t s = 0U; s < W; ++s) {
+                    StrataQwenFlashContextSlot* sl = plan.slots[s];
+                    if (!sl->b_df2_kv_ring) continue;
+                    rres.push_back(sl->b_df2_kv_ring);
+                    const uint64_t raddr = [sl->b_df2_kv_ring gpuAddress];
+                    const uint32_t len   = plan.row_count[s];
+                    const uint32_t start = (len > swa) ? (len - swa) : 0U;
+                    for (uint32_t t = start; t < len; ++t) {
+                        imeta.push_back(SqfDf2IngestMetaHost{raddr, plan.row_start[s] + t, t, 0U, 0U});
+                    }
+                }
+                if (!imeta.empty()) {
+                    sqf_encode_dflash2_ctx_ingest_batched(enc, eng, eng->b_df2_taps_chunk,
+                                                          imeta.data(), static_cast<uint32_t>(imeta.size()), rres);
+                }
+            } else if (eng->cfg.has_mtp && eng->hdr1.mtp.enabled) {
+                SqfRaggedBatchPlan plan_mtp{};
+                plan_mtp.num_streams              = W;
+                plan_mtp.is_prefill               = true;
+                plan_mtp.use_paged_sparse_prefill = wave_mf;
+                plan_mtp.force_gemv               = false;
+                plan_mtp.save_snaps               = false;
+                plan_mtp.tok_ids_buf              = eng->b_mtp_token_ids;
+                plan_mtp.tok_ids_off              = 0U;
+                plan_mtp.descs_off                = static_cast<NSUInteger>(M_total) * sizeof(SqfRaggedTokenDesc);
+                plan_mtp.tiles_off                = static_cast<NSUInteger>(plan.num_qsa_tiles) * sizeof(SqfQsaRaggedTileHost);
+
+                auto* mtp_toks  = reinterpret_cast<uint32_t*>([eng->b_mtp_token_ids contents]);
+                auto* mtp_descs = desc_host + M_total;
+                auto* mtp_tiles = tile_host + plan.num_qsa_tiles;
+
+                uint32_t m_cur_row  = 0U;
+                uint32_t m_cur_qpad = 0U;
+                uint32_t m_cur_tile = 0U;
+                for (uint32_t s = 0U; s < W; ++s) {
+                    const StrataQwenFlashPrefillBatchItem& it = items[wave[s]];
+                    const uint32_t mlen = it.num_tokens - 1U;
+                    const uint32_t nc   = (mlen + 31U) / 32U;
+                    plan_mtp.slots[s]       = it.slot;
+                    plan_mtp.row_start[s]   = m_cur_row;
+                    plan_mtp.row_count[s]   = mlen;
+                    plan_mtp.pos_start[s]   = 0U;
+                    plan_mtp.q_pad_start[s] = m_cur_qpad;
+                    if (mlen > 0U && mlen - 1U > plan_mtp.max_q_pos) plan_mtp.max_q_pos = mlen - 1U;
+
+                    std::memcpy(mtp_toks + m_cur_row, it.token_ids + 1U, static_cast<size_t>(mlen) * sizeof(uint32_t));
+                    // Compact `b_hc[row_start[s] .. +mlen]` -> disjoint `b_hc_norm_f32[m_cur_row .. +mlen]`
+                    sqf_encode_copy_buffer(
+                        enc, eng->pso_copy_u32,
+                        eng->b_hc, static_cast<NSUInteger>(plan.row_start[s]) * hc_row_bytes,
+                        eng->b_hc_norm_f32, static_cast<NSUInteger>(m_cur_row) * hc_row_bytes,
+                        static_cast<size_t>(mlen) * hc_row_bytes);
+
+                    for (uint32_t t = 0U; t < mlen; ++t) {
+                        SqfRaggedTokenDesc& d = mtp_descs[m_cur_row + t];
+                        d.slot_idx   = s;
+                        d.seq_pos    = t;
+                        d.local_t    = t;
+                        d.tok_start  = m_cur_row;
+                        d.tok_len    = mlen;
+                        d.parent_row = 0xFFFFFFFFU;
+                    }
+                    if (plan_mtp.use_paged_sparse_prefill) {
+                        const uint32_t nc4 = (mlen + 3U) / 4U;
+                        for (uint32_t lc = 0U; lc < nc4; ++lc) {
+                            SqfQsaRaggedTileHost& tl = mtp_tiles[m_cur_tile + lc];
+                            tl.stream_idx     = s;
+                            tl.q_m0_in_stream = lc * 4U;
+                            tl.q_pad_m0       = m_cur_qpad + lc * 4U;
+                            tl.pad0           = 0U;
+                        }
+                        m_cur_tile += nc4;
+                    } else {
+                        for (uint32_t lc = 0U; lc < nc; ++lc) {
+                            SqfQsaRaggedTileHost& tl = mtp_tiles[m_cur_tile + lc];
+                            tl.stream_idx     = s;
+                            tl.q_m0_in_stream = lc * 32U;
+                            tl.q_pad_m0       = m_cur_qpad + lc * 32U;
+                            tl.pad0           = 0U;
+                        }
+                        m_cur_tile += nc;
+                    }
+                    m_cur_row  += mlen;
+                    m_cur_qpad += nc * 32U;
+                }
+                plan_mtp.M_total       = m_cur_row;
+                plan_mtp.M_padded      = (m_cur_row + 63U) & ~63U;
+                plan_mtp.M_q_pad       = m_cur_qpad;
+                plan_mtp.total_chunks  = m_cur_tile;
+                plan_mtp.num_qsa_tiles = m_cur_tile;
+
+                if (plan_mtp.M_total > 0U) {
+                    sqf_encode_mtp_pass_ragged(
+                        enc, cb, eng,
+                        eng->b_hc_norm_f32, 0U,
+                        eng->b_mtp_token_ids, 0U,
+                        eng->cfg.num_full_attn_layers,
+                        plan_mtp, /*run_head=*/false, /*use_shortlist=*/false, nil, 0U);
+                }
+            }
+
+            if (eng->frspec_shortlist_size == kFrSpecShortlistSize) {
+                sqf_frspec_stage_and_encode_patches(enc, eng, tok_host, M_total, /*record_misses=*/false);
+            }
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] == MTLCommandBufferStatusError || (wave_mf && sqf_take_paged_error(eng))) {
+                NSError* err = [cb error];
+                std::fprintf(stderr, "[strata_qwen_flash_gpu] prefill_batch GPU/MFlashKV error (W=%u, M=%u): %s\n",
+                             W, M_total, err ? [[err localizedDescription] UTF8String] : "paged recall/evict error");
+                if (prev_bound) strata_qwen_flash_bind_slot(eng, prev_bound);
+                return -5;
+            }
+
+            const uint32_t* out_toks = reinterpret_cast<const uint32_t*>([eng->b_batch_next_tokens contents]);
+            for (uint32_t s = 0U; s < W; ++s) {
+                StrataQwenFlashPrefillBatchItem& it = items[wave[s]];
+                StrataQwenFlashContextSlot* sl      = it.slot;
+                it.first_token_out     = out_toks[s];
+                sl->seq_pos            = it.num_tokens;
+                sl->mtp_seq_pos        = (!do_df2_pb && eng->cfg.has_mtp && eng->hdr1.mtp.enabled) ? (it.num_tokens - 1U) : 0U;
+                sl->mtp_synced         = (!do_df2_pb && eng->cfg.has_mtp && eng->hdr1.mtp.enabled);
+                if (do_df2_pb && sl->b_df2_kv_ring) {
+                    const uint32_t swa   = eng->dflash2_sidecar.hdr.cfg.sliding_window;
+                    const uint32_t start = (it.num_tokens > swa) ? (it.num_tokens - swa) : 0U;
+                    sl->df2_from_pos     = start;
+                    sl->df2_end_pos      = it.num_tokens;
+                }
+                sl->ple_prev_tokens[0] = prev_host[2U * s + 0U];
+                sl->ple_prev_tokens[1] = prev_host[2U * s + 1U];
+                if (sl->b_ple_prev) {
+                    uint32_t* pp = reinterpret_cast<uint32_t*>([sl->b_ple_prev contents]);
+                    pp[0] = sl->ple_prev_tokens[0];
+                    pp[1] = sl->ple_prev_tokens[1];
+                }
+                sqf_slot_penalties_record(eng, sl, &it.first_token_out, 1U);
+            }
+        }
+
+        // Run any remaining streams (`F16` KV, `len <= 8`, `len > wave_cap`, or singleton tail) via exact solo prefill
+        for (uint32_t idx : solo_idx) {
+            const int rc = run_solo_item(items[idx]);
+            if (rc != 0) {
+                if (prev_bound) strata_qwen_flash_bind_slot(eng, prev_bound);
+                return rc;
+            }
+        }
+
+        if (prev_bound) {
+            if (eng->bound_slot != prev_bound) {
+                strata_qwen_flash_bind_slot(eng, prev_bound);
+            } else {
+                sqf_resync_engine_from_bound_slot(eng);
+            }
+        }
+        return 0;
+    }
+}
+
+int strata_qwen_flash_gpu_decode_batch(
+    StrataQwenFlashGpuEngine*       eng,
+    StrataQwenFlashDecodeBatchItem* items,
+    uint32_t                        batch_size
+) {
+    if (!eng || !items || batch_size == 0U || batch_size > kMaxSwarmBatch) return -1;
+    const bool alt_avail = sqf_alt_overlay_available(eng);
+    bool any_alt = false, any_stk = false;
+    for (uint32_t i = 0U; i < batch_size; ++i) {
+        if (items[i].use_alt_out && alt_avail) any_alt = true;
+        else any_stk = true;
+    }
+    if (any_alt && any_stk) {
+        StrataQwenFlashDecodeBatchItem stk_items[kMaxSwarmBatch]{};
+        StrataQwenFlashDecodeBatchItem alt_items[kMaxSwarmBatch]{};
+        uint32_t stk_map[kMaxSwarmBatch]{};
+        uint32_t alt_map[kMaxSwarmBatch]{};
+        uint32_t n_stk = 0U, n_alt = 0U;
+        for (uint32_t i = 0U; i < batch_size; ++i) {
+            if (items[i].use_alt_out && alt_avail) {
+                alt_map[n_alt]     = i;
+                alt_items[n_alt++] = items[i];
+            } else {
+                stk_map[n_stk]     = i;
+                stk_items[n_stk++] = items[i];
+            }
+        }
+        int rc = strata_qwen_flash_gpu_decode_batch(eng, stk_items, n_stk);
+        if (rc != 0) return rc;
+        for (uint32_t i = 0U; i < n_stk; ++i) items[stk_map[i]].next_token_out = stk_items[i].next_token_out;
+        rc = strata_qwen_flash_gpu_decode_batch(eng, alt_items, n_alt);
+        if (rc != 0) return rc;
+        for (uint32_t i = 0U; i < n_alt; ++i) items[alt_map[i]].next_token_out = alt_items[i].next_token_out;
+        return 0;
+    }
+    struct AltOutGuard {
+        StrataQwenFlashGpuEngine* e;
+        bool                      prev;
+        ~AltOutGuard() { if (e) e->alt_out_active = prev; }
+    } alt_guard{eng, eng->alt_out_active};
+    eng->alt_out_active = any_alt && alt_avail;
+    @autoreleasepool {
+        if (!sqf_drain_pending_fix(eng)) return -4;
+        sqf_flush_deferred_vcap_timings(eng, /*wait_if_needed=*/false);
+        sqf_sync_bound_slot_state(eng);
+
+        StrataQwenFlashContextSlot* slots_arr[kMaxSwarmBatch];
+        for (uint32_t s = 0U; s < batch_size; ++s) {
+            StrataQwenFlashContextSlot* sl = items[s].slot;
+            if (!sl || sl->eng != eng) return -1;
+            if (sl->seq_pos + 1U > eng->max_seq_len) return -2;
+            for (uint32_t j = 0U; j < s; ++j) {
+                if (items[j].slot == sl) return -1;
+            }
+            slots_arr[s] = sl;
+        }
+
+        StrataQwenFlashContextSlot* const prev_bound = eng->bound_slot;
+
+        // `B == 1` fast path (keeps full Bitplane-Head speed!) OR fallback for F16 KV / paged / v1 GQA=12
+        if (batch_size == 1U || !sqf_can_ragged_q8_decode(eng, slots_arr, batch_size)) {
+            int rc = 0;
+            for (uint32_t s = 0U; s < batch_size; ++s) {
+                strata_qwen_flash_bind_slot(eng, items[s].slot);
+                rc = strata_qwen_flash_gpu_decode_step(
+                    eng, items[s].token_id, items[s].sampling, &items[s].next_token_out, nullptr);
+                if (rc != 0) break;
+            }
+            if (prev_bound) strata_qwen_flash_bind_slot(eng, prev_bound);
+            return rc;
+        }
+
+        const uint32_t B           = batch_size;
+        const uint32_t H           = eng->cfg.hc_count;
+        const uint32_t V           = eng->cfg.vocab_size;
+        const uint32_t num_layers  = eng->cfg.num_hidden_layers;
+        const bool     use_ple_uma = sqf_use_ple_uma(eng);
+
+        const bool     use_nax_batch = eng->has_nax && (B >= 32U);
+        const uint32_t B_nax_pad     = use_nax_batch ? ((B + 31U) & ~31U) : B;
+        const uint32_t B_lm_pad      = use_nax_batch ? ((B + 63U) & ~63U) : B;
+        if (!sqf_ensure_batch_workspaces(eng, std::max<uint32_t>(B, B_lm_pad))) return -3;
+
+        SqfRaggedBatchPlan plan{};
+        plan.num_streams = B;
+        plan.M_total     = B;
+        plan.M_padded    = B_nax_pad;
+        plan.M_q_pad     = B;
+        plan.is_prefill  = false;
+        plan.force_gemv  = !use_nax_batch;
+        plan.save_snaps  = false;
+        plan.tok_ids_buf = eng->b_token_ids;
+        plan.tok_ids_off = 0U;
+        plan.descs_off   = 0U;
+
+        auto* tok_host  = reinterpret_cast<uint32_t*>([eng->b_token_ids contents]);
+        auto* desc_host = reinterpret_cast<SqfRaggedTokenDesc*>([eng->b_ragged_descs contents]);
+        auto* prev_host = reinterpret_cast<uint32_t*>([eng->b_batch_ple_prev contents]);
+        uint32_t nvme_prev_after[kMaxSwarmBatch][2] = {};
+
+        for (uint32_t s = 0U; s < B; ++s) {
+            StrataQwenFlashContextSlot* sl = items[s].slot;
+            if (sl->mflashkv && sl->mf_slot) {
+                ++sl->step_epoch;
+                strata_mflashkv_slot_set_active(sl->mf_slot, true, sl->seq_pos / STRATA_MFLASHKV_BLOCK_TOKENS);
+            }
+            plan.slots[s]       = sl;
+            plan.row_start[s]   = s;
+            plan.row_count[s]   = 1U;
+            plan.pos_start[s]   = sl->seq_pos;
+            plan.q_pad_start[s] = s;
+            if (sl->seq_pos > plan.max_q_pos) plan.max_q_pos = sl->seq_pos;
+
+            tok_host[s]              = items[s].token_id;
+            desc_host[s].slot_idx    = s;
+            desc_host[s].seq_pos     = sl->seq_pos;
+            desc_host[s].local_t     = 0U;
+            desc_host[s].tok_start   = s;
+            desc_host[s].tok_len     = 1U;
+            desc_host[s].parent_row  = 0xFFFFFFFFU;
+            prev_host[2U * s + 0U]   = sl->ple_prev_tokens[0];
+            prev_host[2U * s + 1U]   = sl->ple_prev_tokens[1];
+
+            if (!use_ple_uma && eng->cfg.has_ple) {
+                uint32_t pin[2]  = {sl->ple_prev_tokens[0], sl->ple_prev_tokens[1]};
+                uint32_t pout[2] = {pin[0], pin[1]};
+                const int prc = sqf_execute_ple_lookup_host_buf(
+                    eng, eng->b_ple_emb_f32_alt, &items[s].token_id, 1U, pin, pout, nullptr);
+                if (prc != 0) return -3;
+                float* dst_ple = reinterpret_cast<float*>([eng->b_ple_emb_f32 contents]) +
+                                 static_cast<size_t>(s) * eng->cfg.ple_embed_dim;
+                std::memcpy(dst_ple, [eng->b_ple_emb_f32_alt contents],
+                            static_cast<size_t>(eng->cfg.ple_embed_dim) * sizeof(float));
+                nvme_prev_after[s][0] = pout[0];
+                nvme_prev_after[s][1] = pout[1];
+            }
+        }
+
+        const bool use_m4_db = sqf_mtl4_can_use(eng) && !eng->mflashkv_enabled && !eng->kv_paged;
+        id<MTLCommandBuffer>         cb  = nil;
+        id<MTLComputeCommandEncoder> enc = use_m4_db
+            ? sqf_mtl4_begin_slot(eng, 0U, /*drain_m3=*/true, /*allow_split_2cb=*/(num_layers > 4U)) : nil;
+        const bool m4_db_active = (use_m4_db && enc != nil);
+        if (!m4_db_active) {
+            if (eng->mtl4_last_seq != 0ULL && !sqf_drain_pending_fix(eng)) return -4;
+            cb  = [eng->queue commandBuffer];
+            enc = [cb computeCommandEncoder];
+        }
+
+        // 1. Batched Token Embeddings (`B` tokens -> `b_hc`)
+        sqf_encode_embed_lookup(enc, eng, eng->b_token_ids, 0U, eng->b_hc, B, H);
+
+        // 2. All 40 decoder layers sharing 1x weight read across all `B` slots!
+        const bool do_df2_db = eng->dflash2_enabled;
+        if (do_df2_db) {
+            for (uint32_t s = 0U; s < B; ++s) (void)sqf_ensure_slot_df2_ring(eng, plan.slots[s]);
+        }
+        {
+            SqfDf2CaptureGuard df2_db_guard(eng, do_df2_db);
+            uint32_t lin_slot  = 0U;
+            uint32_t full_slot = 0U;
+            for (uint32_t l = 0U; l < num_layers; ++l) {
+                const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
+                sqf_encode_decoder_layer_ragged(enc, cb, eng, ld, eng->b_hc, lin_slot, full_slot, full_slot, plan, false);
+                if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
+                else ++full_slot;
+                if (m4_db_active && eng->mtl4_split_active && (l + 1U == 3U) && (l + 1U < num_layers)) {
+                    sqf_mtl4_split_commit_cb0(eng, false);
+                }
+            }
+        }
+        if (do_df2_db) {
+            SqfDf2IngestMetaHost imeta[kMaxSwarmBatch]{};
+            std::vector<id<MTLResource>> rres;
+            rres.reserve(B);
+            uint32_t n_ing = 0U;
+            for (uint32_t s = 0U; s < B; ++s) {
+                StrataQwenFlashContextSlot* sl = items[s].slot;
+                if (!sl->b_df2_kv_ring) continue;
+                rres.push_back(sl->b_df2_kv_ring);
+                imeta[n_ing++] = SqfDf2IngestMetaHost{[sl->b_df2_kv_ring gpuAddress], s, sl->seq_pos, 0U, 0U};
+            }
+            if (n_ing > 0U) {
+                sqf_encode_dflash2_ctx_ingest_batched(enc, eng, eng->b_df2_taps_chunk, imeta, n_ing, rres);
+            }
+        }
+
+        // 3. Final mixer + `lm_head` + per-stream penalties + sampling (`100%` bit-exact to solo `K=0`!)
+        id<MTLBuffer> logits_buf = (B <= kMaxSpecBatch) ? eng->b_logits : eng->b_batch_logits;
+        id<MTLBuffer> sv_buf     = (B <= kMaxSpecBatch) ? eng->b_sample_stage_v : eng->b_batch_sample_v;
+        id<MTLBuffer> si_buf     = (B <= kMaxSpecBatch) ? eng->b_sample_stage_i : eng->b_batch_sample_i;
+        id<MTLBuffer> slse_buf   = (B <= kMaxSpecBatch) ? eng->b_sample_stage_lse : eng->b_batch_sample_lse;
+
+        sqf_encode_mixer(enc, eng, eng->b_part1, eng->hdr1.final_mixer, eng->b_hc, 0, B, B_lm_pad, !use_nax_batch);
+        sqf_encode_q4_linear(enc, eng, eng->b_part1, eng->hdr1.lm_head,
+                             eng->b_x_in_f16, 0, nil, 0, logits_buf, 0, B, B_lm_pad, kOutF32, !use_nax_batch);
+
+        bool all_greedy = true;
+        for (uint32_t s = 0U; s < B; ++s) {
+            const StrataQwenFlashSamplingParams* sp = items[s].sampling;
+            sqf_slot_encode_logit_penalties(
+                enc, eng, items[s].slot, sp,
+                logits_buf, static_cast<NSUInteger>(s) * V * sizeof(float),
+                1U, nil, 0U, 0U, 0U);
+            if (sp && !sp->greedy && sp->temperature > 0.0f) all_greedy = false;
+        }
+        if (all_greedy) {
+            sqf_encode_sample_batch_ext(
+                enc, eng, nullptr, B,
+                logits_buf, 0U, sv_buf, 0U, si_buf, 0U, slse_buf, 0U,
+                eng->b_batch_next_tokens, 0U, nil, 0U, nil, 0U, nil, 0U);
+        } else {
+            for (uint32_t s = 0U; s < B; ++s) {
+                items[s].slot->sample_step = static_cast<uint64_t>(items[s].slot->seq_pos + 1U) << 8U;
+                sqf_encode_sample_batch_ext(
+                    enc, eng, items[s].sampling, 1U,
+                    logits_buf, static_cast<NSUInteger>(s) * V * sizeof(float),
+                    sv_buf, static_cast<NSUInteger>(s) * 64ULL * 64ULL * sizeof(float),
+                    si_buf, static_cast<NSUInteger>(s) * 64ULL * 64ULL * sizeof(uint32_t),
+                    slse_buf, static_cast<NSUInteger>(s) * 64ULL * sizeof(float),
+                    eng->b_batch_next_tokens, static_cast<NSUInteger>(s) * sizeof(uint32_t),
+                    nil, 0U, nil, 0U, nil, 0U,
+                    false, 0U, nil, 0U, &items[s].slot->sample_step);
+            }
+        }
+
+        bool ok = true;
+        if (m4_db_active) {
+            const double pre_sleep = (eng->ema_k0_gpu_ms > 5.0) ? (eng->ema_k0_gpu_ms - 4.0) : 0.0;
+            ok = sqf_mtl4_commit_and_wait(eng, 2.5, pre_sleep);
+        } else {
+            const uint64_t fence_seq = (B <= 8U) ? sqf_encode_spin_fence(cb, enc, eng) : 0ULL;
+            if (fence_seq == 0ULL) [enc endEncoding];
+            [cb commit];
+            if (fence_seq != 0ULL) {
+                const double pre_sleep = (eng->ema_k0_gpu_ms > 5.0) ? (eng->ema_k0_gpu_ms - 4.0) : 0.0;
+                ok = sqf_wait_spin_fence(eng, cb, fence_seq, 6.0, pre_sleep, cb, false);
+            } else {
+                [cb waitUntilCompleted];
+                ok = ([cb status] != MTLCommandBufferStatusError);
+            }
+        }
+        if (!ok || (!m4_db_active && [cb status] == MTLCommandBufferStatusError) || (eng->mflashkv_enabled && sqf_take_paged_error(eng))) {
+            NSError* err = [cb error];
+            std::fprintf(stderr, "[strata_qwen_flash_gpu] decode_batch GPU/MFlashKV error (B=%u): %s\n",
+                         B, err ? [[err localizedDescription] UTF8String] : "paged recall/evict error");
+            return -5;
+        }
+
+        const uint32_t* out_toks = reinterpret_cast<const uint32_t*>([eng->b_batch_next_tokens contents]);
+        const uint32_t  comp_rat_db = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
+        for (uint32_t s = 0U; s < B; ++s) {
+            StrataQwenFlashContextSlot* sl = items[s].slot;
+            items[s].next_token_out = out_toks[s];
+            const uint32_t prev_p   = sl->seq_pos;
+            sl->seq_pos            += 1U;
+            sqf_prune_tail_blk(sl->tail_blk_idx, sl->seq_pos, comp_rat_db);
+            sl->mtp_synced          = false;
+            if (do_df2_db && sl->b_df2_kv_ring) {
+                sqf_df2_slot_mark_ingested(sl, prev_p, 1U, eng->dflash2_sidecar.hdr.cfg.sliding_window);
+            }
+            if (eng->cfg.has_ple) {
+                sl->ple_prev_tokens[0] = use_ple_uma ? prev_host[2U * s + 0U] : nvme_prev_after[s][0];
+                sl->ple_prev_tokens[1] = use_ple_uma ? prev_host[2U * s + 1U] : nvme_prev_after[s][1];
+                if (sl->b_ple_prev) {
+                    uint32_t* pp = reinterpret_cast<uint32_t*>([sl->b_ple_prev contents]);
+                    pp[0] = sl->ple_prev_tokens[0];
+                    pp[1] = sl->ple_prev_tokens[1];
+                }
+            }
+            sqf_ngram_append(sl, &items[s].token_id, 1U);
+            sqf_slot_penalties_record(eng, sl, &items[s].next_token_out, 1U);
+        }
+
+        eng->counters.decode_steps += static_cast<uint64_t>(B);
+        eng->counters.physical_dram_bytes_read += eng->hdr0.active_bytes_per_tok;
+        if (prev_bound) sqf_resync_engine_from_bound_slot(eng);
+        return 0;
+    }
+}
+
+int strata_qwen_flash_gpu_spec_decode_batch(
+    StrataQwenFlashGpuEngine*     eng,
+    StrataQwenFlashSpecBatchItem* items,
+    uint32_t                      batch_size
+) {
+    if (!eng || !items || batch_size == 0U || batch_size > kMaxSwarmSpecBatch) return -1;
+    const bool alt_avail = sqf_alt_overlay_available(eng);
+    bool any_alt = false, any_stk = false;
+    for (uint32_t i = 0U; i < batch_size; ++i) {
+        if (items[i].use_alt_out && alt_avail) any_alt = true;
+        else any_stk = true;
+    }
+    if (any_alt && any_stk) {
+        StrataQwenFlashSpecBatchItem stk_items[kMaxSwarmSpecBatch]{};
+        StrataQwenFlashSpecBatchItem alt_items[kMaxSwarmSpecBatch]{};
+        uint32_t stk_map[kMaxSwarmSpecBatch]{};
+        uint32_t alt_map[kMaxSwarmSpecBatch]{};
+        uint32_t n_stk = 0U, n_alt = 0U;
+        for (uint32_t i = 0U; i < batch_size; ++i) {
+            if (items[i].use_alt_out && alt_avail) {
+                alt_map[n_alt]     = i;
+                alt_items[n_alt++] = items[i];
+            } else {
+                stk_map[n_stk]     = i;
+                stk_items[n_stk++] = items[i];
+            }
+        }
+        int rc = strata_qwen_flash_gpu_spec_decode_batch(eng, stk_items, n_stk);
+        if (rc != 0) return rc;
+        for (uint32_t i = 0U; i < n_stk; ++i) {
+            const uint32_t idx = stk_map[i];
+            items[idx].num_emitted  = stk_items[i].num_emitted;
+            items[idx].num_accepted = stk_items[i].num_accepted;
+            items[idx].num_drafted  = stk_items[i].num_drafted;
+            std::memcpy(items[idx].emitted_tokens, stk_items[i].emitted_tokens, sizeof(items[idx].emitted_tokens));
+        }
+        rc = strata_qwen_flash_gpu_spec_decode_batch(eng, alt_items, n_alt);
+        if (rc != 0) return rc;
+        for (uint32_t i = 0U; i < n_alt; ++i) {
+            const uint32_t idx = alt_map[i];
+            items[idx].num_emitted  = alt_items[i].num_emitted;
+            items[idx].num_accepted = alt_items[i].num_accepted;
+            items[idx].num_drafted  = alt_items[i].num_drafted;
+            std::memcpy(items[idx].emitted_tokens, alt_items[i].emitted_tokens, sizeof(items[idx].emitted_tokens));
+        }
+        return 0;
+    }
+    struct AltOutGuard {
+        StrataQwenFlashGpuEngine* e;
+        bool                      prev;
+        ~AltOutGuard() { if (e) e->alt_out_active = prev; }
+    } alt_guard{eng, eng->alt_out_active};
+    eng->alt_out_active = any_alt && alt_avail;
+    @autoreleasepool {
+        // Pipeline `pending_fix_cb` behind `cb_hold`/`cb_ver` on Causal DFlash2 batches (Metal FIFO queue serializes
+        // GPU ring/state updates with 0 ms CPU wait bubble!); drain eagerly only if switching from solo spin CB or Native MTP.
+        if (eng->prev_spin_cb || !eng->dflash2_enabled) {
+            if (!sqf_drain_pending_fix(eng)) return -4;
+        }
+        sqf_flush_deferred_vcap_timings(eng, /*wait_if_needed=*/false);
+        sqf_sync_bound_slot_state(eng);
+
+        StrataQwenFlashContextSlot* slots_arr[kMaxSwarmSpecBatch];
+        for (uint32_t s = 0U; s < batch_size; ++s) {
+            StrataQwenFlashContextSlot* sl = items[s].slot;
+            if (!sl || sl->eng != eng) return -1;
+            if (sl->seq_pos + 1U > eng->max_seq_len) return -2;
+            for (uint32_t j = 0U; j < s; ++j) {
+                if (items[j].slot == sl) return -1;
+            }
+            slots_arr[s] = sl;
+            items[s].num_emitted  = 0U;
+            items[s].num_accepted = 0U;
+            items[s].num_drafted  = 0U;
+        }
+
+        StrataQwenFlashContextSlot* const prev_bound = eng->bound_slot;
+
+        // `B == 1` fast path OR fallback for non-MTP / F16 KV / paged / v1 GQA=12
+        const bool use_df2_batch    = eng->dflash2_enabled;
+        const bool can_batched_spec =
+            (batch_size >= 2U) && (use_df2_batch || (eng->cfg.has_mtp && eng->hdr1.mtp.enabled)) &&
+            sqf_can_ragged_q8_decode(eng, slots_arr, batch_size);
+        if (!can_batched_spec) {
+            if (batch_size > 1U && !sqf_drain_pending_fix(eng)) return -4;
+            int rc = 0;
+            for (uint32_t s = 0U; s < batch_size; ++s) {
+                StrataQwenFlashSpecBatchItem& it = items[s];
+                strata_qwen_flash_bind_slot(eng, it.slot);
+                uint32_t eff_max_k = std::min<uint32_t>(it.max_draft_k, STRATA_QWEN_FLASH_MAX_SPEC_DRAFT_K);
+                if (it.max_emit_tokens > 0U) {
+                    eff_max_k = std::min<uint32_t>(eff_max_k, it.max_emit_tokens - 1U);
+                }
+                const bool synced = use_df2_batch
+                    ? strata_qwen_flash_slot_dflash2_synced(it.slot)
+                    : it.slot->mtp_synced;
+                if (!synced) eff_max_k = 0U;
+                uint32_t n_emit = 0U;
+                uint32_t n_acc  = 0U;
+                if (eff_max_k == 0U && ((!use_df2_batch && (!eng->cfg.has_mtp || !eng->hdr1.mtp.enabled)) || it.max_draft_k == 0U)) {
+                    uint32_t nxt = 0U;
+                    rc = strata_qwen_flash_gpu_decode_step(eng, it.token_id, it.sampling, &nxt, nullptr);
+                    if (rc != 0) break;
+                    it.emitted_tokens[0] = nxt;
+                    it.num_emitted       = 1U;
+                    it.num_accepted      = 0U;
+                    it.num_drafted       = 0U;
+                } else {
+                    rc = strata_qwen_flash_gpu_spec_decode_step(
+                        eng, it.token_id, eff_max_k, it.sampling,
+                        it.emitted_tokens, &n_emit, &n_acc);
+                    if (rc != 0) break;
+                    if (it.stop_on_eos) {
+                        for (uint32_t j = 0U; j < n_emit; ++j) {
+                            if (strata_qwen_flash_is_eos_token(&eng->cfg, it.emitted_tokens[j])) {
+                                n_emit = j + 1U;
+                                n_acc  = (n_emit > 0U) ? (n_emit - 1U) : 0U;
+                                break;
+                            }
+                        }
+                    }
+                    it.num_emitted  = n_emit;
+                    it.num_accepted = n_acc;
+                    it.num_drafted  = eff_max_k;
+                }
+            }
+            if (prev_bound) strata_qwen_flash_bind_slot(eng, prev_bound);
+            return rc;
+        }
+
+        const uint32_t B           = batch_size;
+        const uint32_t D           = eng->cfg.hidden_size;
+        const uint32_t H           = eng->cfg.hc_count;
+        const uint32_t hc_dim      = H * D;
+        const uint32_t V           = eng->cfg.vocab_size;
+        const uint32_t num_layers  = eng->cfg.num_hidden_layers;
+        const bool     use_ple_uma = sqf_use_ple_uma(eng);
+        constexpr uint32_t kMaxK   = STRATA_QWEN_FLASH_MAX_SPEC_DRAFT_K;
+
+        // 1. Shared-Cost Context-Bucketed VCAP + Causal DFlash2 / Native MTP Drafting (`0.00000 KL` invariant!)
+        uint32_t rep_pos = 0U;
+        for (uint32_t s = 0U; s < B; ++s) {
+            if (items[s].slot->seq_pos > rep_pos) rep_pos = items[s].slot->seq_pos;
+            if (use_df2_batch) (void)sqf_ensure_slot_df2_ring(eng, items[s].slot);
+        }
+        uint32_t batch_bkt = 0U;
+        StrataDFlash2VcapPlanner* batch_planner =
+            strata_dflash2_vcap_bank_table(&eng->vcap_batch_bank, rep_pos, &batch_bkt);
+
+        uint32_t max_k_s[kMaxSwarmSpecBatch]     = {};
+        uint32_t k_plan[kMaxSwarmSpecBatch]      = {};
+        bool     is_greedy_s[kMaxSwarmSpecBatch] = {};
+        bool     use_bv_s[kMaxSwarmSpecBatch]    = {};
+        bool     bv_full_s[kMaxSwarmSpecBatch]   = {};
+        uint32_t bv_spk_s[kMaxSwarmSpecBatch]    = {};
+        bool     used_ng_s[kMaxSwarmSpecBatch]   = {};
+        uint32_t ng_drafts[kMaxSwarmSpecBatch][kMaxK] = {};
+        float    vcap_chances_flat[kMaxSwarmSpecBatch * kMaxK] = {};
+        StrataDFlash2VcapStreamInput vcap_in[kMaxSwarmSpecBatch] = {};
+        uint32_t hold_idx_of[kMaxSwarmSpecBatch] = {};
+        uint32_t hold_stream_of[kMaxSwarmSpecBatch] = {};
+        uint32_t n_df2_hold     = 0U;
+        uint32_t df2_batch_blk  = 2U;
+        SqfDf2WalkOutHost df2_walks[kMaxSwarmSpecBatch] = {};
+
+        for (uint32_t s = 0U; s < B; ++s) {
+            hold_idx_of[s] = 0xFFFFFFFFU;
+            const StrataQwenFlashSpecBatchItem&  it = items[s];
+            StrataQwenFlashContextSlot*          sl = it.slot;
+            const StrataQwenFlashSamplingParams* sp = it.sampling;
+            is_greedy_s[s] = (!sp) || sp->greedy || (sp->temperature <= 0.0f);
+            use_bv_s[s]    = (!is_greedy_s[s]) && eng->bv_enabled &&
+                             (eng->pso_bv_export_sparse_rows != nil) &&
+                             (eng->pso_bv_export_full_rows != nil);
+            bv_full_s[s]   = use_bv_s[s] && sqf_bv_is_full_vocab(sp);
+            bv_spk_s[s]    = sqf_bv_effective_sparse_topk(sp);
+
+            uint32_t mk = std::min<uint32_t>(it.max_draft_k, kMaxK);
+            if (it.max_emit_tokens > 0U) mk = std::min<uint32_t>(mk, it.max_emit_tokens - 1U);
+            const uint32_t room = eng->max_seq_len - sl->seq_pos - 1U;
+            mk = std::min<uint32_t>(mk, room);
+            const bool synced = use_df2_batch ? strata_qwen_flash_slot_dflash2_synced(sl) : sl->mtp_synced;
+            if (!synced) mk = 0U;
+            if (!is_greedy_s[s] && !use_bv_s[s]) mk = 0U;
+
+            if (mk > 0U && is_greedy_s[s] && eng->ngram_draft_enabled) {
+                const uint32_t ng = sqf_ngram_propose(sl, it.token_id, mk, ng_drafts[s]);
+                if (ng > 0U) {
+                    used_ng_s[s] = true;
+                    mk           = ng;
+                }
+            }
+            max_k_s[s] = mk;
+        }
+
+        // Pre-Hold Batch VCAP Gate for Causal DFlash2: plan using the TRUE B-stream verify & hold costs BEFORE
+        // paying for `cb_hold`! Skips `cb_hold` completely (0.00 ms!) when B-stream K=0 beats speculating,
+        // excludes low-acceptance streams from the hold batch, and sizes `df2_batch_blk` tightly for B streams.
+        if (use_df2_batch) {
+            const uint32_t max_blk = eng->dflash2_sidecar.hdr.cfg.block_size;
+            if (eng->vcap_enabled) {
+                StrataDFlash2VcapStreamInput pre_in[kMaxSwarmSpecBatch]{};
+                bool any_df2_elig = false;
+                for (uint32_t s = 0U; s < B; ++s) {
+                    StrataQwenFlashContextSlot* sl = items[s].slot;
+                    const uint32_t mk = max_k_s[s];
+                    pre_in[s].eligible_to_draft     = (mk > 0U);
+                    pre_in[s].sampled               = !is_greedy_s[s];
+                    pre_in[s].max_draft_k           = mk;
+                    pre_in[s].chances_precalibrated = true;
+                    if (mk > 0U && !used_ng_s[s]) any_df2_elig = true;
+                    double ng_dec = 1.0;
+                    for (uint32_t j = 0U; j < kMaxK; ++j) {
+                        pre_in[s].raw_chances[j] = used_ng_s[s]
+                            ? static_cast<float>(std::clamp(0.92 * ng_dec, 0.02, 0.98))
+                            : static_cast<float>(std::clamp(
+                                  strata_dflash2_accept_chance(&eng->vcap_batch_bank.accept, &sl->vcap_accept, j),
+                                  0.02, 0.98));
+                        ng_dec *= 0.94;
+                    }
+                }
+                if (any_df2_elig) {
+                    StrataDFlash2VcapPlanResult pre_plan{};
+                    const bool pre_ok = (strata_dflash2_vcap_plan_round_ex(
+                        &eng->vcap_batch_bank, rep_pos, pre_in, B, /*hold_already_paid=*/false, 0U, &pre_plan) == 0);
+                    uint32_t max_pre_k      = 0U;
+                    bool     any_after_ful  = false;
+                    bool     any_greedy_df2 = false;
+                    for (uint32_t s = 0U; s < B; ++s) {
+                        if (used_ng_s[s] || max_k_s[s] == 0U) continue;
+                        const uint32_t pk = pre_ok ? std::min<uint32_t>(pre_plan.verify_drafts[s], max_k_s[s]) : max_k_s[s];
+                        if (pk > max_pre_k) max_pre_k = pk;
+                        if (pk > 0U) {
+                            if (items[s].slot->vcap_accept.after_full) any_after_ful = true;
+                            if (is_greedy_s[s]) any_greedy_df2 = true;
+                        }
+                    }
+                    if (max_pre_k == 0U) {
+                        // Periodic lightweight probe (1 in 16 rounds on B<=4) so workload shifts (prose -> code) wake up!
+                        bool do_probe = (B <= 4U);
+                        if (do_probe) {
+                            bool due = false;
+                            for (uint32_t s = 0U; s < B; ++s) {
+                                if (!used_ng_s[s] && max_k_s[s] > 0U &&
+                                    ((items[s].slot->vcap_accept.cycles & 15U) == 0U)) {
+                                    due = true;
+                                    break;
+                                }
+                            }
+                            do_probe = due;
+                        }
+                        if (do_probe) {
+                            df2_batch_blk = std::min<uint32_t>(max_blk, 3U); /* lightweight K<=2 probe */
+                            for (uint32_t s = 0U; s < B; ++s) {
+                                if (!used_ng_s[s] && max_k_s[s] > 0U) {
+                                    hold_idx_of[s]               = n_df2_hold;
+                                    hold_stream_of[n_df2_hold++] = s;
+                                    max_k_s[s]                   = std::min<uint32_t>(max_k_s[s], 2U);
+                                }
+                            }
+                        } else {
+                            // Pure K=0 verify for non-ngram streams — 0.00 ms hold cost!
+                            for (uint32_t s = 0U; s < B; ++s) {
+                                if (!used_ng_s[s]) max_k_s[s] = 0U;
+                            }
+                        }
+                    } else {
+                        // Only reserve the +1 counterfactual row when a greedy stream can consume it (or on after_full streak);
+                        // sampled BV batches stay tight at `max_pre_k + 1` to minimize hold GEMM/FR-Spec rows!
+                        if (!any_greedy_df2 && !any_after_ful) {
+                            df2_batch_blk = std::min<uint32_t>(max_blk, max_pre_k + 1U);
+                        } else if (max_pre_k == 3U && !any_after_ful) {
+                            df2_batch_blk = std::min<uint32_t>(max_blk, 4U); /* keep fast 1-pass NAX */
+                        } else {
+                            df2_batch_blk = std::min<uint32_t>(max_blk, max_pre_k + 2U);
+                        }
+                        for (uint32_t s = 0U; s < B; ++s) {
+                            if (used_ng_s[s] || max_k_s[s] == 0U) continue;
+                            const uint32_t pk = pre_ok ? std::min<uint32_t>(pre_plan.verify_drafts[s], max_k_s[s]) : max_k_s[s];
+                            if (pk > 0U) {
+                                hold_idx_of[s]               = n_df2_hold;
+                                hold_stream_of[n_df2_hold++] = s;
+                            } else {
+                                max_k_s[s] = 0U;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t s = 0U; s < B; ++s) {
+                    if (!used_ng_s[s] && max_k_s[s] > 0U) {
+                        hold_idx_of[s]               = n_df2_hold;
+                        hold_stream_of[n_df2_hold++] = s;
+                        const uint32_t wb = std::min<uint32_t>(max_blk, max_k_s[s] + 1U);
+                        if (wb > df2_batch_blk) df2_batch_blk = wb;
+                    }
+                }
+            }
+        }
+
+        double draft_gpu_ms = 0.0;
+        if (use_df2_batch && n_df2_hold > 0U) {
+            SqfDf2HoldStreamMetaHost hsm[kMaxSwarmSpecBatch] = {};
+            SqfDf2DraftKeyHost       dkey[kMaxSwarmSpecBatch] = {};
+            std::vector<id<MTLResource>> ring_res;
+            ring_res.reserve(n_df2_hold);
+            for (uint32_t h = 0U; h < n_df2_hold; ++h) {
+                const uint32_t s = hold_stream_of[h];
+                StrataQwenFlashContextSlot* sl = items[s].slot;
+                const StrataQwenFlashSamplingParams* sp = items[s].sampling;
+                ring_res.push_back(sl->b_df2_kv_ring);
+                hsm[h].ring_addr  = [sl->b_df2_kv_ring gpuAddress];
+                hsm[h].anchor_pos = sl->seq_pos;
+                hsm[h].from_pos   = sl->df2_from_pos;
+                hsm[h].ctx_end    = sl->df2_end_pos;
+                hsm[h].anchor_id  = items[s].token_id;
+                dkey[h].anchor_pos = sl->seq_pos;
+                if (!is_greedy_s[s] && sp) {
+                    const uint64_t hnonce = ++sl->df2_hold_nonce;
+                    dkey[h].seed    = strata_dflash2_bv_draft_seed(sp->rng_seed, hnonce);
+                    dkey[h].inv_t   = 1.0f / std::max<float>(sp->temperature, 1e-5f);
+                    dkey[h].bv_mode = use_bv_s[s] ? 1U : 0U;
+                } else {
+                    dkey[h].seed    = 0ULL;
+                    dkey[h].inv_t   = 0.0f;
+                    dkey[h].bv_mode = 0U;
+                }
+            }
+
+            const uint64_t hold_t0      = mach_absolute_time();
+            const bool     use_m4_bhold = sqf_mtl4_can_use(eng) && !eng->mflashkv_enabled && !eng->kv_paged;
+            id<MTLComputeCommandEncoder> enc_bh_m4 = use_m4_bhold
+                ? sqf_mtl4_begin_slot(eng, 3U, /*drain_m3=*/true, false) : nil;
+            if (enc_bh_m4 != nil) {
+                sqf_mtl4_conc_begin(eng);
+                sqf_encode_dflash2_hold_batch(enc_bh_m4, eng, hsm, dkey, n_df2_hold, df2_batch_blk, ring_res);
+                sqf_mtl4_conc_end(eng);
+                std::shared_ptr<SqfMtl4TimingBox> hbox;
+                if (!sqf_mtl4_commit_and_wait(eng, 20.0, 0.0, eng->vcap_enabled ? &hbox : nullptr)) return -4;
+                draft_gpu_ms = sqf_ticks_ms(mach_absolute_time() - hold_t0);
+                if (eng->vcap_enabled && hbox) {
+                    eng->mtl4_prev_hold_box   = hbox;
+                    eng->mtl4_prev_hold_B     = n_df2_hold;
+                    eng->mtl4_prev_hold_blk   = df2_batch_blk;
+                    eng->mtl4_prev_hold_batch = true;
+                    sqf_mtl4_flush_timings(eng);
+                }
+            } else {
+                if (eng->mtl4_last_seq != 0ULL && !sqf_drain_pending_fix(eng)) return -4;
+                id<MTLCommandBuffer>         cb_hold  = [eng->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc_hold = [cb_hold computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                sqf_encode_dflash2_hold_batch(enc_hold, eng, hsm, dkey, n_df2_hold, df2_batch_blk, ring_res);
+                const uint64_t hold_fence = sqf_encode_spin_fence(cb_hold, enc_hold, eng);
+                if (hold_fence == 0ULL) [enc_hold endEncoding];
+                [cb_hold commit];
+                if (hold_fence != 0ULL) {
+                    if (!sqf_wait_spin_fence(eng, cb_hold, hold_fence, 20.0, 0.0, cb_hold, false)) return -4;
+                    if ([cb_hold status] == MTLCommandBufferStatusCompleted) {
+                        draft_gpu_ms = ([cb_hold GPUEndTime] - [cb_hold GPUStartTime]) * 1000.0;
+                        if (eng->vcap_enabled && draft_gpu_ms > 0.05) {
+                            strata_dflash2_vcap_bank_observe_hold_blk(&eng->vcap_batch_bank, n_df2_hold, df2_batch_blk, draft_gpu_ms);
+                        }
+                    } else {
+                        draft_gpu_ms = sqf_ticks_ms(mach_absolute_time() - hold_t0);
+                        if (eng->vcap_enabled) {
+                            eng->prev_draft_cb       = cb_hold;
+                            eng->prev_draft_B        = n_df2_hold;
+                            eng->prev_draft_steps    = df2_batch_blk;
+                            eng->prev_draft_is_batch = true;
+                            eng->prev_draft_is_df2   = true;
+                        }
+                    }
+                } else {
+                    [cb_hold waitUntilCompleted];
+                    draft_gpu_ms = ([cb_hold GPUEndTime] - [cb_hold GPUStartTime]) * 1000.0;
+                    if ([cb_hold status] == MTLCommandBufferStatusError) return -4;
+                    if (eng->vcap_enabled && draft_gpu_ms > 0.05) {
+                        strata_dflash2_vcap_bank_observe_hold_blk(&eng->vcap_batch_bank, n_df2_hold, df2_batch_blk, draft_gpu_ms);
+                    }
+                }
+            }
+
+            if (eng->pending_fix_cb) {
+                if (!sqf_drain_pending_fix(eng)) return -4;
+            }
+            const SqfDf2WalkOutHost* w_all = reinterpret_cast<const SqfDf2WalkOutHost*>([eng->b_df2_walk contents]);
+            for (uint32_t h = 0U; h < n_df2_hold; ++h) {
+                df2_walks[h] = w_all[h];
+                const uint32_t s = hold_stream_of[h];
+                max_k_s[s] = std::min<uint32_t>(max_k_s[s], df2_walks[h].num_drafts);
+            }
+        }
+
+        for (uint32_t s = 0U; s < B; ++s) {
+            StrataQwenFlashContextSlot* sl = items[s].slot;
+            const uint32_t mk = max_k_s[s];
+            vcap_in[s].eligible_to_draft     = (mk > 0U);
+            vcap_in[s].sampled               = !is_greedy_s[s];
+            vcap_in[s].max_draft_k           = mk;
+            vcap_in[s].chances_precalibrated = true;
+            double ng_decay = 1.0;
+            for (uint32_t j = 0U; j < kMaxK; ++j) {
+                float pj = 0.02f;
+                if (used_ng_s[s]) {
+                    pj = static_cast<float>(std::clamp(0.92 * ng_decay, 0.02, 0.98));
+                } else if (use_df2_batch && hold_idx_of[s] != 0xFFFFFFFFU && j < df2_walks[hold_idx_of[s]].num_drafts) {
+                    pj = sqf_vcap_blend_df2_chance(
+                        &eng->vcap_batch_bank, batch_planner, &sl->vcap_accept,
+                        !is_greedy_s[s], j, df2_walks[hold_idx_of[s]].chances[j]);
+                } else {
+                    pj = static_cast<float>(std::clamp(
+                        strata_dflash2_accept_chance(&eng->vcap_batch_bank.accept, &sl->vcap_accept, j), 0.02, 0.98));
+                }
+                vcap_chances_flat[s * kMaxK + j] = pj;
+                vcap_in[s].raw_chances[j]        = pj;
+                ng_decay *= 0.94;
+            }
+        }
+
+        if (eng->vcap_enabled) {
+            StrataDFlash2VcapPlanResult vplan{};
+            const bool paid = use_df2_batch && (n_df2_hold > 0U);
+            if (strata_dflash2_vcap_plan_round_ex(&eng->vcap_batch_bank, rep_pos, vcap_in, B,
+                                                  paid, paid ? df2_batch_blk : 0U, &vplan) == 0) {
+                for (uint32_t s = 0U; s < B; ++s) {
+                    k_plan[s] = std::min<uint32_t>(vplan.verify_drafts[s], max_k_s[s]);
+                }
+            } else {
+                uint32_t rem = kMaxSwarmSpecRows - B;
+                for (uint32_t s = 0U; s < B; ++s) {
+                    k_plan[s] = std::min<uint32_t>(max_k_s[s], rem);
+                    rem -= k_plan[s];
+                }
+            }
+        } else {
+            uint32_t rem = kMaxSwarmSpecRows - B;
+            for (uint32_t s = 0U; s < B; ++s) {
+                k_plan[s] = std::min<uint32_t>(max_k_s[s], rem);
+                rem -= k_plan[s];
+            }
+        }
+
+        uint32_t M_total      = 0U;
+        uint32_t total_snaps  = 0U;
+        uint32_t max_mtp_k    = 0U;
+        uint32_t n_mtp_streams = 0U;
+        uint32_t snap_off[kMaxSwarmSpecBatch] = {};
+        uint32_t row_start[kMaxSwarmSpecBatch] = {};
+        for (uint32_t s = 0U; s < B; ++s) {
+            row_start[s] = M_total;
+            snap_off[s]  = total_snaps;
+            M_total     += 1U + k_plan[s];
+            total_snaps += k_plan[s];
+            if (!use_df2_batch && !used_ng_s[s] && k_plan[s] > 0U) {
+                ++n_mtp_streams;
+                if (k_plan[s] > max_mtp_k) max_mtp_k = k_plan[s];
+            }
+        }
+
+        if (!sqf_ensure_batch_workspaces(eng, std::max<uint32_t>(M_total, B))) return -3;
+        if (total_snaps > 0U && !sqf_ensure_batch_spec_snaps(eng, total_snaps)) return -3;
+
+        // 2. Populate DFlash2 / N-Gram Drafts OR Run Batched Native MTP Drafting
+        uint32_t draft_tokens[kMaxSwarmSpecBatch][kMaxK] = {};
+        std::vector<StrataDFlash2BvLaw> draft_bv_laws(std::max<uint32_t>(total_snaps, 1U));
+        for (uint32_t s = 0U; s < B; ++s) {
+            if (used_ng_s[s]) {
+                for (uint32_t j = 0U; j < k_plan[s]; ++j) draft_tokens[s][j] = ng_drafts[s][j];
+            } else if (use_df2_batch && hold_idx_of[s] != 0xFFFFFFFFU) {
+                const SqfDf2WalkOutHost& w = df2_walks[hold_idx_of[s]];
+                for (uint32_t j = 0U; j < k_plan[s]; ++j) {
+                    draft_tokens[s][j] = w.draft_ids[j];
+                    if (use_bv_s[s]) {
+                        strata_dflash2_bv_normalize_f32(
+                            w.cand_ids[j], w.q_rows[j], STRATA_DFLASH2_SELECTOR_TOP_K,
+                            &draft_bv_laws[snap_off[s] + j]);
+                    }
+                }
+            }
+        }
+
+        uint64_t bv_hold_seed_s[kMaxSwarmSpecBatch] = {};
+        uint32_t sl_v_out     = 0U;
+        const bool sl_on      = sqf_frspec_active(eng, &sl_v_out);
+
+        if (!use_df2_batch && max_mtp_k > 0U) {
+            const size_t   hc_row_bytes = static_cast<size_t>(hc_dim) * sizeof(float);
+            const uint32_t l_stride     = sl_on ? sl_v_out : V;
+            id<MTLBuffer>  d_logits     = (B <= kMaxSpecBatch) ? eng->b_logits : eng->b_batch_logits;
+            id<MTLBuffer>  d_sv         = (B <= kMaxSpecBatch) ? eng->b_sample_stage_v : eng->b_batch_sample_v;
+            id<MTLBuffer>  d_si         = (B <= kMaxSpecBatch) ? eng->b_sample_stage_i : eng->b_batch_sample_i;
+            id<MTLBuffer>  d_slse       = (B <= kMaxSpecBatch) ? eng->b_sample_stage_lse : eng->b_batch_sample_lse;
+
+            for (uint32_t s = 0U; s < B; ++s) {
+                if (use_bv_s[s] && k_plan[s] > 0U) {
+                    const uint64_t rseed = items[s].sampling ? items[s].sampling->rng_seed : 0ULL;
+                    const uint64_t hnonce = ++items[s].slot->bv_hold_nonce;
+                    bv_hold_seed_s[s] = strata_dflash2_bv_draft_seed(rseed, hnonce);
+                }
+            }
+
+            id<MTLCommandBuffer>         cb_draft  = [eng->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc_draft = [cb_draft computeCommandEncoder];
+
+            auto* mtp_toks_all = reinterpret_cast<uint32_t*>([eng->b_mtp_token_ids contents]);
+            auto* desc_all     = reinterpret_cast<SqfRaggedTokenDesc*>([eng->b_ragged_descs contents]);
+
+            uint32_t act_cur[kMaxSwarmSpecBatch] = {};
+            uint32_t n_act_cur = 0U;
+            uint32_t act_pos_prev[kMaxSwarmSpecBatch] = {};
+
+            for (uint32_t d = 0U; d < max_mtp_k; ++d) {
+                uint32_t act_next[kMaxSwarmSpecBatch] = {};
+                uint32_t n_act_next = 0U;
+                uint32_t next_pos_of[kMaxSwarmSpecBatch] = {};
+                n_act_cur = 0U;
+                for (uint32_t s = 0U; s < B; ++s) {
+                    if (!used_ng_s[s] && k_plan[s] > d) {
+                        act_cur[n_act_cur++] = s;
+                    }
+                    if (!used_ng_s[s] && k_plan[s] > d + 1U) {
+                        next_pos_of[s] = n_act_next;
+                        act_next[n_act_next++] = s;
+                    }
+                }
+                if (n_act_cur == 0U) break;
+
+                // Seed `b_batch_mtp_hc[0..n_act_cur-1]` from `slot->b_mtp_hc_prev` (d==0) or previous `b_mtp_hc` (d>0)
+                for (uint32_t a = 0U; a < n_act_cur; ++a) {
+                    const uint32_t s = act_cur[a];
+                    if (d == 0U) {
+                        mtp_toks_all[a] = items[s].token_id;
+                        sqf_encode_copy_buffer(
+                            enc_draft, eng->pso_copy_u32,
+                            items[s].slot->b_mtp_hc_prev, 0U,
+                            eng->b_batch_mtp_hc, static_cast<NSUInteger>(a) * hc_row_bytes,
+                            hc_row_bytes);
+                    } else {
+                        sqf_encode_copy_buffer(
+                            enc_draft, eng->pso_copy_u32,
+                            eng->b_mtp_hc, static_cast<NSUInteger>(act_pos_prev[s]) * hc_row_bytes,
+                            eng->b_batch_mtp_hc, static_cast<NSUInteger>(a) * hc_row_bytes,
+                            hc_row_bytes);
+                    }
+                }
+
+                const uint32_t tok_base = d * kMaxSwarmSpecBatch;
+                SqfRaggedBatchPlan plan_d{};
+                plan_d.num_streams = n_act_cur;
+                plan_d.M_total     = n_act_cur;
+                plan_d.M_padded    = n_act_cur;
+                plan_d.M_q_pad     = n_act_cur;
+                plan_d.is_prefill  = false;
+                plan_d.force_gemv  = true;
+                plan_d.save_snaps  = false;
+                plan_d.tok_ids_buf = eng->b_mtp_token_ids;
+                plan_d.tok_ids_off = static_cast<NSUInteger>(tok_base) * sizeof(uint32_t);
+                plan_d.descs_off   = static_cast<NSUInteger>(tok_base) * sizeof(SqfRaggedTokenDesc);
+
+                SqfRaggedTokenDesc* dd = desc_all + tok_base;
+                for (uint32_t a = 0U; a < n_act_cur; ++a) {
+                    const uint32_t s   = act_cur[a];
+                    const uint32_t pos = items[s].slot->mtp_seq_pos + d;
+                    plan_d.slots[a]       = items[s].slot;
+                    plan_d.row_start[a]   = a;
+                    plan_d.row_count[a]   = 1U;
+                    plan_d.pos_start[a]   = pos;
+                    plan_d.q_pad_start[a] = a;
+                    if (pos > plan_d.max_q_pos) plan_d.max_q_pos = pos;
+                    dd[a].slot_idx   = a;
+                    dd[a].seq_pos    = pos;
+                    dd[a].local_t    = 0U;
+                    dd[a].tok_start  = a;
+                    dd[a].tok_len    = 1U;
+                    dd[a].parent_row = 0xFFFFFFFFU;
+                    act_pos_prev[s]  = a;
+                }
+
+                // Disjoint QSA ragged slot bank `d` (`0..5 < num_full_attn_layers`) inside `cb_draft`!
+                sqf_encode_mtp_pass_ragged(
+                    enc_draft, cb_draft, eng,
+                    eng->b_batch_mtp_hc, 0U,
+                    eng->b_mtp_token_ids, static_cast<NSUInteger>(tok_base) * sizeof(uint32_t),
+                    d, plan_d, /*run_head=*/true, /*use_shortlist=*/sl_on,
+                    d_logits, 0U);
+
+                // Per-active-stream penalties, Exact BV draft law export, and sampling into `b_batch_next_tokens[snap_off[s] + d]`
+                for (uint32_t a = 0U; a < n_act_cur; ++a) {
+                    const uint32_t s = act_cur[a];
+                    const StrataQwenFlashSamplingParams* sp = items[s].sampling;
+                    StrataQwenFlashSamplingParams dsp_local{};
+                    const StrataQwenFlashSamplingParams* dsp = sp;
+                    if (use_bv_s[s] && sp) {
+                        dsp_local = *sp;
+                        if (bv_full_s[s]) {
+                            dsp_local.top_k = STRATA_DFLASH2_SELECTOR_TOP_K;
+                            dsp_local.top_p = 1.0f;
+                            dsp_local.min_p = 0.0f;
+                        } else {
+                            dsp_local.top_k = bv_spk_s[s];
+                        }
+                        dsp = &dsp_local;
+                    }
+
+                    const NSUInteger loff = static_cast<NSUInteger>(a) * l_stride * sizeof(float);
+                    sqf_slot_encode_logit_penalties(
+                        enc_draft, eng, items[s].slot, dsp,
+                        d_logits, loff, 1U, nil, 0U, 0U, 0U, sl_on ? sl_v_out : 0U);
+
+                    const uint32_t out_idx = snap_off[s] + d;
+                    const uint64_t k_seed  = use_bv_s[s]
+                        ? (bv_hold_seed_s[s] ^ (static_cast<uint64_t>(d) * 0x9E3779B97F4A7C15ULL)) : 0ULL;
+                    uint64_t d_step = (static_cast<uint64_t>(items[s].slot->seq_pos + 1U + d) << 8U) | 0x80ULL;
+                    sqf_encode_sample_batch_ext(
+                        enc_draft, eng, dsp, 1U,
+                        d_logits, loff,
+                        d_sv, static_cast<NSUInteger>(a) * 64ULL * 64ULL * sizeof(float),
+                        d_si, static_cast<NSUInteger>(a) * 64ULL * 64ULL * sizeof(uint32_t),
+                        d_slse, static_cast<NSUInteger>(a) * 64ULL * sizeof(float),
+                        eng->b_batch_next_tokens, static_cast<NSUInteger>(out_idx) * sizeof(uint32_t),
+                        nil, 0U, nil, 0U, nil, 0U,
+                        false, sl_on ? sl_v_out : 0U, nil, 0U,
+                        &d_step, use_bv_s[s], k_seed);
+
+                    if (use_bv_s[s] && dsp) {
+                        const float inv_t = 1.0f / std::max<float>(dsp->temperature, 1e-5f);
+                        sqf_encode_bv_export_sparse(
+                            enc_draft, eng, d_logits, loff, 1U,
+                            inv_t, dsp->top_p, dsp->top_k, dsp->min_p, nil, false,
+                            eng->b_bv_laws,
+                            static_cast<NSUInteger>(out_idx) * STRATA_DFLASH2_BV_LAW_WORDS * sizeof(uint32_t),
+                            eng->b_next_tokens, 0U, sl_on ? sl_v_out : 0U);
+                    }
+
+                    if (k_plan[s] > d + 1U) {
+                        const uint32_t next_tok_idx = (d + 1U) * kMaxSwarmSpecBatch + next_pos_of[s];
+                        sqf_encode_copy_buffer(
+                            enc_draft, eng->pso_copy_u32,
+                            eng->b_batch_next_tokens, static_cast<NSUInteger>(out_idx) * sizeof(uint32_t),
+                            eng->b_mtp_token_ids, static_cast<NSUInteger>(next_tok_idx) * sizeof(uint32_t),
+                            sizeof(uint32_t));
+                    }
+                }
+            }
+
+            const uint64_t draft_t0    = mach_absolute_time();
+            const uint64_t draft_fence = sqf_encode_spin_fence(cb_draft, enc_draft, eng);
+            if (draft_fence == 0ULL) [enc_draft endEncoding];
+            [cb_draft commit];
+            if (draft_fence != 0ULL) {
+                if (!sqf_wait_spin_fence(eng, cb_draft, draft_fence, 20.0, 0.0, cb_draft, false)) return -4;
+                if ([cb_draft status] == MTLCommandBufferStatusCompleted) {
+                    draft_gpu_ms = ([cb_draft GPUEndTime] - [cb_draft GPUStartTime]) * 1000.0;
+                    if (eng->vcap_enabled && draft_gpu_ms > 0.05) {
+                        strata_dflash2_vcap_bank_observe_draft_seq(&eng->vcap_batch_bank, std::max(1U, n_mtp_streams), max_mtp_k, draft_gpu_ms);
+                    }
+                } else {
+                    draft_gpu_ms = sqf_ticks_ms(mach_absolute_time() - draft_t0);
+                    if (eng->vcap_enabled) {
+                        eng->prev_draft_cb       = cb_draft;
+                        eng->prev_draft_B        = std::max(1U, n_mtp_streams);
+                        eng->prev_draft_steps    = max_mtp_k;
+                        eng->prev_draft_is_batch = true;
+                        eng->prev_draft_is_df2   = false;
+                    }
+                }
+            } else {
+                [cb_draft waitUntilCompleted];
+                draft_gpu_ms = ([cb_draft GPUEndTime] - [cb_draft GPUStartTime]) * 1000.0;
+                if ([cb_draft status] == MTLCommandBufferStatusError) return -4;
+                if (eng->vcap_enabled && draft_gpu_ms > 0.05) {
+                    strata_dflash2_vcap_bank_observe_draft_seq(&eng->vcap_batch_bank, std::max(1U, n_mtp_streams), max_mtp_k, draft_gpu_ms);
+                }
+            }
+
+            const uint32_t* d_out    = reinterpret_cast<const uint32_t*>([eng->b_batch_next_tokens contents]);
+            const uint32_t* law_raw  = reinterpret_cast<const uint32_t*>([eng->b_bv_laws contents]);
+            const uint32_t* fids     = sl_on ? reinterpret_cast<const uint32_t*>([eng->b_frspec_ids contents]) : nullptr;
+            for (uint32_t s = 0U; s < B; ++s) {
+                if (used_ng_s[s]) continue;
+                for (uint32_t d = 0U; d < k_plan[s]; ++d) {
+                    const uint32_t idx = snap_off[s] + d;
+                    draft_tokens[s][d] = d_out[idx];
+                    if (use_bv_s[s]) {
+                        strata_dflash2_bv_decode_sparse_law(
+                            law_raw + static_cast<size_t>(idx) * STRATA_DFLASH2_BV_LAW_WORDS,
+                            &draft_bv_laws[idx]);
+                        if (sl_on && fids) {
+                            for (uint32_t c = 0U; c < draft_bv_laws[idx].count; ++c) {
+                                const uint32_t sid = draft_bv_laws[idx].ids[c];
+                                if (sid < sl_v_out) draft_bv_laws[idx].ids[c] = fids[sid];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Batched Ragged Target Verify (`cb_ver`: ONE 40-layer pass over `M_total = sum(1 + k_s) <= 64`!)
+        //    `M_total < 32`: exact cold-DRAM GEMV (`100%` bit-exact, fastest for M<=16); `M_total >= 32`: NAX GEMM + 1-pass Q8 LM head!
+        const bool     use_nax_ver = eng->has_nax && (M_total >= 32U);
+        const uint32_t M_ver_pad   = use_nax_ver ? ((M_total + 31U) & ~31U) : M_total;
+        const uint32_t M_ver_lm    = use_nax_ver ? ((M_total + 63U) & ~63U) : M_total;
+        if (M_ver_lm > M_total && !sqf_ensure_batch_workspaces(eng, M_ver_lm)) return -3;
+
+        SqfRaggedBatchPlan plan_ver{};
+        plan_ver.num_streams = B;
+        plan_ver.M_total     = M_total;
+        plan_ver.M_padded    = M_ver_pad;
+        plan_ver.M_q_pad     = M_total;
+        plan_ver.is_prefill  = false;
+        plan_ver.force_gemv  = !use_nax_ver;
+        plan_ver.save_snaps  = (total_snaps > 0U);
+        plan_ver.snaps_cap   = eng->batch_snaps_cap;
+        plan_ver.tok_ids_buf = eng->b_token_ids;
+        plan_ver.tok_ids_off = 0U;
+        plan_ver.descs_off   = 0U;
+
+        auto* tok_host  = reinterpret_cast<uint32_t*>([eng->b_token_ids contents]);
+        auto* desc_host = reinterpret_cast<SqfRaggedTokenDesc*>([eng->b_ragged_descs contents]);
+        auto* prev_host = reinterpret_cast<uint32_t*>([eng->b_batch_ple_prev contents]);
+        uint32_t prev_before[kMaxSwarmSpecBatch][2] = {};
+
+        for (uint32_t s = 0U; s < B; ++s) {
+            StrataQwenFlashContextSlot* sl = items[s].slot;
+            const uint32_t ks = k_plan[s];
+            const uint32_t rs = row_start[s];
+            const uint32_t rc = 1U + ks;
+            if (sl->mflashkv && sl->mf_slot) {
+                ++sl->step_epoch;
+                strata_mflashkv_slot_set_active(sl->mf_slot, true, (sl->seq_pos + ks) / STRATA_MFLASHKV_BLOCK_TOKENS);
+            }
+            plan_ver.slots[s]       = sl;
+            plan_ver.row_start[s]   = rs;
+            plan_ver.row_count[s]   = rc;
+            plan_ver.pos_start[s]   = sl->seq_pos;
+            plan_ver.q_pad_start[s] = rs;
+            plan_ver.snap_off[s]    = snap_off[s];
+            plan_ver.snap_mask[s]   = (ks > 0U) ? ((1U << ks) - 1U) : 0U;
+            if (sl->seq_pos + ks > plan_ver.max_q_pos) plan_ver.max_q_pos = sl->seq_pos + ks;
+
+            tok_host[rs] = items[s].token_id;
+            for (uint32_t j = 0U; j < ks; ++j) tok_host[rs + 1U + j] = draft_tokens[s][j];
+            for (uint32_t t = 0U; t < rc; ++t) {
+                SqfRaggedTokenDesc& d = desc_host[rs + t];
+                d.slot_idx   = s;
+                d.seq_pos    = sl->seq_pos + t;
+                d.local_t    = t;
+                d.tok_start  = rs;
+                d.tok_len    = rc;
+                d.parent_row = 0xFFFFFFFFU;
+            }
+            prev_before[s][0]      = sl->ple_prev_tokens[0];
+            prev_before[s][1]      = sl->ple_prev_tokens[1];
+            prev_host[2U * s + 0U] = sl->ple_prev_tokens[0];
+            prev_host[2U * s + 1U] = sl->ple_prev_tokens[1];
+
+            if (!use_ple_uma && eng->cfg.has_ple) {
+                uint32_t pin[2]  = {sl->ple_prev_tokens[0], sl->ple_prev_tokens[1]};
+                uint32_t pout[2] = {pin[0], pin[1]};
+                const int prc = sqf_execute_ple_lookup_host_buf(
+                    eng, eng->b_ple_emb_f32_alt, tok_host + rs, rc, pin, pout, nullptr);
+                if (prc != 0) return -3;
+                float* dst_ple = reinterpret_cast<float*>([eng->b_ple_emb_f32 contents]) +
+                                 static_cast<size_t>(rs) * eng->cfg.ple_embed_dim;
+                std::memcpy(dst_ple, [eng->b_ple_emb_f32_alt contents],
+                            static_cast<size_t>(rc) * eng->cfg.ple_embed_dim * sizeof(float));
+            }
+        }
+
+        const bool use_m4_bver = sqf_mtl4_can_use(eng) && !eng->mflashkv_enabled && !eng->kv_paged;
+        id<MTLCommandBuffer>         cb_ver  = nil;
+        id<MTLComputeCommandEncoder> enc_ver = use_m4_bver
+            ? sqf_mtl4_begin_slot(eng, 0U, /*drain_m3=*/true, /*allow_split_2cb=*/(num_layers > 4U)) : nil;
+        const bool m4_bver_active = (use_m4_bver && enc_ver != nil);
+        if (!m4_bver_active) {
+            if (eng->mtl4_last_seq != 0ULL && !sqf_drain_pending_fix(eng)) return -4;
+            cb_ver  = [eng->queue commandBuffer];
+            enc_ver = [cb_ver computeCommandEncoder];
+        }
+
+        sqf_encode_embed_lookup(enc_ver, eng, eng->b_token_ids, 0U, eng->b_hc, M_total, H);
+
+        {
+            SqfDf2CaptureGuard df2_bver_guard(eng, use_df2_batch);
+            uint32_t lin_slot  = 0U;
+            uint32_t full_slot = 0U;
+            for (uint32_t l = 0U; l < num_layers; ++l) {
+                const StrataQwenFlashLayerDesc& ld = sqf_layer_desc(eng, l);
+                sqf_encode_decoder_layer_ragged(enc_ver, cb_ver, eng, ld, eng->b_hc, lin_slot, full_slot, full_slot, plan_ver, false);
+                if (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN) ++lin_slot;
+                else ++full_slot;
+                if (m4_bver_active && eng->mtl4_split_active && (l + 1U == 3U) && (l + 1U < num_layers)) {
+                    sqf_mtl4_split_commit_cb0(eng, eng->vcap_enabled);
+                }
+            }
+        }
+
+        id<MTLBuffer> v_logits = (M_total <= kMaxSpecBatch) ? eng->b_logits : eng->b_batch_logits;
+        id<MTLBuffer> v_sv     = (M_total <= kMaxSpecBatch) ? eng->b_sample_stage_v : eng->b_batch_sample_v;
+        id<MTLBuffer> v_si     = (M_total <= kMaxSpecBatch) ? eng->b_sample_stage_i : eng->b_batch_sample_i;
+        id<MTLBuffer> v_slse   = (M_total <= kMaxSpecBatch) ? eng->b_sample_stage_lse : eng->b_batch_sample_lse;
+
+        sqf_encode_mixer(enc_ver, eng, eng->b_part1, eng->hdr1.final_mixer, eng->b_hc, 0, M_total, M_ver_lm, !use_nax_ver);
+        sqf_encode_q4_linear(enc_ver, eng, eng->b_part1, eng->hdr1.lm_head,
+                             eng->b_x_in_f16, 0, nil, 0, v_logits, 0, M_total, M_ver_lm, kOutF32, !use_nax_ver);
+
+        uint64_t bv_ver_nonce_s[kMaxSwarmSpecBatch] = {};
+        SqfBvFullRowReq* full_reqs_all = reinterpret_cast<SqfBvFullRowReq*>([eng->b_bv_full_reqs contents]);
+        for (uint32_t s = 0U; s < B; ++s) {
+            const uint32_t rs = row_start[s];
+            const uint32_t ks = k_plan[s];
+            const uint32_t rc = 1U + ks;
+            const StrataQwenFlashSamplingParams* sp = items[s].sampling;
+            const NSUInteger loff = static_cast<NSUInteger>(rs) * V * sizeof(float);
+
+            sqf_slot_encode_logit_penalties(
+                enc_ver, eng, items[s].slot, sp,
+                v_logits, loff, rc,
+                eng->b_token_ids, static_cast<NSUInteger>(rs) * sizeof(uint32_t),
+                0U, ks);
+
+            if (use_bv_s[s] && ks > 0U && sp) {
+                bv_ver_nonce_s[s] = ++items[s].slot->bv_verify_nonce;
+                const float inv_t = 1.0f / std::max<float>(sp->temperature, 1e-5f);
+                if (bv_full_s[s]) {
+                    SqfBvFullRowReq* reqs = full_reqs_all + rs;
+                    for (uint32_t j = 0U; j < rc; ++j) {
+                        reqs[j].fallback_seed = strata_dflash2_bv_fallback_seed(sp->rng_seed, bv_ver_nonce_s[s], j);
+                        reqs[j].chunk_row     = j;
+                        reqs[j].global_row    = j;
+                        reqs[j].inv_temp      = inv_t;
+                        reqs[j].write_tok     = 1U;
+                        for (uint32_t c = 0U; c < 16U; ++c) reqs[j].cand_ids[c] = 0xFFFFFFFFU;
+                        if (j < ks) {
+                            const StrataDFlash2BvLaw& dl = draft_bv_laws[snap_off[s] + j];
+                            const uint32_t nc = std::min<uint32_t>(16U, dl.count);
+                            for (uint32_t c = 0U; c < nc; ++c) reqs[j].cand_ids[c] = dl.ids[c];
+                        }
+                    }
+                    sqf_encode_bv_export_full(
+                        enc_ver, eng, v_logits, loff,
+                        eng->b_bv_full_reqs, static_cast<NSUInteger>(rs) * sizeof(SqfBvFullRowReq),
+                        rc, eng->b_bv_laws,
+                        static_cast<NSUInteger>(rs) * STRATA_DFLASH2_BV_LAW_WORDS * sizeof(uint32_t),
+                        eng->b_batch_next_tokens, static_cast<NSUInteger>(rs) * sizeof(uint32_t));
+                } else {
+                    sqf_encode_bv_export_sparse(
+                        enc_ver, eng, v_logits, loff, rc,
+                        inv_t, sp->top_p, bv_spk_s[s], sp->min_p, nil, false,
+                        eng->b_bv_laws,
+                        static_cast<NSUInteger>(rs) * STRATA_DFLASH2_BV_LAW_WORDS * sizeof(uint32_t),
+                        eng->b_batch_next_tokens, static_cast<NSUInteger>(rs) * sizeof(uint32_t));
+                }
+            } else {
+                items[s].slot->sample_step = static_cast<uint64_t>(items[s].slot->seq_pos + 1U) << 8U;
+                sqf_encode_sample_batch_ext(
+                    enc_ver, eng, sp, rc,
+                    v_logits, loff,
+                    v_sv, static_cast<NSUInteger>(rs) * 64ULL * 64ULL * sizeof(float),
+                    v_si, static_cast<NSUInteger>(rs) * 64ULL * 64ULL * sizeof(uint32_t),
+                    v_slse, static_cast<NSUInteger>(rs) * 64ULL * sizeof(float),
+                    eng->b_batch_next_tokens, static_cast<NSUInteger>(rs) * sizeof(uint32_t),
+                    nil, 0U, nil, 0U, nil, 0U,
+                    false, 0U, nil, 0U, &items[s].slot->sample_step);
+            }
+        }
+
+        const uint64_t ver_t0    = mach_absolute_time();
+        bool ver_ok = true;
+        double ver_gpu_ms = 0.0;
+        bool ver_observed_hw = false;
+        if (m4_bver_active) {
+            const double est_ms =
+                (batch_planner && M_total <= STRATA_DFLASH2_VCAP_MAX_ROWS && eng->vcap_batch_bank.seen[batch_bkt][M_total])
+                    ? batch_planner->verify_ms[M_total] : 0.0;
+            const double pre_sleep = (est_ms > 2.0) ? (est_ms - 1.5) : 0.0;
+            const double spin_cap  = (est_ms > 0.0) ? 2.5 : 2.0;
+            std::shared_ptr<SqfMtl4TimingBox> vbox1;
+            ver_ok     = sqf_mtl4_commit_and_wait(eng, spin_cap, pre_sleep, eng->vcap_enabled ? &vbox1 : nullptr);
+            ver_gpu_ms = sqf_ticks_ms(mach_absolute_time() - ver_t0);
+            if (eng->vcap_enabled && vbox1) {
+                eng->mtl4_prev_ver_box0   = eng->mtl4_cb0_box;
+                eng->mtl4_prev_ver_box1   = vbox1;
+                eng->mtl4_prev_ver_M      = M_total;
+                eng->mtl4_prev_ver_pos    = rep_pos;
+                eng->mtl4_prev_ver_batch  = true;
+                eng->mtl4_prev_ver_k0_ema = false;
+                sqf_mtl4_flush_timings(eng);
+            }
+        } else {
+            const uint64_t ver_fence = (M_total <= 32U) ? sqf_encode_spin_fence(cb_ver, enc_ver, eng) : 0ULL;
+            if (ver_fence == 0ULL) [enc_ver endEncoding];
+            [cb_ver commit];
+
+            if (ver_fence != 0ULL) {
+                const double est_ms =
+                    (batch_planner && M_total <= STRATA_DFLASH2_VCAP_MAX_ROWS && eng->vcap_batch_bank.seen[batch_bkt][M_total])
+                        ? batch_planner->verify_ms[M_total] : 0.0;
+                const double pre_sleep = (est_ms > 2.0) ? (est_ms - 1.5) : 0.0;
+                const double spin_cap  = (est_ms > 0.0) ? 2.5 : 0.0;
+                ver_ok     = sqf_wait_spin_fence(eng, cb_ver, ver_fence, spin_cap, pre_sleep, cb_ver, false);
+                if ([cb_ver status] == MTLCommandBufferStatusCompleted) {
+                    ver_gpu_ms      = ([cb_ver GPUEndTime] - [cb_ver GPUStartTime]) * 1000.0;
+                    ver_observed_hw = true;
+                } else {
+                    ver_gpu_ms = sqf_ticks_ms(mach_absolute_time() - ver_t0);
+                    if (eng->vcap_enabled) {
+                        eng->prev_batch_ver_cb      = cb_ver;
+                        eng->prev_batch_ver_M       = M_total;
+                        eng->prev_batch_ver_seq_pos = rep_pos;
+                    }
+                }
+            } else {
+                [cb_ver waitUntilCompleted];
+                ver_ok          = ([cb_ver status] != MTLCommandBufferStatusError);
+                ver_gpu_ms      = ([cb_ver GPUEndTime] - [cb_ver GPUStartTime]) * 1000.0;
+                ver_observed_hw = true;
+            }
+        }
+        if (!ver_ok || (!m4_bver_active && [cb_ver status] == MTLCommandBufferStatusError) || (eng->mflashkv_enabled && sqf_take_paged_error(eng))) {
+            NSError* err = [cb_ver error];
+            std::fprintf(stderr, "[strata_qwen_flash_gpu] spec_decode_batch GPU/MFlashKV error (B=%u, M=%u): %s\n",
+                         B, M_total, err ? [[err localizedDescription] UTF8String] : "paged recall/evict error");
+            return -5;
+        }
+        if (eng->vcap_enabled && ver_observed_hw && ver_gpu_ms > 0.2) {
+            strata_dflash2_vcap_bank_observe_verify(&eng->vcap_batch_bank, rep_pos, M_total, ver_gpu_ms);
+        }
+
+        // 4. Exact Per-Stream Verification (Greedy / Exact BV `0.00000 KL`) + `max_emit` / `stop_on_eos` Clamping
+        const uint32_t* ver_toks   = reinterpret_cast<const uint32_t*>([eng->b_batch_next_tokens contents]);
+        const uint32_t* ver_laws   = reinterpret_cast<const uint32_t*>([eng->b_bv_laws contents]);
+        uint32_t eff_acc_s[kMaxSwarmSpecBatch]      = {};
+        uint32_t prev_seq_pos_s[kMaxSwarmSpecBatch] = {};
+        uint32_t prev_mtp_pos_s[kMaxSwarmSpecBatch] = {};
+        bool     any_rollback = false;
+        uint32_t total_sync_toks = 0U;
+        uint32_t all_emitted_buf[kMaxSwarmSpecRows + kMaxSwarmSpecBatch] = {};
+        uint32_t n_all_emitted = 0U;
+
+        for (uint32_t s = 0U; s < B; ++s) {
+            StrataQwenFlashSpecBatchItem& it = items[s];
+            StrataQwenFlashContextSlot*   sl = it.slot;
+            const uint32_t rs = row_start[s];
+            const uint32_t ks = k_plan[s];
+            prev_seq_pos_s[s] = sl->seq_pos;
+            prev_mtp_pos_s[s] = sl->mtp_seq_pos;
+
+            uint32_t raw_emitted[kMaxK + 1U] = {};
+            uint32_t accepted = 0U;
+            uint32_t bonus    = ver_toks[rs];
+            if (ks > 0U) {
+                if (use_bv_s[s] && it.sampling) {
+                    StrataDFlash2BvLaw target_laws_s[kMaxK + 1U] = {};
+                    for (uint32_t j = 0U; j <= ks; ++j) {
+                        const uint32_t* rw = ver_laws + static_cast<size_t>(rs + j) * STRATA_DFLASH2_BV_LAW_WORDS;
+                        if (bv_full_s[s]) strata_dflash2_bv_decode_full_law(rw, &target_laws_s[j]);
+                        else              strata_dflash2_bv_decode_sparse_law(rw, &target_laws_s[j]);
+                    }
+                    StrataDFlash2BvResult bv_res{};
+                    if (strata_dflash2_bv_verify(
+                            target_laws_s, &draft_bv_laws[snap_off[s]],
+                            draft_tokens[s], ks, it.sampling->rng_seed, bv_ver_nonce_s[s], &bv_res) == 0 &&
+                        bv_res.num_emitted >= 1U) {
+                        accepted = bv_res.num_accepted;
+                        for (uint32_t j = 0U; j < bv_res.num_emitted; ++j) raw_emitted[j] = bv_res.emitted[j];
+                        bonus = raw_emitted[accepted];
+                    } else {
+                        accepted = 0U;
+                        bonus    = ver_toks[rs];
+                        raw_emitted[0] = bonus;
+                    }
+                } else {
+                    for (uint32_t j = 0U; j < ks; ++j) {
+                        if (ver_toks[rs + j] == draft_tokens[s][j]) {
+                            raw_emitted[accepted++] = draft_tokens[s][j];
+                        } else {
+                            break;
+                        }
+                    }
+                    bonus = ver_toks[rs + accepted];
+                    raw_emitted[accepted] = bonus;
+                }
+            } else {
+                raw_emitted[0] = bonus;
+            }
+            uint32_t eff_emit = 1U + accepted;
+
+            if (it.max_emit_tokens > 0U && eff_emit > it.max_emit_tokens) {
+                eff_emit = it.max_emit_tokens;
+            }
+            if (it.stop_on_eos) {
+                for (uint32_t j = 0U; j < eff_emit; ++j) {
+                    if (strata_qwen_flash_is_eos_token(&eng->cfg, raw_emitted[j])) {
+                        eff_emit = j + 1U;
+                        break;
+                    }
+                }
+            }
+            const uint32_t eff_acc = (eff_emit > 0U) ? (eff_emit - 1U) : 0U;
+            eff_acc_s[s] = eff_acc;
+            if (eff_acc < ks) any_rollback = true;
+            if (eff_acc >= 1U) total_sync_toks += eff_acc;
+
+            for (uint32_t j = 0U; j < eff_emit; ++j) {
+                it.emitted_tokens[j] = raw_emitted[j];
+                all_emitted_buf[n_all_emitted++] = raw_emitted[j];
+            }
+            it.num_emitted  = eff_emit;
+            it.num_accepted = eff_acc;
+            it.num_drafted  = ks;
+
+            // Advance slot metadata & deterministic PLE history for `[token_id, draft_0..draft_{eff_acc-1}]`
+            sl->seq_pos    += eff_emit;
+            sl->mtp_seq_pos = (!use_df2_batch && sl->mtp_synced) ? (prev_mtp_pos_s[s] + eff_emit) : (sl->seq_pos - 1U);
+            if (eff_acc < ks && sl->mflashkv && sl->mf_slot) {
+                strata_mflashkv_slot_rewind(sl->mf_slot, sl->seq_pos);
+            }
+            const uint32_t comp_rat_sb = std::max<uint32_t>(1U, eng->cfg.indexer_compress_ratio);
+            sqf_prune_tail_blk(sl->tail_blk_idx, sl->seq_pos, comp_rat_sb);
+            sqf_prune_tail_blk(sl->mtp_tail_blk_idx, sl->mtp_seq_pos, comp_rat_sb);
+            sl->mtp_synced  = !use_df2_batch;
+            if (use_df2_batch && sl->b_df2_kv_ring) {
+                sqf_df2_slot_mark_ingested(sl, prev_seq_pos_s[s], eff_emit, eng->dflash2_sidecar.hdr.cfg.sliding_window);
+            }
+            if (eng->cfg.has_ple) {
+                uint32_t p2 = prev_before[s][0];
+                uint32_t p1 = prev_before[s][1];
+                for (uint32_t j = 0U; j <= eff_acc; ++j) {
+                    p2 = p1;
+                    p1 = tok_host[rs + j];
+                }
+                sl->ple_prev_tokens[0] = p2;
+                sl->ple_prev_tokens[1] = p1;
+                if (sl->b_ple_prev) {
+                    uint32_t* pp = reinterpret_cast<uint32_t*>([sl->b_ple_prev contents]);
+                    pp[0] = p2;
+                    pp[1] = p1;
+                }
+            }
+            sqf_ngram_append(sl, tok_host + rs, eff_emit);
+            sqf_slot_penalties_record(eng, sl, it.emitted_tokens, eff_emit);
+
+            if (eng->vcap_enabled && !used_ng_s[s] && ks > 0U) {
+                const bool has_h = use_df2_batch && (hold_idx_of[s] != 0xFFFFFFFFU);
+                const bool has_extra = has_h && is_greedy_s[s] && (accepted == ks) &&
+                                       (df2_walks[hold_idx_of[s]].num_drafts > ks);
+                const bool extra_hit = has_extra && (bonus == df2_walks[hold_idx_of[s]].draft_ids[ks]);
+                strata_dflash2_accept_observe_round(
+                    &eng->vcap_batch_bank.accept, &sl->vcap_accept,
+                    ks, accepted, has_extra, extra_hit, is_greedy_s[s]);
+                if (batch_planner) {
+                    const float* ch_src = has_h ? df2_walks[hold_idx_of[s]].chances : &vcap_chances_flat[s * kMaxK];
+                    strata_dflash2_vcap_observe_round(batch_planner, !is_greedy_s[s], ch_src, ks, accepted);
+                }
+            }
+            eng->counters.spec_verify_steps   += 1ULL;
+            eng->counters.mtp_drafted_tokens  += static_cast<uint64_t>(ks);
+            eng->counters.mtp_accepted_tokens += static_cast<uint64_t>(eff_acc);
+            eng->counters.decode_steps        += static_cast<uint64_t>(eff_emit);
+        }
+        eng->counters.physical_dram_bytes_read += eng->hdr0.active_bytes_per_tok;
+
+        // 5. Async `cb_fix`: hardware blit rollback of rejected DeltaNet/PLE tails + `b_mtp_hc_prev` + MTP KV sync!
+        //    Drain any still-tracked prior `pending_fix_cb` (already completed on GPU before `cb_ver`!) before overwriting shared meta.
+        if (eng->pending_fix_cb) {
+            if (!sqf_drain_pending_fix(eng)) return -4;
+        }
+        {
+            const size_t   hc_row_bytes    = static_cast<size_t>(hc_dim) * sizeof(float);
+            const uint32_t num_lin         = eng->cfg.num_linear_layers;
+            const uint64_t ple_snap_stride = std::max<uint64_t>(4096ULL, eng->ple_state_bytes);
+
+            const bool do_mtp_sync = !use_df2_batch && eng->mtp_kv_sync_enabled && (total_sync_toks > 0U);
+            const bool do_df2_ing  = use_df2_batch;
+            const bool do_frspec   = (eng->frspec_shortlist_size == kFrSpecShortlistSize) && (n_all_emitted > 0U);
+
+            id<MTLComputeCommandEncoder> enc_bfix_m4 = (m4_bver_active && sqf_mtl4_can_use(eng))
+                ? sqf_mtl4_begin_slot(eng, 2U, /*drain_m3=*/false, false) : nil;
+            if (enc_bfix_m4 != nil) {
+                for (uint32_t s = 0U; s < B; ++s) {
+                    StrataQwenFlashContextSlot* sl = items[s].slot;
+                    const uint32_t eff_acc = eff_acc_s[s];
+                    if (!use_df2_batch) {
+                        sqf_encode_copy_buffer(enc_bfix_m4, eng->pso_copy_u32,
+                                               eng->b_hc, static_cast<NSUInteger>(row_start[s] + eff_acc) * hc_row_bytes,
+                                               sl->b_mtp_hc_prev, 0U, hc_row_bytes);
+                    }
+                    if (eff_acc < k_plan[s] && any_rollback) {
+                        const uint32_t snap_idx = snap_off[s] + eff_acc;
+                        for (uint32_t ls = 0U; ls < num_lin; ++ls) {
+                            const uint64_t src_slot = static_cast<uint64_t>(ls) * eng->batch_snaps_cap + snap_idx;
+                            sqf_encode_copy_buffer(enc_bfix_m4, eng->pso_copy_u32,
+                                                   eng->b_batch_conv_snaps, static_cast<NSUInteger>(src_slot * eng->conv_layer_stride),
+                                                   sl->b_conv_state, static_cast<NSUInteger>(static_cast<uint64_t>(ls) * eng->conv_layer_stride),
+                                                   static_cast<size_t>(eng->conv_layer_stride));
+                            sqf_encode_copy_buffer(enc_bfix_m4, eng->pso_copy_u32,
+                                                   eng->b_batch_rec_snaps, static_cast<NSUInteger>(src_slot * eng->rec_layer_stride),
+                                                   sl->b_rec_state, static_cast<NSUInteger>(static_cast<uint64_t>(ls) * eng->rec_layer_stride),
+                                                   static_cast<size_t>(eng->rec_layer_stride));
+                        }
+                        if (eng->cfg.has_ple && eng->ple_state_bytes > 0ULL) {
+                            sqf_encode_copy_buffer(enc_bfix_m4, eng->pso_copy_u32,
+                                                   eng->b_batch_ple_snaps, static_cast<NSUInteger>(static_cast<uint64_t>(snap_idx) * ple_snap_stride),
+                                                   sl->b_ple_conv_state, 0U, static_cast<size_t>(eng->ple_state_bytes));
+                        }
+                    }
+                }
+                if (do_df2_ing) {
+                    SqfDf2IngestMetaHost imeta[kMaxSwarmSpecRows + kMaxSwarmSpecBatch]{};
+                    std::vector<id<MTLResource>> rres;
+                    rres.reserve(B);
+                    uint32_t n_ing = 0U;
+                    for (uint32_t s = 0U; s < B; ++s) {
+                        StrataQwenFlashContextSlot* sl = items[s].slot;
+                        if (!sl->b_df2_kv_ring) continue;
+                        rres.push_back(sl->b_df2_kv_ring);
+                        const uint64_t raddr = [sl->b_df2_kv_ring gpuAddress];
+                        const uint32_t n_com = 1U + eff_acc_s[s];
+                        for (uint32_t j = 0U; j < n_com; ++j) {
+                            imeta[n_ing++] = SqfDf2IngestMetaHost{raddr, row_start[s] + j, prev_seq_pos_s[s] + j, 0U, 0U};
+                        }
+                    }
+                    if (n_ing > 0U) {
+                        sqf_encode_dflash2_ctx_ingest_batched(enc_bfix_m4, eng, eng->b_df2_taps_chunk, imeta, n_ing, rres);
+                    }
+                }
+                if (do_mtp_sync) {
+                    SqfRaggedBatchPlan plan_sync{};
+                    plan_sync.is_prefill  = false;
+                    plan_sync.force_gemv  = true;
+                    plan_sync.save_snaps  = false;
+                    plan_sync.tok_ids_buf = eng->b_mtp_token_ids;
+                    plan_sync.tok_ids_off = 0U;
+                    plan_sync.descs_off   = 2048U * sizeof(SqfRaggedTokenDesc);
+
+                    auto* sync_toks  = reinterpret_cast<uint32_t*>([eng->b_mtp_token_ids contents]);
+                    auto* sync_descs = desc_host + 2048U;
+                    uint32_t n_sync_s = 0U;
+                    uint32_t cur_r    = 0U;
+                    for (uint32_t s = 0U; s < B; ++s) {
+                        const uint32_t ea = eff_acc_s[s];
+                        if (ea == 0U) continue;
+                        plan_sync.slots[n_sync_s]       = items[s].slot;
+                        plan_sync.row_start[n_sync_s]   = cur_r;
+                        plan_sync.row_count[n_sync_s]   = ea;
+                        plan_sync.pos_start[n_sync_s]   = prev_mtp_pos_s[s] + 1U;
+                        plan_sync.q_pad_start[n_sync_s] = cur_r;
+                        if (prev_mtp_pos_s[s] + ea > plan_sync.max_q_pos) {
+                            plan_sync.max_q_pos = prev_mtp_pos_s[s] + ea;
+                        }
+                        for (uint32_t j = 0U; j < ea; ++j) {
+                            sync_toks[cur_r + j] = draft_tokens[s][j];
+                            SqfRaggedTokenDesc& d = sync_descs[cur_r + j];
+                            d.slot_idx   = n_sync_s;
+                            d.seq_pos    = prev_mtp_pos_s[s] + 1U + j;
+                            d.local_t    = j;
+                            d.tok_start  = cur_r;
+                            d.tok_len    = ea;
+                            d.parent_row = 0xFFFFFFFFU;
+                        }
+                        sqf_encode_copy_buffer(
+                            enc_bfix_m4, eng->pso_copy_u32,
+                            eng->b_hc, static_cast<NSUInteger>(row_start[s]) * hc_row_bytes,
+                            eng->b_hc_norm_f32, static_cast<NSUInteger>(cur_r) * hc_row_bytes,
+                            static_cast<size_t>(ea) * hc_row_bytes);
+                        cur_r += ea;
+                        ++n_sync_s;
+                    }
+                    plan_sync.num_streams = n_sync_s;
+                    plan_sync.M_total     = cur_r;
+                    plan_sync.M_padded    = cur_r;
+                    plan_sync.M_q_pad     = cur_r;
+
+                    id<MTLCommandBuffer> nil_cb = nil;
+                    sqf_encode_mtp_pass_ragged(
+                        enc_bfix_m4, nil_cb, eng,
+                        eng->b_hc_norm_f32, 0U,
+                        eng->b_mtp_token_ids, 0U,
+                        eng->cfg.num_full_attn_layers,
+                        plan_sync, /*run_head=*/false, /*use_shortlist=*/false, nil, 0U);
+                }
+                if (do_frspec) {
+                    sqf_frspec_stage_and_encode_patches(enc_bfix_m4, eng, all_emitted_buf, n_all_emitted, /*record_misses=*/true);
+                }
+                eng->mtl4_pending_fix_seq = sqf_mtl4_commit_async(eng);
+            } else {
+                id<MTLCommandBuffer>      cb_fix = [eng->queue commandBuffer];
+                id<MTLBlitCommandEncoder> bl_fix = [cb_fix blitCommandEncoder];
+
+                for (uint32_t s = 0U; s < B; ++s) {
+                    StrataQwenFlashContextSlot* sl = items[s].slot;
+                    const uint32_t eff_acc = eff_acc_s[s];
+                    // Save true pre-mixer `b_hc[row_start[s] + eff_acc]` -> `slot->b_mtp_hc_prev` (Native MTP only)
+                    if (!use_df2_batch) {
+                        [bl_fix copyFromBuffer:eng->b_hc
+                                  sourceOffset:static_cast<NSUInteger>(row_start[s] + eff_acc) * hc_row_bytes
+                                      toBuffer:sl->b_mtp_hc_prev
+                             destinationOffset:0U
+                                          size:hc_row_bytes];
+                    }
+
+                    if (eff_acc < k_plan[s] && any_rollback) {
+                        const uint32_t snap_idx = snap_off[s] + eff_acc;
+                        for (uint32_t ls = 0U; ls < num_lin; ++ls) {
+                            const uint64_t src_slot = static_cast<uint64_t>(ls) * eng->batch_snaps_cap + snap_idx;
+                            [bl_fix copyFromBuffer:eng->b_batch_conv_snaps
+                                      sourceOffset:static_cast<NSUInteger>(src_slot * eng->conv_layer_stride)
+                                          toBuffer:sl->b_conv_state
+                                 destinationOffset:static_cast<NSUInteger>(static_cast<uint64_t>(ls) * eng->conv_layer_stride)
+                                              size:static_cast<NSUInteger>(eng->conv_layer_stride)];
+                            [bl_fix copyFromBuffer:eng->b_batch_rec_snaps
+                                      sourceOffset:static_cast<NSUInteger>(src_slot * eng->rec_layer_stride)
+                                          toBuffer:sl->b_rec_state
+                                 destinationOffset:static_cast<NSUInteger>(static_cast<uint64_t>(ls) * eng->rec_layer_stride)
+                                              size:static_cast<NSUInteger>(eng->rec_layer_stride)];
+                        }
+                        if (eng->cfg.has_ple && eng->ple_state_bytes > 0ULL) {
+                            [bl_fix copyFromBuffer:eng->b_batch_ple_snaps
+                                      sourceOffset:static_cast<NSUInteger>(static_cast<uint64_t>(snap_idx) * ple_snap_stride)
+                                          toBuffer:sl->b_ple_conv_state
+                                 destinationOffset:0U
+                                              size:static_cast<NSUInteger>(eng->ple_state_bytes)];
+                        }
+                    }
+                }
+                [bl_fix endEncoding];
+
+                if (do_mtp_sync || do_df2_ing || do_frspec) {
+                    id<MTLComputeCommandEncoder> enc_fix = [cb_fix computeCommandEncoder];
+                    if (do_df2_ing) {
+                        SqfDf2IngestMetaHost imeta[kMaxSwarmSpecRows + kMaxSwarmSpecBatch]{};
+                        std::vector<id<MTLResource>> rres;
+                        rres.reserve(B);
+                        uint32_t n_ing = 0U;
+                        for (uint32_t s = 0U; s < B; ++s) {
+                            StrataQwenFlashContextSlot* sl = items[s].slot;
+                            if (!sl->b_df2_kv_ring) continue;
+                            rres.push_back(sl->b_df2_kv_ring);
+                            const uint64_t raddr = [sl->b_df2_kv_ring gpuAddress];
+                            const uint32_t n_com = 1U + eff_acc_s[s];
+                            for (uint32_t j = 0U; j < n_com; ++j) {
+                                imeta[n_ing++] = SqfDf2IngestMetaHost{raddr, row_start[s] + j, prev_seq_pos_s[s] + j, 0U, 0U};
+                            }
+                        }
+                        if (n_ing > 0U) {
+                            sqf_encode_dflash2_ctx_ingest_batched(enc_fix, eng, eng->b_df2_taps_chunk, imeta, n_ing, rres);
+                        }
+                    }
+                    if (do_mtp_sync) {
+                        SqfRaggedBatchPlan plan_sync{};
+                        plan_sync.is_prefill  = false;
+                        plan_sync.force_gemv  = true;
+                        plan_sync.save_snaps  = false;
+                        plan_sync.tok_ids_buf = eng->b_mtp_token_ids;
+                        plan_sync.tok_ids_off = 0U;
+                        // Use disjoint tail of `b_ragged_descs` (`>= 2048`) so `cb_ver` never aliases
+                        plan_sync.descs_off   = 2048U * sizeof(SqfRaggedTokenDesc);
+
+                        auto* sync_toks  = reinterpret_cast<uint32_t*>([eng->b_mtp_token_ids contents]);
+                        auto* sync_descs = desc_host + 2048U;
+                        uint32_t n_sync_s = 0U;
+                        uint32_t cur_r    = 0U;
+                        for (uint32_t s = 0U; s < B; ++s) {
+                            const uint32_t ea = eff_acc_s[s];
+                            if (ea == 0U) continue;
+                            plan_sync.slots[n_sync_s]       = items[s].slot;
+                            plan_sync.row_start[n_sync_s]   = cur_r;
+                            plan_sync.row_count[n_sync_s]   = ea;
+                            plan_sync.pos_start[n_sync_s]   = prev_mtp_pos_s[s] + 1U;
+                            plan_sync.q_pad_start[n_sync_s] = cur_r;
+                            if (prev_mtp_pos_s[s] + ea > plan_sync.max_q_pos) {
+                                plan_sync.max_q_pos = prev_mtp_pos_s[s] + ea;
+                            }
+                            for (uint32_t j = 0U; j < ea; ++j) {
+                                sync_toks[cur_r + j] = draft_tokens[s][j];
+                                SqfRaggedTokenDesc& d = sync_descs[cur_r + j];
+                                d.slot_idx   = n_sync_s;
+                                d.seq_pos    = prev_mtp_pos_s[s] + 1U + j;
+                                d.local_t    = j;
+                                d.tok_start  = cur_r;
+                                d.tok_len    = ea;
+                                d.parent_row = 0xFFFFFFFFU;
+                            }
+                            sqf_encode_copy_buffer(
+                                enc_fix, eng->pso_copy_u32,
+                                eng->b_hc, static_cast<NSUInteger>(row_start[s]) * hc_row_bytes,
+                                eng->b_hc_norm_f32, static_cast<NSUInteger>(cur_r) * hc_row_bytes,
+                                static_cast<size_t>(ea) * hc_row_bytes);
+                            cur_r += ea;
+                            ++n_sync_s;
+                        }
+                        plan_sync.num_streams = n_sync_s;
+                        plan_sync.M_total     = cur_r;
+                        plan_sync.M_padded    = cur_r;
+                        plan_sync.M_q_pad     = cur_r;
+
+                        sqf_encode_mtp_pass_ragged(
+                            enc_fix, cb_fix, eng,
+                            eng->b_hc_norm_f32, 0U,
+                            eng->b_mtp_token_ids, 0U,
+                            eng->cfg.num_full_attn_layers,
+                            plan_sync, /*run_head=*/false, /*use_shortlist=*/false, nil, 0U);
+                    }
+                    if (do_frspec) {
+                        sqf_frspec_stage_and_encode_patches(enc_fix, eng, all_emitted_buf, n_all_emitted, /*record_misses=*/true);
+                    }
+                    [enc_fix endEncoding];
+                }
+
+                [cb_fix commit];
+                eng->pending_fix_cb = cb_fix;
+            }
+        }
+
+        if (prev_bound) sqf_resync_engine_from_bound_slot(eng);
+        return 0;
+    }
+}
+
+/* ============================================================================
+ * 8. Apple Silicon MFlashKV Public C ABI (Global Pool Telemetry & Cold-Session SSD Vault)
+ * ============================================================================ */
+
+bool strata_qwen_flash_gpu_has_mflashkv(const StrataQwenFlashGpuEngine* eng) {
+    return eng && eng->mflashkv_enabled && (eng->mflashkv_pool != nullptr);
+}
+
+void strata_qwen_flash_gpu_mflashkv_stats(
+    const StrataQwenFlashGpuEngine* eng,
+    StrataMFlashKvStats*            pool_stats_out,
+    StrataMFlashVaultStats*         vault_stats_out
+) {
+    if (pool_stats_out) {
+        std::memset(pool_stats_out, 0, sizeof(*pool_stats_out));
+        if (eng && eng->mflashkv_pool) {
+            strata_mflashkv_pool_get_stats(eng->mflashkv_pool, pool_stats_out);
+        }
+    }
+    if (vault_stats_out) {
+        std::memset(vault_stats_out, 0, sizeof(*vault_stats_out));
+        if (eng && eng->mflashkv_vault) {
+            strata_mflashkv_vault_get_stats(eng->mflashkv_vault, vault_stats_out);
+        }
+    }
+}
+
+bool strata_qwen_flash_slot_is_mflashkv(const StrataQwenFlashContextSlot* slot) {
+    return slot && slot->mflashkv && (slot->mf_slot != nullptr);
+}
+
+void strata_qwen_flash_slot_set_mflashkv_active(StrataQwenFlashContextSlot* slot, bool active) {
+    if (!slot || !slot->mflashkv || !slot->mf_slot) return;
+    const uint32_t sp = strata_qwen_flash_slot_seq_pos(slot);
+    const uint32_t nb = (sp > 0U) ? ((sp - 1U) / STRATA_MFLASHKV_BLOCK_TOKENS) : 0U;
+    strata_mflashkv_slot_set_active(slot->mf_slot, active, nb);
+}
+
+int strata_qwen_flash_slot_save_cold_session(
+    StrataQwenFlashGpuEngine*   eng,
+    StrataQwenFlashContextSlot* slot,
+    uint64_t                    model_fingerprint,
+    bool                        is_alt_wo,
+    const uint64_t*             prefix_keys,
+    uint32_t                    num_keys,
+    uint64_t*                   bytes_written_out
+) {
+    if (!eng || !eng->mflashkv_enabled || !eng->mflashkv_vault || !prefix_keys || num_keys == 0U) return -1;
+    StrataQwenFlashContextSlot* sl = slot ? slot : eng->bound_slot;
+    if (!sl || sl->eng != eng || !sl->mflashkv || !sl->mf_slot) return -1;
+    @autoreleasepool {
+        if (!sqf_drain_pending_fix(eng)) return -2;
+        if (eng->bound_slot == sl) sqf_sync_bound_slot_state(eng);
+        sqf_paged_join_probe(sl);
+        if (sl->seq_pos == 0U) return -1;
+
+        const uint32_t full_slots = std::max<uint32_t>(1U, eng->cfg.num_full_attn_layers + (eng->cfg.has_mtp ? 1U : 0U));
+        const uint32_t n_kv       = std::max<uint32_t>(1U, eng->cfg.num_key_value_heads);
+        const uint32_t head_dim   = std::max<uint32_t>(64U, eng->cfg.head_dim);
+        const uint32_t idx_hd     = std::max<uint32_t>(64U, eng->cfg.indexer_head_dim);
+        const uint32_t comp_blks  = sl->seq_pos / STRATA_MFLASHKV_BLOCK_TOKENS;
+
+        const size_t conv_b   = [sl->b_conv_state length];
+        const size_t rec_b    = [sl->b_rec_state length];
+        const size_t ple_b    = [sl->b_ple_conv_state length];
+        const size_t mtp_b    = [sl->b_mtp_hc_prev length];
+        const size_t df2_b    = (sl->b_df2_kv_ring && sl->df2_end_pos > 0U) ? [sl->b_df2_kv_ring length] : 0U;
+        const size_t raw_b    = [sl->b_idx_raw_k length];
+        const size_t total_bl = conv_b + rec_b + ple_b + mtp_b + df2_b + raw_b;
+
+        id<MTLBuffer> stage = sqf_alloc_shared_prefaulted(eng->device, std::max<size_t>(4096U, total_bl));
+        if (!stage) return -3;
+
+        /* Blit all GPU-private recurrent & DFlash2 ring states into one shared staging buffer in 1 CB! */
+        {
+            id<MTLCommandBuffer>      cb = [eng->queue commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            size_t off = 0U;
+            if (conv_b > 0U) { [bl copyFromBuffer:sl->b_conv_state sourceOffset:0 toBuffer:stage destinationOffset:off size:conv_b]; off += conv_b; }
+            if (rec_b  > 0U) { [bl copyFromBuffer:sl->b_rec_state  sourceOffset:0 toBuffer:stage destinationOffset:off size:rec_b];  off += rec_b;  }
+            if (ple_b  > 0U) { [bl copyFromBuffer:sl->b_ple_conv_state sourceOffset:0 toBuffer:stage destinationOffset:off size:ple_b]; off += ple_b; }
+            if (mtp_b  > 0U) { [bl copyFromBuffer:sl->b_mtp_hc_prev sourceOffset:0 toBuffer:stage destinationOffset:off size:mtp_b]; off += mtp_b; }
+            if (df2_b  > 0U) { [bl copyFromBuffer:sl->b_df2_kv_ring sourceOffset:0 toBuffer:stage destinationOffset:off size:df2_b]; off += df2_b; }
+            if (raw_b  > 0U) { [bl copyFromBuffer:sl->b_idx_raw_k  sourceOffset:0 toBuffer:stage destinationOffset:off size:raw_b];  off += raw_b;  }
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] == MTLCommandBufferStatusError) return -4;
+        }
+
+        /* Pack only active `[0 .. comp_blks - 1]` Q8_0 Indexer block_k & scales directly from Shared UMA (0 blits!) */
+        const size_t idx_k_row_b  = static_cast<size_t>(comp_blks) * idx_hd;
+        const size_t idx_sc_row_b = static_cast<size_t>(comp_blks) * sizeof(uint16_t);
+        std::vector<uint8_t> idx_k_pack(static_cast<size_t>(full_slots) * idx_k_row_b);
+        std::vector<uint8_t> idx_sc_pack(static_cast<size_t>(full_slots) * idx_sc_row_b);
+        if (comp_blks > 0U) {
+            const auto* bk_src = static_cast<const uint8_t*>([sl->b_idx_block_k contents]);
+            const auto* bs_src = static_cast<const uint8_t*>([sl->b_idx_block_k_scales contents]);
+            for (uint32_t ls = 0U; ls < full_slots; ++ls) {
+                std::memcpy(idx_k_pack.data() + static_cast<size_t>(ls) * idx_k_row_b,
+                            bk_src + static_cast<size_t>(ls) * eng->idx_blk_layer_stride, idx_k_row_b);
+                std::memcpy(idx_sc_pack.data() + static_cast<size_t>(ls) * idx_sc_row_b,
+                            bs_src + static_cast<size_t>(ls) * eng->idx_blk_scale_layer_stride, idx_sc_row_b);
+            }
+        }
+
+        const auto* sp = static_cast<const uint8_t*>([stage contents]);
+        StrataMFlashSessionBlob blobs{};
+        size_t off = 0U;
+        blobs.conv_data       = sp + off; blobs.conv_bytes       = conv_b; off += conv_b;
+        blobs.rec_data        = sp + off; blobs.rec_bytes        = rec_b;  off += rec_b;
+        blobs.ple_data        = sp + off; blobs.ple_bytes        = ple_b;  off += ple_b;
+        blobs.mtp_hc_data     = sp + off; blobs.mtp_hc_bytes     = mtp_b;  off += mtp_b;
+        blobs.df2_ring_data   = (df2_b > 0U) ? (sp + off) : nullptr; blobs.df2_ring_bytes = df2_b; off += df2_b;
+        blobs.idx_raw_k_data  = sp + off; blobs.idx_raw_k_bytes  = raw_b;  off += raw_b;
+        blobs.idx_blk_k_data  = idx_k_pack.empty()  ? nullptr : idx_k_pack.data();
+        blobs.idx_blk_k_bytes = idx_k_pack.size();
+        blobs.idx_blk_sc_data = idx_sc_pack.empty() ? nullptr : idx_sc_pack.data();
+        blobs.idx_blk_sc_bytes = idx_sc_pack.size();
+
+        StrataMFlashSessionMeta meta{};
+        meta.model_fingerprint = model_fingerprint;
+        meta.is_alt_wo         = is_alt_wo ? 1U : 0U;
+        meta.seq_pos           = sl->seq_pos;
+        meta.mtp_seq_pos       = sl->mtp_seq_pos;
+        meta.rope_delta        = sl->rope_delta;
+        meta.tail_blk_idx      = sl->tail_blk_idx;
+        meta.mtp_tail_blk_idx  = sl->mtp_tail_blk_idx;
+        for (int k = 0; k < 3; ++k) {
+            meta.tail_blk_pos3d[k]     = sl->tail_blk_pos3d[k];
+            meta.mtp_tail_blk_pos3d[k] = sl->mtp_tail_blk_pos3d[k];
+        }
+        meta.ple_prev_tokens[0] = sl->ple_prev_tokens[0];
+        meta.ple_prev_tokens[1] = sl->ple_prev_tokens[1];
+        meta.sample_step        = sl->sample_step;
+        meta.df2_from_pos       = sl->df2_from_pos;
+        meta.df2_end_pos        = sl->df2_end_pos;
+        meta.full_slots         = full_slots;
+        meta.n_kv               = n_kv;
+        meta.head_dim           = head_dim;
+        meta.idx_hd             = idx_hd;
+        meta.raw_k_ring_len     = eng->raw_k_ring_len;
+        meta.kv_dtype           = sl->kv_dtype;
+
+        return strata_mflashkv_vault_save_session(
+            eng->mflashkv_vault, sl->mf_slot, prefix_keys, num_keys, &meta, &blobs, bytes_written_out);
+    }
+}
+
+uint32_t strata_qwen_flash_vault_find_prefix(
+    const StrataQwenFlashGpuEngine* eng,
+    uint64_t                        model_fingerprint,
+    bool                            is_alt_wo,
+    const uint64_t*                 query_keys,
+    uint32_t                        query_len,
+    uint64_t*                       session_id_out
+) {
+    if (!eng || !eng->mflashkv_enabled || !eng->mflashkv_vault) return 0U;
+    return strata_mflashkv_vault_find_prefix(
+        eng->mflashkv_vault, model_fingerprint, is_alt_wo ? 1U : 0U, query_keys, query_len, session_id_out);
+}
+
+int strata_qwen_flash_slot_resume_cold_session(
+    StrataQwenFlashGpuEngine*   eng,
+    StrataQwenFlashContextSlot* slot,
+    uint64_t                    session_id,
+    uint32_t*                   seq_pos_out,
+    uint64_t*                   prefix_keys_buf,
+    uint32_t                    max_keys,
+    uint32_t*                   num_keys_out
+) {
+    if (!eng || !eng->mflashkv_enabled || !eng->mflashkv_vault) return -1;
+    StrataQwenFlashContextSlot* sl = slot ? slot : eng->bound_slot;
+    if (!sl || sl->eng != eng || !sl->mflashkv || !sl->mf_slot) return -1;
+    @autoreleasepool {
+        if (!sqf_drain_pending_fix(eng)) return -2;
+        sqf_paged_join_probe(sl);
+        if (eng->dflash2_enabled) (void)sqf_ensure_slot_df2_ring(eng, sl);
+
+        const uint32_t full_slots = std::max<uint32_t>(1U, eng->cfg.num_full_attn_layers + (eng->cfg.has_mtp ? 1U : 0U));
+        const uint32_t n_kv       = std::max<uint32_t>(1U, eng->cfg.num_key_value_heads);
+        const uint32_t head_dim   = std::max<uint32_t>(64U, eng->cfg.head_dim);
+        const uint32_t idx_hd     = std::max<uint32_t>(64U, eng->cfg.indexer_head_dim);
+
+        const size_t conv_b   = [sl->b_conv_state length];
+        const size_t rec_b    = [sl->b_rec_state length];
+        const size_t ple_b    = [sl->b_ple_conv_state length];
+        const size_t mtp_b    = [sl->b_mtp_hc_prev length];
+        const size_t df2_b    = sl->b_df2_kv_ring ? [sl->b_df2_kv_ring length] : 0U;
+        const size_t raw_b    = [sl->b_idx_raw_k length];
+        const size_t total_bl = conv_b + rec_b + ple_b + mtp_b + df2_b + raw_b;
+
+        id<MTLBuffer> stage = sqf_alloc_shared_prefaulted(eng->device, std::max<size_t>(4096U, total_bl));
+        if (!stage) return -3;
+
+        auto* sp = static_cast<uint8_t*>([stage contents]);
+        StrataMFlashSessionBlobMut blobs{};
+        size_t off = 0U;
+        blobs.conv_data        = sp + off; blobs.conv_bytes       = conv_b; off += conv_b;
+        blobs.rec_data         = sp + off; blobs.rec_bytes        = rec_b;  off += rec_b;
+        blobs.ple_data         = sp + off; blobs.ple_bytes        = ple_b;  off += ple_b;
+        blobs.mtp_hc_data      = sp + off; blobs.mtp_hc_bytes     = mtp_b;  off += mtp_b;
+        blobs.df2_ring_data    = (df2_b > 0U) ? (sp + off) : nullptr; blobs.df2_ring_bytes = df2_b; off += df2_b;
+        blobs.idx_raw_k_data   = sp + off; blobs.idx_raw_k_bytes  = raw_b;  off += raw_b;
+        /* Read packed Indexer block_k & scales straight into Shared UMA, then unpack backwards in-place (0 extra RAM!) */
+        blobs.idx_blk_k_data   = [sl->b_idx_block_k contents];
+        blobs.idx_blk_k_bytes  = [sl->b_idx_block_k length];
+        blobs.idx_blk_sc_data  = [sl->b_idx_block_k_scales contents];
+        blobs.idx_blk_sc_bytes = [sl->b_idx_block_k_scales length];
+
+        StrataMFlashSessionMeta meta{};
+        const int rc = strata_mflashkv_vault_resume_lazy(
+            eng->mflashkv_vault, session_id, sl->mf_slot, &meta, &blobs,
+            num_keys_out, prefix_keys_buf, max_keys,
+            /*sink_blocks=*/16U, /*local_tail_blocks=*/64U);
+        if (rc != 0) return rc;
+
+        if (meta.full_slots != full_slots || meta.n_kv != n_kv || meta.head_dim != head_dim ||
+            meta.idx_hd != idx_hd || meta.seq_pos > eng->max_seq_len || meta.mtp_seq_pos > eng->max_seq_len ||
+            meta.raw_k_ring_len != eng->raw_k_ring_len) {
+            strata_mflashkv_slot_reset(sl->mf_slot);
+            return -10;
+        }
+
+        /* Unpack compact `[full_slots, comp_blks, ...]` -> strided `[full_slots, max_blocks_alloc, ...]` in-place! */
+        const uint32_t comp_blks = meta.seq_pos / STRATA_MFLASHKV_BLOCK_TOKENS;
+        if (comp_blks > 0U) {
+            const size_t idx_k_row_b  = static_cast<size_t>(comp_blks) * idx_hd;
+            const size_t idx_sc_row_b = static_cast<size_t>(comp_blks) * sizeof(uint16_t);
+            auto* bk_ptr = static_cast<uint8_t*>([sl->b_idx_block_k contents]);
+            auto* bs_ptr = static_cast<uint8_t*>([sl->b_idx_block_k_scales contents]);
+            for (uint32_t ls = full_slots; ls-- > 0U;) {
+                std::memmove(bk_ptr + static_cast<size_t>(ls) * eng->idx_blk_layer_stride,
+                             bk_ptr + static_cast<size_t>(ls) * idx_k_row_b, idx_k_row_b);
+                std::memmove(bs_ptr + static_cast<size_t>(ls) * eng->idx_blk_scale_layer_stride,
+                             bs_ptr + static_cast<size_t>(ls) * idx_sc_row_b, idx_sc_row_b);
+            }
+        }
+
+        /* Upload recurrent + DFlash2 ring states back to GPU-private buffers in ONE blit CB! */
+        {
+            id<MTLCommandBuffer>      cb = [eng->queue commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            size_t boff = 0U;
+            if (conv_b > 0U) { [bl copyFromBuffer:stage sourceOffset:boff toBuffer:sl->b_conv_state destinationOffset:0 size:conv_b]; boff += conv_b; }
+            if (rec_b  > 0U) { [bl copyFromBuffer:stage sourceOffset:boff toBuffer:sl->b_rec_state  destinationOffset:0 size:rec_b];  boff += rec_b;  }
+            if (ple_b  > 0U) { [bl copyFromBuffer:stage sourceOffset:boff toBuffer:sl->b_ple_conv_state destinationOffset:0 size:ple_b]; boff += ple_b; }
+            if (mtp_b  > 0U) { [bl copyFromBuffer:stage sourceOffset:boff toBuffer:sl->b_mtp_hc_prev destinationOffset:0 size:mtp_b]; boff += mtp_b; }
+            if (df2_b  > 0U) {
+                if (meta.df2_end_pos > 0U) {
+                    [bl copyFromBuffer:stage sourceOffset:boff toBuffer:sl->b_df2_kv_ring destinationOffset:0 size:df2_b];
+                }
+                boff += df2_b;
+            }
+            if (raw_b  > 0U) { [bl copyFromBuffer:stage sourceOffset:boff toBuffer:sl->b_idx_raw_k  destinationOffset:0 size:raw_b];  boff += raw_b;  }
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] == MTLCommandBufferStatusError) {
+                strata_mflashkv_slot_reset(sl->mf_slot);
+                return -11;
+            }
+        }
+
+        sl->seq_pos            = meta.seq_pos;
+        sl->mtp_seq_pos        = meta.mtp_seq_pos;
+        sl->rope_delta         = meta.rope_delta;
+        sl->tail_blk_idx       = meta.tail_blk_idx;
+        sl->mtp_tail_blk_idx   = meta.mtp_tail_blk_idx;
+        for (int k = 0; k < 3; ++k) {
+            sl->tail_blk_pos3d[k]     = meta.tail_blk_pos3d[k];
+            sl->mtp_tail_blk_pos3d[k] = meta.mtp_tail_blk_pos3d[k];
+        }
+        sl->ple_prev_tokens[0] = meta.ple_prev_tokens[0];
+        sl->ple_prev_tokens[1] = meta.ple_prev_tokens[1];
+        if (sl->b_ple_prev) {
+            uint32_t* pp = reinterpret_cast<uint32_t*>([sl->b_ple_prev contents]);
+            pp[0] = sl->ple_prev_tokens[0];
+            pp[1] = sl->ple_prev_tokens[1];
+        }
+        sl->sample_step  = meta.sample_step;
+        sl->df2_from_pos = (sl->b_df2_kv_ring && meta.df2_end_pos > 0U) ? meta.df2_from_pos : 0U;
+        sl->df2_end_pos  = (sl->b_df2_kv_ring && meta.df2_end_pos > 0U) ? meta.df2_end_pos  : 0U;
+        sl->mtp_synced   = (!eng->dflash2_enabled && eng->cfg.has_mtp && eng->hdr1.mtp.enabled &&
+                            meta.mtp_seq_pos + 1U == meta.seq_pos);
+        sl->x_valid      = false;
+        strata_dflash2_slot_accept_reset(&sl->vcap_accept);
+        sqf_slot_penalties_reset(eng, sl);
+        sqf_ngram_reset(sl);
+
+        if (eng->bound_slot == sl) {
+            sqf_resync_engine_from_bound_slot(eng);
+        }
+        if (seq_pos_out) *seq_pos_out = sl->seq_pos;
         return 0;
     }
 }

@@ -1666,6 +1666,542 @@ static void run_test_4_vcap_m5_max() {
     }
 }
 
+/* ============================================================================
+ * TEST 5: Qwen4 Causal DFlash2 Sidecar, CPU FP32 Oracle & Causal Truncation Proof
+ * ============================================================================ */
+
+static void run_test_5_qwen4_causal_dflash2() {
+    std::printf("\n=== TEST 5: Qwen4 Causal DFlash2 Sidecar & Causal Truncation (block=4 == block=8[:4]) ===\n");
+    char q4_path[512] = {};
+    if (strata_dflash2_resolve_qwen4_path(nullptr, q4_path, sizeof(q4_path)) != 1) {
+        std::printf("  [SKIP] Qwen4 DFlash2 sidecar `%s` not found in cache\n", STRATA_DFLASH2_QWEN4_FILENAME);
+        return;
+    }
+
+    StrataDFlash2Sidecar sc{};
+    const int rc = strata_dflash2_load_sidecar(q4_path, &sc);
+    CHECK(rc == 0, "strata_dflash2_load_sidecar(%s) failed rc=%d", q4_path, rc);
+    if (rc != 0) return;
+
+    const StrataDFlash2Config& c = sc.hdr.cfg;
+    CHECK(c.is_causal == 1U, "Qwen4 DFlash2 is_causal=%u != 1", c.is_causal);
+    CHECK(c.num_layers == 5U, "Qwen4 DFlash2 num_layers=%u != 5", c.num_layers);
+    CHECK(c.hidden_size == 2048U, "Qwen4 DFlash2 hidden_size=%u != 2048", c.hidden_size);
+    CHECK(c.intermediate_size == 6144U, "Qwen4 DFlash2 intermediate_size=%u != 6144", c.intermediate_size);
+    CHECK(c.num_attention_heads == 16U && c.num_key_value_heads == 2U && c.head_dim == 128U,
+          "Qwen4 DFlash2 GQA geometry mismatch (%u:%u x %u)", c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+    CHECK(c.num_taps == 5U, "Qwen4 DFlash2 num_taps=%u != 5", c.num_taps);
+    const uint32_t want_tids[5] = {19U, 23U, 27U, 31U, 35U};
+    for (uint32_t i = 0U; i < 5U; ++i) {
+        const uint32_t got = strata_dflash2_target_layer_id(&sc.hdr, i);
+        CHECK(got == want_tids[i], "Qwen4 target_layer_id[%u]=%u != %u", i, got, want_tids[i]);
+    }
+    CHECK(c.mask_token_id == 248077U, "Qwen4 mask_token_id=%u != 248077", c.mask_token_id);
+    CHECK(c.vocab_size_unpadded == 248320U, "Qwen4 vocab=%u != 248320", c.vocab_size_unpadded);
+    CHECK(std::fabs(c.final_logit_softcapping) < 1e-6f, "Qwen4 softcap=%.3f != 0", c.final_logit_softcapping);
+    CHECK(sc.hdr.kv_ring_bytes_per_stream == 10ULL * 1024ULL * 1024ULL,
+          "Qwen4 KV ring=%llu != 10 MiB", static_cast<unsigned long long>(sc.hdr.kv_ring_bytes_per_stream));
+
+    /* CPU FP32 Causal Truncation Proof (`block_len = 4` vs `block_len = 8[:4]`, with SWA-2048 wraparound!) */
+    const uint32_t n_ctx      = 6U;
+    const uint32_t pos0       = 2045U;
+    const uint32_t anchor_pos = pos0 + n_ctx;
+    const uint32_t anchor_id  = 42U;
+    const uint32_t H          = c.hidden_size;
+
+    std::vector<float> taps(static_cast<size_t>(n_ctx) * c.num_taps * H);
+    for (size_t i = 0; i < taps.size(); ++i) taps[i] = det_rand_f32(0x4444ULL, i, 0.30f);
+    std::vector<float> embeds(c.block_size * H);
+    for (size_t i = 0; i < embeds.size(); ++i) embeds[i] = det_rand_f32(0x5555ULL, i, 0.35f);
+
+    FixedTop16 fx{};
+    for (uint32_t t = 0U; t < STRATA_DFLASH2_MAX_DRAFT_K; ++t) {
+        for (uint32_t k = 0U; k < STRATA_DFLASH2_SELECTOR_TOP_K; ++k) {
+            fx.ids[t][k]   = 100U + t * 500U + k * 19U;
+            fx.unary[t][k] = 16.0f - static_cast<float>(k) * 0.9f + det_rand_f32(0x6666ULL, t * 16 + k, 0.4f);
+        }
+    }
+
+    StrataDFlash2CpuCtx* ctx = strata_dflash2_cpu_ctx_create_for_cfg(&c);
+    CHECK(ctx != nullptr, "strata_dflash2_cpu_ctx_create_for_cfg failed");
+    if (ctx) {
+        CHECK(strata_dflash2_cpu_ingest_ctx(&sc, ctx, taps.data(), n_ctx, pos0) == 0, "Qwen4 CPU ingest failed");
+        auto out8 = std::make_unique<StrataDFlash2CpuBlockOut>();
+        auto out4 = std::make_unique<StrataDFlash2CpuBlockOut>();
+        CHECK(strata_dflash2_cpu_ref_block_len(&sc, ctx, embeds.data(), 8U, anchor_id, anchor_pos,
+                                               &fixed_top16_cb, &fx, 0.0f, 0ULL, false, out8.get()) == 0,
+              "Qwen4 CPU ref block=8 failed");
+        CHECK(strata_dflash2_cpu_ref_block_len(&sc, ctx, embeds.data(), 4U, anchor_id, anchor_pos,
+                                               &fixed_top16_cb, &fx, 0.0f, 0ULL, false, out4.get()) == 0,
+              "Qwen4 CPU ref block=4 failed");
+
+        double h_cos = 0.0, h_snr = 0.0, h_max = 0.0;
+        double g_cos = 0.0, g_snr = 0.0, g_max = 0.0;
+        vec_metrics(out8->h_final, out4->h_final, 4U * H, &h_cos, &h_snr, &h_max);
+        vec_metrics(out8->selector_g, out4->selector_g, 3U * STRATA_DFLASH2_SELECTOR_RANK, &g_cos, &g_snr, &g_max);
+        uint32_t d_match = 0U;
+        for (uint32_t t = 0U; t < 3U; ++t) {
+            if (out8->draft_ids[t] == out4->draft_ids[t]) ++d_match;
+        }
+        std::printf("  Qwen4 Causal block=4 vs block=8[:4]: h_max=%.2e (cos=%.9f) | g_max=%.2e | drafts=%u/3\n",
+                    h_max, h_cos, g_max, d_match);
+        CHECK(h_max < 1e-5, "Causal truncation h_final max_abs=%.3e >= 1e-5", h_max);
+        CHECK(g_max < 1e-5, "Causal truncation selector_g max_abs=%.3e >= 1e-5", g_max);
+        CHECK(d_match == 3U, "Causal truncation draft match=%u/3 != 3", d_match);
+
+        /* Sampled BV context-only chances invariance on Qwen4 sidecar */
+        auto bv1 = std::make_unique<StrataDFlash2CpuBlockOut>();
+        auto bv2 = std::make_unique<StrataDFlash2CpuBlockOut>();
+        const uint64_t ds1 = strata_dflash2_bv_draft_seed(4242ULL, 1ULL);
+        const uint64_t ds2 = strata_dflash2_bv_draft_seed(4242ULL, 77777ULL);
+        CHECK(strata_dflash2_cpu_ref_block_len(&sc, ctx, embeds.data(), 8U, anchor_id, anchor_pos,
+                                               &fixed_top16_cb, &fx, 1.0f, ds1, true, bv1.get()) == 0, "Qwen4 BV s1");
+        CHECK(strata_dflash2_cpu_ref_block_len(&sc, ctx, embeds.data(), 8U, anchor_id, anchor_pos,
+                                               &fixed_top16_cb, &fx, 1.0f, ds2, true, bv2.get()) == 0, "Qwen4 BV s2");
+        bool chances_same = true, drafts_diff = false;
+        for (uint32_t t = 0U; t < 7U; ++t) {
+            if (std::memcmp(&bv1->chances[t], &bv2->chances[t], sizeof(float)) != 0) chances_same = false;
+            if (bv1->draft_ids[t] != bv2->draft_ids[t]) drafts_diff = true;
+        }
+        CHECK(chances_same, "Qwen4 BV context-only chances differed across draft seeds!");
+        CHECK(drafts_diff, "Qwen4 BV T=1.0 should draw distinct drafts across seeds");
+        strata_dflash2_cpu_ctx_destroy(ctx);
+    }
+    strata_dflash2_free_sidecar(&sc);
+}
+
+/* ============================================================================
+ * TEST 6: Shared-Cost Context-Bucketed VCAP Depth Controller (`omlx#6059` + Metal)
+ * ============================================================================ */
+
+static void run_test_6_shared_cost_vcap_bank() {
+    std::printf("\n=== TEST 6: Shared-Cost Context-Bucketed VCAP Bank (4 Buckets, after_full, Counterfactual, Probe) ===\n");
+
+    /* 6a. Context-bucket isolation (<4K vs 4K-16K vs 16K-64K vs >=64K) */
+    CHECK(strata_dflash2_vcap_ctx_bucket(0U)      == 0U, "ctx 0 -> bucket 0");
+    CHECK(strata_dflash2_vcap_ctx_bucket(4095U)   == 0U, "ctx 4095 -> bucket 0");
+    CHECK(strata_dflash2_vcap_ctx_bucket(4096U)   == 1U, "ctx 4096 -> bucket 1");
+    CHECK(strata_dflash2_vcap_ctx_bucket(16384U)  == 2U, "ctx 16384 -> bucket 2");
+    CHECK(strata_dflash2_vcap_ctx_bucket(65536U)  == 3U, "ctx 65536 -> bucket 3");
+
+    StrataDFlash2VcapCtxBank bank{};
+    strata_dflash2_vcap_bank_init(&bank, nullptr, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, /*is_dflash2=*/true);
+    const double b0_before = strata_dflash2_vcap_bank_table(&bank, 512U, nullptr)->verify_ms[7];
+    for (int i = 0; i < 6; ++i) {
+        strata_dflash2_vcap_bank_observe_verify(&bank, 32768U, 7U, 38.0); /* heavy 32K KV verify */
+    }
+    const double b0_after = strata_dflash2_vcap_bank_table(&bank, 512U, nullptr)->verify_ms[7];
+    const double b2_after = strata_dflash2_vcap_bank_table(&bank, 32768U, nullptr)->verify_ms[7];
+    CHECK(std::fabs(b0_before - b0_after) < 1e-9,
+          "Bucket 0 polluted by 32K observation! before=%.3f after=%.3f", b0_before, b0_after);
+    CHECK(b2_after > 34.0, "Bucket 2 did not converge toward 38 ms (got %.2f)", b2_after);
+    std::printf("  [6a] Bucket isolation: b0=%.2f ms (unchanged) | b2(32K)=%.2f ms : PASS\n", b0_after, b2_after);
+
+    /* 6b. Sequential MTP vs Causal DFlash2 draft cost & rollback pricing */
+    {
+        StrataDFlash2VcapCtxBank seq_bk{}, df2_bk{};
+        strata_dflash2_vcap_bank_init(&seq_bk, nullptr, STRATA_DFLASH2_DRAFT_COST_SEQUENTIAL_MTP, false);
+        strata_dflash2_vcap_bank_init(&df2_bk, nullptr, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        seq_bk.draft_step_ms[1] = 2.5; /* expensive sequential step -> should trim shallower than parallel block */
+        df2_bk.hold_blk_ms[1][4] = 1.1;
+        df2_bk.hold_blk_ms[1][8] = 1.6;
+        StrataDFlash2VcapStreamInput in{};
+        in.eligible_to_draft = true;
+        in.sampled = false;
+        in.max_draft_k = 6U;
+        in.chances_precalibrated = true;
+        for (uint32_t j = 0U; j < 6U; ++j) in.raw_chances[j] = 0.80f;
+        StrataDFlash2VcapPlanResult r_seq{}, r_df2{};
+        CHECK(strata_dflash2_vcap_plan_round_ex(&seq_bk, 256U, &in, 1U, false, 0U, &r_seq) == 0, "seq plan failed");
+        CHECK(strata_dflash2_vcap_plan_round_ex(&df2_bk, 256U, &in, 1U, false, 0U, &r_df2) == 0, "df2 plan failed");
+        CHECK(r_df2.verify_drafts[0] > r_seq.verify_drafts[0],
+              "Parallel causal DFlash2 (K=%u) should plan deeper than expensive sequential MTP (K=%u)",
+              r_df2.verify_drafts[0], r_seq.verify_drafts[0]);
+        std::printf("  [6b] Cost model check: Seq-MTP K=%u vs Causal-DF2 K=%u : PASS\n",
+                    r_seq.verify_drafts[0], r_df2.verify_drafts[0]);
+    }
+
+    /* 6c. `after_full` regime + free counterfactual `k+1` greedy label + sampled safety */
+    {
+        StrataDFlash2VcapCtxBank bk{};
+        strata_dflash2_vcap_bank_init(&bk, nullptr, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        StrataDFlash2SlotAccept sl{};
+        strata_dflash2_slot_accept_reset(&sl);
+
+        const uint32_t blk_before = strata_dflash2_vcap_choose_causal_block(&bk, 100U, &sl, 6U, 8U);
+        /* Full greedy accept with matching extra counterfactual token -> after_full = true AND pos k credited! */
+        strata_dflash2_accept_observe_round(&bk.accept, &sl, 3U, 3U, /*has_extra=*/true, /*extra_matched=*/true, /*is_greedy=*/true);
+        CHECK(sl.after_full == true, "Greedy full accept + matching extra should set after_full=true");
+        CHECK(sl.req_acc[0][3] > 0.5 && sl.req_seen[0][3] > 0.5, "Counterfactual k+1 hit not recorded at pos=3");
+        const uint32_t blk_after = strata_dflash2_vcap_choose_causal_block(&bk, 100U, &sl, 6U, 8U);
+        CHECK(blk_after >= blk_before && blk_after == 7U,
+              "after_full streak should widen causal block (before=%u, after=%u)", blk_before, blk_after);
+
+        /* Greedy full accept with MISSED extra counterfactual token -> after_full = false AND miss recorded at pos k! */
+        strata_dflash2_accept_observe_round(&bk.accept, &sl, 3U, 3U, /*has_extra=*/true, /*extra_matched=*/false, /*is_greedy=*/true);
+        CHECK(sl.after_full == false, "Greedy full accept + missed extra should set after_full=false");
+        CHECK(sl.req_seen[1][3] > 0.5 && sl.req_acc[1][3] < 0.01, "Counterfactual k+1 miss not recorded");
+
+        /* Sampled full accept (`is_greedy=false`): ignores extra label (0.00000 KL safety!) and sets after_full=true */
+        strata_dflash2_accept_observe_round(&bk.accept, &sl, 3U, 3U, /*has_extra=*/true, /*extra_matched=*/false, /*is_greedy=*/false);
+        CHECK(sl.after_full == true, "Sampled full accept must set after_full=true without peeking at extra draft");
+        std::printf("  [6c] after_full + counterfactual k+1 + BV safety: blk %u -> %u : PASS\n", blk_before, blk_after);
+    }
+
+    /* 6d. Optimistic-floor stale-plausible re-probing recovery */
+    {
+        StrataDFlash2VcapCtxBank bk{};
+        strata_dflash2_vcap_bank_init(&bk, nullptr, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        StrataDFlash2SlotAccept sl{};
+        strata_dflash2_slot_accept_reset(&sl);
+
+        /* Record 3 fast observations for M=2..4 and a temporary slow spike at M=7, then advance clock past 4000ms */
+        for (int i = 0; i < 3; ++i) {
+            strata_dflash2_vcap_bank_observe_verify(&bk, 128U, 2U, 10.0);
+            strata_dflash2_vcap_bank_observe_verify(&bk, 128U, 3U, 11.0);
+            strata_dflash2_vcap_bank_observe_verify(&bk, 128U, 4U, 12.0);
+        }
+        strata_dflash2_vcap_bank_observe_verify(&bk, 128U, 7U, 26.0); /* stale slow spike at K=6 */
+        bk.clock_ms += 5000.0; /* > kStaleMs (4000 ms) */
+        sl.cycles = 20U;
+        const float hi_chances[6] = {0.92f, 0.90f, 0.88f, 0.86f, 0.84f, 0.82f};
+        const uint32_t probed = strata_dflash2_vcap_maybe_probe(
+            &bk, 128U, &sl, hi_chances, true, false, 6U, /*chosen_k=*/3U, /*hold_already_paid=*/true);
+        CHECK(probed > 3U, "Stale-plausible re-probing should explore deeper than K=3 (got %u)", probed);
+        /* Immediately calling again must respect kProbeGap=8 cooldown */
+        const uint32_t cooled = strata_dflash2_vcap_maybe_probe(
+            &bk, 128U, &sl, hi_chances, true, false, 6U, /*chosen_k=*/3U, /*hold_already_paid=*/true);
+        CHECK(cooled == 3U, "Re-probe cooldown violated (expected 3, got %u)", cooled);
+        std::printf("  [6d] Stale-plausible re-probe recovery: K=3 -> probe K=%u (cooldown=%u) : PASS\n", probed, cooled);
+    }
+}
+
+/* ============================================================================
+ * TEST 7: Quant-Profile VCAP (Qwen4-35B-A3B Q8_0 calibrated curve, kill-switch, re-anchor)
+ * ============================================================================ */
+
+static void run_test_7_vcap_quant_profiles() {
+    std::printf("\n=== TEST 7: Quant-Profile VCAP (Q8_0 curve, profile selection, kill-switch, re-anchor) ===\n");
+
+    /* 7a. Legacy -fast NVFP4 init is byte-identical through every profile-aware entry point */
+    {
+        StrataDFlash2VcapPlanner legacy{}, prof{}, applied{};
+        strata_dflash2_vcap_init_m5_max(&legacy);
+        strata_dflash2_vcap_init_m5_max_profile(&prof, STRATA_DFLASH2_VCAP_PROFILE_FAST_NVFP4, true);
+        CHECK(std::memcmp(&legacy, &prof, sizeof(legacy)) == 0, "FAST_NVFP4 profile init differs from legacy init");
+        strata_dflash2_vcap_init_m5_max(&applied);
+        CHECK(strata_dflash2_vcap_apply_profile(&applied, STRATA_DFLASH2_VCAP_PROFILE_FAST_NVFP4, true, 3472000000ULL) == 0,
+              "apply FAST profile should succeed");
+        CHECK(std::memcmp(&legacy, &applied, sizeof(legacy)) == 0, "apply FAST profile must be a no-op");
+        CHECK(legacy.profile == 0U && legacy.blk_headroom_frac == 0.0 && legacy.hold_blk_scale[8] == 0.0 &&
+              legacy.lr_alpha == 0.0 && legacy.step_overhead_ms == 0.0,
+              "legacy planner must carry zeroed profile extensions");
+        CHECK(std::fabs(legacy.verify_ms[1] - 8.50) < 1e-12 && std::fabs(legacy.verify_ms[8] - 23.60) < 1e-12 &&
+              std::fabs(legacy.hold_ms[1] - 1.50) < 1e-12, "legacy -fast anchors changed");
+        CHECK(strata_dflash2_vcap_apply_profile(&applied, 99U, true, 0ULL) == -1, "unknown profile must be rejected");
+        CHECK(strata_dflash2_vcap_apply_profile(nullptr, STRATA_DFLASH2_VCAP_PROFILE_QWEN4_Q8, true, 0ULL) == -1,
+              "null planner must be rejected");
+        std::printf("  [7a] FAST_NVFP4 profile byte-identical to legacy init : PASS\n");
+    }
+
+    /* 7b. Q8_0 init matches the single anchor table, is monotone, and sets DF2 hold/block shape */
+    {
+        const StrataDFlash2VcapAnchor* anc = nullptr;
+        const uint32_t n_anc = strata_dflash2_vcap_profile_anchors(STRATA_DFLASH2_VCAP_PROFILE_QWEN4_Q8, &anc);
+        CHECK(n_anc >= 8U && anc != nullptr, "Q8 anchor table missing");
+        const StrataDFlash2VcapAnchor* none = reinterpret_cast<const StrataDFlash2VcapAnchor*>(0x1);
+        CHECK(strata_dflash2_vcap_profile_anchors(STRATA_DFLASH2_VCAP_PROFILE_FAST_NVFP4, &none) == 0U && none == nullptr,
+              "FAST profile should expose no override anchors");
+        StrataDFlash2VcapPlanner q8{};
+        strata_dflash2_vcap_init_m5_max_q8(&q8);
+        CHECK(q8.profile == STRATA_DFLASH2_VCAP_PROFILE_QWEN4_Q8, "Q8 init profile tag");
+        for (uint32_t i = 0U; anc && i < n_anc; ++i) {
+            CHECK(std::fabs(q8.verify_ms[anc[i].m] - anc[i].ms) < 1e-9, "Q8 verify_ms[%u]=%.3f != anchor %.3f",
+                  anc[i].m, q8.verify_ms[anc[i].m], anc[i].ms);
+        }
+        CHECK(std::fabs(q8.verify_ms[1] - 7.85) < 1e-9 && std::fabs(q8.verify_ms[7] - 16.25) < 1e-9,
+              "Q8 M=1/M=7 anchors (7.85 / 16.25 ms)");
+        for (uint32_t m = 2U; m <= STRATA_DFLASH2_VCAP_MAX_ROWS; ++m) {
+            CHECK(q8.verify_ms[m] >= q8.verify_ms[m - 1U], "Q8 verify_ms non-monotone at M=%u", m);
+        }
+        /* Post-Stage-3 Q8 marginal row cost M=4->5 is ~1.15 ms: no legacy byte-scaled 3.3 ms cliff */
+        CHECK(q8.verify_ms[5] - q8.verify_ms[4] < 2.0, "Q8 M=4->5 slope %.2f ms too steep",
+              q8.verify_ms[5] - q8.verify_ms[4]);
+        CHECK(std::fabs(q8.hold_ms[1] - 1.65) < 1e-9, "Q8 DF2 hold B=1 = %.3f (expected 1.65)", q8.hold_ms[1]);
+        for (uint32_t b = 2U; b <= STRATA_DFLASH2_VCAP_MAX_STREAMS; ++b) {
+            CHECK(q8.hold_ms[b] >= q8.hold_ms[b - 1U], "Q8 hold_ms non-monotone at B=%u", b);
+        }
+        CHECK(q8.hold_blk_scale[8] == 1.0 && q8.hold_blk_scale[2] > 0.70 && q8.blk_headroom_frac > 0.0,
+              "Q8 DF2 block shape / headroom not set");
+        /* Landing priors + limits identical to legacy (curve-only overlay) */
+        StrataDFlash2VcapPlanner legacy{};
+        strata_dflash2_vcap_init_m5_max(&legacy);
+        CHECK(std::memcmp(&legacy.landing, &q8.landing, sizeof(legacy.landing)) == 0 &&
+              legacy.max_total_rows == q8.max_total_rows && legacy.ema_alpha == q8.ema_alpha,
+              "Q8 overlay must not touch Landing / limits / EMA");
+        /* MTP drafter (non-DF2) overlay keeps hold curve & legacy block shape */
+        StrataDFlash2VcapPlanner mtp{};
+        strata_dflash2_vcap_init_m5_max_profile(&mtp, STRATA_DFLASH2_VCAP_PROFILE_QWEN4_Q8, false);
+        CHECK(std::memcmp(mtp.hold_ms, legacy.hold_ms, sizeof(mtp.hold_ms)) == 0 && mtp.hold_blk_scale[8] == 0.0 &&
+              mtp.blk_headroom_frac == 0.0 && std::fabs(mtp.verify_ms[4] - 12.60) < 1e-9,
+              "Q8 MTP overlay should change verify only");
+        /* Active-bytes rescale (q8-moe style bundles) + clamp */
+        StrataDFlash2VcapPlanner sc{};
+        strata_dflash2_vcap_init_m5_max(&sc);
+        strata_dflash2_vcap_apply_profile(&sc, STRATA_DFLASH2_VCAP_PROFILE_QWEN4_Q8, true, 3819200000ULL); /* x1.10 */
+        CHECK(std::fabs(sc.verify_ms[1] - 7.85 * 1.10) < 1e-6, "Q8 bytes rescale x1.10 got %.4f", sc.verify_ms[1]);
+        strata_dflash2_vcap_apply_profile(&sc, STRATA_DFLASH2_VCAP_PROFILE_QWEN4_Q8, true, 1000000000ULL); /* clamp 0.75 */
+        CHECK(std::fabs(sc.verify_ms[4] - 12.60 * 0.75) < 1e-6, "Q8 bytes rescale clamp got %.4f", sc.verify_ms[4]);
+        std::printf("  [7b] Q8_0 curve M=1..7 = %.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f ms, hold=%.2f ms : PASS\n",
+                    q8.verify_ms[1], q8.verify_ms[2], q8.verify_ms[3], q8.verify_ms[4], q8.verify_ms[5],
+                    q8.verify_ms[6], q8.verify_ms[7], q8.hold_ms[1]);
+    }
+
+    /* 7c. Profile auto-selection + `STRATA_VCAP_Q8_CURVE` kill-switch */
+    {
+        CHECK(strata_dflash2_vcap_resolve_profile(false, nullptr) == STRATA_DFLASH2_VCAP_PROFILE_FAST_NVFP4, "NVFP4 -> FAST");
+        CHECK(strata_dflash2_vcap_resolve_profile(false, "1")     == STRATA_DFLASH2_VCAP_PROFILE_FAST_NVFP4, "NVFP4 ignores env=1");
+        CHECK(strata_dflash2_vcap_resolve_profile(true, nullptr)  == STRATA_DFLASH2_VCAP_PROFILE_QWEN4_Q8,   "Q8 default -> Q8");
+        CHECK(strata_dflash2_vcap_resolve_profile(true, "")       == STRATA_DFLASH2_VCAP_PROFILE_QWEN4_Q8,   "Q8 empty env -> Q8");
+        CHECK(strata_dflash2_vcap_resolve_profile(true, "1")      == STRATA_DFLASH2_VCAP_PROFILE_QWEN4_Q8,   "Q8 env=1 -> Q8");
+        const char* offs[] = {"0", "off", "OFF", "false", "No", "legacy", "fast"};
+        for (const char* o : offs) {
+            CHECK(strata_dflash2_vcap_resolve_profile(true, o) == STRATA_DFLASH2_VCAP_PROFILE_FAST_NVFP4,
+                  "kill-switch '%s' should force legacy curve", o);
+        }
+        std::printf("  [7c] Profile selection + STRATA_VCAP_Q8_CURVE kill-switch : PASS\n");
+    }
+
+    /* 7d. Runtime re-anchor `STRATA_VCAP_ANCHORS` */
+    {
+        StrataDFlash2VcapPlanner a{};
+        strata_dflash2_vcap_init_m5_max_q8(&a);
+        const double old_m9 = a.verify_ms[9];
+        CHECK(strata_dflash2_vcap_apply_anchor_override(&a, "9.0, 11.0, 12.5") == 3U, "positional override count");
+        CHECK(std::fabs(a.verify_ms[1] - 9.0) < 1e-9 && std::fabs(a.verify_ms[3] - 12.5) < 1e-9, "positional rows");
+        CHECK(std::fabs(a.verify_ms[9] - old_m9 * (12.5 / 11.20)) < 1e-9, "rows above last anchor scale by its ratio");
+        StrataDFlash2VcapPlanner b{};
+        strata_dflash2_vcap_init_m5_max_q8(&b);
+        CHECK(strata_dflash2_vcap_apply_anchor_override(&b, "1:9.0,4:15.0") == 2U, "explicit m:ms override count");
+        CHECK(std::fabs(b.verify_ms[2] - 11.0) < 1e-9 && std::fabs(b.verify_ms[3] - 13.0) < 1e-9,
+              "explicit anchors interpolate interior rows (got %.3f / %.3f)", b.verify_ms[2], b.verify_ms[3]);
+        StrataDFlash2VcapPlanner c{}, c0{};
+        strata_dflash2_vcap_init_m5_max_q8(&c);
+        c0 = c;
+        CHECK(strata_dflash2_vcap_apply_anchor_override(&c, "abc") == 0U, "garbage spec rejected");
+        CHECK(strata_dflash2_vcap_apply_anchor_override(&c, "4:15,2:12") == 0U, "non-increasing rows rejected");
+        CHECK(strata_dflash2_vcap_apply_anchor_override(&c, "9.0,-1") == 0U, "negative ms rejected");
+        CHECK(strata_dflash2_vcap_apply_anchor_override(&c, nullptr) == 0U && strata_dflash2_vcap_apply_anchor_override(&c, "") == 0U,
+              "null/empty spec is a no-op");
+        CHECK(std::memcmp(&c, &c0, sizeof(c)) == 0, "rejected override must leave planner untouched");
+        StrataDFlash2VcapPlanner d{};
+        strata_dflash2_vcap_init_m5_max_q8(&d);
+        CHECK(strata_dflash2_vcap_apply_anchor_override(&d, "3:30.0") == 1U, "single anchor override");
+        for (uint32_t m = 2U; m <= STRATA_DFLASH2_VCAP_MAX_ROWS; ++m) {
+            CHECK(d.verify_ms[m] >= d.verify_ms[m - 1U], "override monotonicity broken at M=%u", m);
+        }
+        std::printf("  [7d] STRATA_VCAP_ANCHORS runtime re-anchor (positional, m:ms, rejects) : PASS\n");
+    }
+
+    /* 7e. Bank seeding: Q8 DF2 block shape is nearly flat; legacy keeps the 1-pass/2-pass NAX shape */
+    {
+        StrataDFlash2VcapPlanner q8{}, legacy{};
+        strata_dflash2_vcap_init_m5_max_q8(&q8);
+        strata_dflash2_vcap_init_m5_max(&legacy);
+        StrataDFlash2VcapCtxBank bq{}, bl{}, bnull{};
+        strata_dflash2_vcap_bank_init(&bq, &q8, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        strata_dflash2_vcap_bank_init(&bl, &legacy, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        strata_dflash2_vcap_bank_init(&bnull, nullptr, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        CHECK(std::memcmp(&bl, &bnull, sizeof(bl)) == 0, "legacy-base bank must equal default bank");
+        CHECK(std::fabs(bl.hold_blk_ms[1][4] - 1.50 * 0.74) < 1e-9 && std::fabs(bl.hold_blk_ms[1][8] - 1.50) < 1e-9,
+              "legacy block shape changed");
+        CHECK(std::fabs(bq.hold_blk_ms[1][8] - 1.65) < 1e-9 && std::fabs(bq.hold_blk_ms[1][2] - 1.65 * 0.788) < 1e-9,
+              "Q8 block shape not seeded");
+        CHECK(bq.hold_blk_ms[1][7] - bq.hold_blk_ms[1][5] < 0.15, "Q8 blk5->7 hold delta should be ~0.08 ms");
+        std::printf("  [7e] Bank seeding: Q8 hold blk2/4/7/8 = %.2f/%.2f/%.2f/%.2f ms (legacy blk4=%.2f) : PASS\n",
+                    bq.hold_blk_ms[1][2], bq.hold_blk_ms[1][4], bq.hold_blk_ms[1][7], bq.hold_blk_ms[1][8],
+                    bl.hold_blk_ms[1][4]);
+    }
+
+    /* 7f. Code-greedy under-draft fix: headroom block + Q8 marginal slope plan deeper than legacy curve */
+    {
+        StrataDFlash2VcapPlanner q8{}, old_q8{};
+        strata_dflash2_vcap_init_m5_max_q8(&q8);
+        /* Reconstruct the pre-fix effective Qwen4 Q8 curve (Q4 anchors x 3.472/2.2256) via re-anchor */
+        old_q8 = q8;
+        old_q8.blk_headroom_frac = 0.0;
+        for (uint32_t blk = 0U; blk <= STRATA_DFLASH2_BLOCK_SIZE; ++blk) old_q8.hold_blk_scale[blk] = 0.0;
+        old_q8.hold_ms[1] = 2.15;
+        CHECK(strata_dflash2_vcap_apply_anchor_override(&old_q8, "11.34,15.27,16.75,17.80,21.06,22.84,23.73,25.96") == 8U,
+              "legacy byte-scaled curve override");
+        StrataDFlash2VcapCtxBank bq{}, bo{};
+        strata_dflash2_vcap_bank_init(&bq, &q8, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        strata_dflash2_vcap_bank_init(&bo, &old_q8, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+
+        /* Post-hold sunk-cost plan on code-like live chances (0.75/slot) */
+        StrataDFlash2VcapStreamInput in{};
+        in.eligible_to_draft = true;
+        in.sampled = false;
+        in.max_draft_k = 6U;
+        in.chances_precalibrated = true;
+        for (uint32_t j = 0U; j < 6U; ++j) in.raw_chances[j] = 0.75f;
+        StrataDFlash2VcapPlanResult rq{}, ro{};
+        CHECK(strata_dflash2_vcap_plan_round_ex(&bq, 300U, &in, 1U, true, 7U, &rq) == 0, "Q8 plan failed");
+        CHECK(strata_dflash2_vcap_plan_round_ex(&bo, 300U, &in, 1U, true, 7U, &ro) == 0, "legacy plan failed");
+        CHECK(rq.verify_drafts[0] >= 4U, "Q8 curve should cross M=4->5 cleanly at 0.75/slot (got %u)", rq.verify_drafts[0]);
+        CHECK(ro.verify_drafts[0] < rq.verify_drafts[0], "legacy curve should under-draft (legacy %u vs Q8 %u)",
+              ro.verify_drafts[0], rq.verify_drafts[0]);
+
+        /* Pre-hold block choice on Prose (low accept -> vn<=2): Q8 stays compact (blk<=4, no hold bloat!) */
+        StrataDFlash2SlotAccept sl_prose{};
+        strata_dflash2_slot_accept_reset(&sl_prose);
+        for (int i = 0; i < 12; ++i) {
+            strata_dflash2_accept_observe_round(&bq.accept, &sl_prose, 4U, 1U, false, false, true);
+        }
+        CHECK(sl_prose.after_full == false, "partial accept rounds must clear after_full");
+        const uint32_t blk_prose = strata_dflash2_vcap_choose_causal_block(&bq, 300U, &sl_prose, 6U, 8U);
+        CHECK(blk_prose <= 4U, "Q8 Prose block should stay compact (got %u)", blk_prose);
+
+        /* Pre-hold block choice on Code after a reject (vn>=3): Q8 grants full-block headroom, legacy caps it */
+        StrataDFlash2VcapCtxBank bqc{}, boc{};
+        strata_dflash2_vcap_bank_init(&bqc, &q8, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        strata_dflash2_vcap_bank_init(&boc, &old_q8, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        StrataDFlash2SlotAccept sl_code{};
+        strata_dflash2_slot_accept_reset(&sl_code);
+        for (int i = 0; i < 12; ++i) {
+            strata_dflash2_accept_observe_round(&bqc.accept, &sl_code, 5U, 3U, false, false, true);
+        }
+        boc.accept = bqc.accept;
+        CHECK(sl_code.after_full == false, "Code partial-accept rounds clear after_full");
+        const uint32_t blk_q = strata_dflash2_vcap_choose_causal_block(&bqc, 300U, &sl_code, 6U, 8U);
+        const uint32_t blk_o = strata_dflash2_vcap_choose_causal_block(&boc, 300U, &sl_code, 6U, 8U);
+        CHECK(blk_q == 7U, "Q8 cheap-headroom on Code (vn>=3) should hold the full block (got %u)", blk_q);
+        CHECK(blk_o < 7U, "legacy (no headroom) should cap the block after a reject (got %u)", blk_o);
+        /* Expensive block growth disables headroom (rule is cost-gated, not unconditional) */
+        StrataDFlash2VcapCtxBank bx = bqc;
+        bx.hold_blk_ms[1][7] = bx.hold_blk_ms[1][4] + 2.0;
+        bx.hold_blk_ms[1][8] = bx.hold_blk_ms[1][7];
+        const uint32_t blk_x = strata_dflash2_vcap_choose_causal_block(&bx, 300U, &sl_code, 6U, 8U);
+        CHECK(blk_x < 7U, "costly full block must not be granted (got %u)", blk_x);
+        std::printf("  [7f] Under-draft fix: post-hold K Q8=%u vs legacy=%u | blk Prose=%u Code Q8=%u vs legacy=%u (costly=%u) : PASS\n",
+                    rq.verify_drafts[0], ro.verify_drafts[0], blk_prose, blk_q, blk_o, blk_x);
+    }
+
+    /* 7g. Dinkelbach long-run-rate objective: deeper on above-average rounds, shallower on poor rounds */
+    {
+        StrataDFlash2VcapPlanner q8{};
+        strata_dflash2_vcap_init_m5_max_q8(&q8);
+        CHECK(q8.lr_alpha > 0.0, "Q8 profile enables long-run-rate objective");
+        CHECK(strata_dflash2_vcap_apply_anchor_override(&q8, "7:17.4") == 1U, "steep M=7 override");
+        StrataDFlash2VcapCtxBank bk{};
+        strata_dflash2_vcap_bank_init(&bk, &q8, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        StrataDFlash2VcapStreamInput in{};
+        in.eligible_to_draft = true;
+        in.max_draft_k = 6U;
+        in.chances_precalibrated = true;
+        for (uint32_t j = 0U; j < 6U; ++j) in.raw_chances[j] = 0.80f;
+
+        /* Cold (lr_rounds < warm-up): per-round ratio objective => truncates at the steep M=7 row */
+        StrataDFlash2VcapCtxBank cold = bk;
+        StrataDFlash2VcapPlanResult r_cold{};
+        CHECK(strata_dflash2_vcap_plan_round_ex(&cold, 300U, &in, 1U, true, 7U, &r_cold) == 0, "cold plan");
+        CHECK(r_cold.verify_drafts[0] == 5U, "cold ratio objective expected K=5 (got %u)", r_cold.verify_drafts[0]);
+        CHECK(cold.lr_rounds == 1U && cold.lr_ms_ema > 0.0, "final (post-hold) plan must seed the rate EMA");
+
+        /* Long-run rate 0.11 tok/ms < this round's ratio => take the M=7 row (gain 0.26 tok / 2.1 ms) */
+        StrataDFlash2VcapCtxBank warm = bk;
+        warm.lr_rounds = 20U; warm.lr_tok_ema = 2.2; warm.lr_ms_ema = 20.0;
+        StrataDFlash2VcapPlanResult r_hi{};
+        CHECK(strata_dflash2_vcap_plan_round_ex(&warm, 300U, &in, 1U, true, 7U, &r_hi) == 0, "warm plan");
+        CHECK(r_hi.verify_drafts[0] == 6U, "Dinkelbach should widen to K=6 on an above-average round (got %u)",
+              r_hi.verify_drafts[0]);
+
+        /* Poor round (0.5/slot) with a high long-run rate => shallower than the per-round ratio choice */
+        for (uint32_t j = 0U; j < 6U; ++j) in.raw_chances[j] = 0.50f;
+        StrataDFlash2VcapCtxBank ratio_bk = bk, hi_bk = bk;
+        hi_bk.lr_rounds = 20U; hi_bk.lr_tok_ema = 4.0; hi_bk.lr_ms_ema = 20.0; /* 0.20 tok/ms */
+        StrataDFlash2VcapPlanResult r_ratio{}, r_lo{};
+        CHECK(strata_dflash2_vcap_plan_round_ex(&ratio_bk, 300U, &in, 1U, true, 7U, &r_ratio) == 0, "ratio plan");
+        CHECK(strata_dflash2_vcap_plan_round_ex(&hi_bk, 300U, &in, 1U, true, 7U, &r_lo) == 0, "lr plan");
+        CHECK(r_lo.verify_drafts[0] < r_ratio.verify_drafts[0],
+              "Dinkelbach should trim a poor round (lr K=%u vs ratio K=%u)", r_lo.verify_drafts[0], r_ratio.verify_drafts[0]);
+
+        /* Pre-hold causal block sizing must NOT update the rate EMA; legacy planners never touch it */
+        StrataDFlash2VcapCtxBank pre = bk;
+        StrataDFlash2VcapPlanResult r_pre{};
+        CHECK(strata_dflash2_vcap_plan_round_ex(&pre, 300U, &in, 1U, false, 0U, &r_pre) == 0, "pre-hold plan");
+        CHECK(pre.lr_rounds == 0U && pre.lr_ms_ema == 0.0, "pre-hold plan polluted rate EMA");
+        StrataDFlash2VcapCtxBank leg{};
+        strata_dflash2_vcap_bank_init(&leg, nullptr, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        StrataDFlash2VcapPlanResult r_leg{};
+        CHECK(strata_dflash2_vcap_plan_round_ex(&leg, 300U, &in, 1U, true, 7U, &r_leg) == 0, "legacy plan");
+        CHECK(leg.lr_rounds == 0U && leg.lr_tok_ema == 0.0, "legacy planner must not track long-run rate");
+        std::printf("  [7g] Dinkelbach objective: cold K=%u -> warm K=%u | poor round ratio K=%u -> lr K=%u : PASS\n",
+                    r_cold.verify_drafts[0], r_hi.verify_drafts[0], r_ratio.verify_drafts[0], r_lo.verify_drafts[0]);
+    }
+
+    /* 7h. Bayesian non-compounding verify calibration & no-downward-probe guard on Q8 */
+    {
+        StrataDFlash2VcapPlanner q8{};
+        strata_dflash2_vcap_init_m5_max_q8(&q8);
+        StrataDFlash2VcapCtxBank bk{};
+        strata_dflash2_vcap_bank_init(&bk, &q8, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+
+        /* Uniform 0.90x speedup observed across M=4,5,6,7 repeatedly -> unseen M=1 MUST stay exactly 0.90x! */
+        for (int rep = 0; rep < 6; ++rep) {
+            for (uint32_t m = 4U; m <= 7U; ++m) {
+                strata_dflash2_vcap_bank_observe_verify(&bk, 256U, m, q8.verify_ms[m] * 0.90);
+            }
+        }
+        const StrataDFlash2VcapPlanner* p0 = strata_dflash2_vcap_bank_table(&bk, 256U, nullptr);
+        CHECK(std::fabs(p0->verify_ms[1] - q8.verify_ms[1] * 0.90) < 1e-6,
+              "unseen M=1 compounded instead of tracking exact 0.90x scale (got %.4f vs %.4f)",
+              p0->verify_ms[1], q8.verify_ms[1] * 0.90);
+        CHECK(std::fabs(p0->verify_ms[7] - q8.verify_ms[7] * 0.90) < 1e-6,
+              "seen M=7 should equal 0.90x anchor (got %.4f)", p0->verify_ms[7]);
+
+        /* Single noisy +3.0 ms MoE spike on M=7 must not blow up marginal slope V[7]-V[6] */
+        StrataDFlash2VcapCtxBank bk_n{};
+        strata_dflash2_vcap_bank_init(&bk_n, &q8, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        strata_dflash2_vcap_bank_observe_verify(&bk_n, 256U, 6U, q8.verify_ms[6]);
+        strata_dflash2_vcap_bank_observe_verify(&bk_n, 256U, 7U, q8.verify_ms[7] + 3.0);
+        const StrataDFlash2VcapPlanner* pn = strata_dflash2_vcap_bank_table(&bk_n, 256U, nullptr);
+        const double slope67 = pn->verify_ms[7] - pn->verify_ms[6];
+        const double base67  = q8.verify_ms[7] - q8.verify_ms[6];
+        CHECK(slope67 < base67 + 0.90, "single noisy M=7 spike distorted slope too much (%.2f vs base %.2f)",
+              slope67, base67);
+
+        /* 32K context shift still converges immediately without polluting bucket 0 */
+        for (int i = 0; i < 4; ++i) {
+            strata_dflash2_vcap_bank_observe_verify(&bk, 32768U, 7U, 36.0);
+        }
+        const StrataDFlash2VcapPlanner* p2 = strata_dflash2_vcap_bank_table(&bk, 32768U, nullptr);
+        CHECK(std::fabs(p2->verify_ms[7] - 36.0) < 0.5, "32K bucket should converge to 36 ms (got %.2f)", p2->verify_ms[7]);
+        CHECK(std::fabs(p0->verify_ms[7] - q8.verify_ms[7] * 0.90) < 1e-6, "bucket 0 polluted by 32K");
+
+        /* Q8 maybe_probe with hold_already_paid=true: NEVER probes downward from K=6, still probes UPWARD from K=3 */
+        StrataDFlash2SlotAccept sl{};
+        strata_dflash2_slot_accept_reset(&sl);
+        sl.cycles = 20U;
+        const float hi_c[6] = {0.92f, 0.91f, 0.90f, 0.89f, 0.88f, 0.87f};
+        /* M=2,3,4 have 0 samples in bk, yet cur=6 must NOT be chopped down! */
+        const uint32_t stay6 = strata_dflash2_vcap_maybe_probe(&bk, 256U, &sl, hi_c, true, false, 6U, 6U, true);
+        CHECK(stay6 == 6U, "Q8 maybe_probe must not probe downward from K=6 (got %u)", stay6);
+        /* Stale slow M=7 still triggers upward probe from cur=3 */
+        StrataDFlash2VcapCtxBank bk_up{};
+        strata_dflash2_vcap_bank_init(&bk_up, &q8, STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK, true);
+        for (int i = 0; i < 4; ++i) {
+            strata_dflash2_vcap_bank_observe_verify(&bk_up, 256U, 4U, 14.0);
+            strata_dflash2_vcap_bank_observe_verify(&bk_up, 256U, 7U, 28.0);
+        }
+        bk_up.clock_ms += 5000.0;
+        const uint32_t up = strata_dflash2_vcap_maybe_probe(&bk_up, 256U, &sl, hi_c, true, false, 6U, 3U, true);
+        CHECK(up > 3U, "Q8 maybe_probe must still probe upward on stale high M (got %u)", up);
+        std::printf("  [7h] Bayesian verify scale (M1=%.2f=0.9x, slope67=%.2f) + upward-only probe (K6->%u, K3->%u) : PASS\n",
+                    p0->verify_ms[1], slope67, stay6, up);
+    }
+}
+
 } /* namespace */
 
 int main(int argc, char** argv) {
@@ -1683,6 +2219,9 @@ int main(int argc, char** argv) {
     run_test_2_cpu_oracle_and_sidecar_parity(hf_dir, out_path);
     run_test_3_exact_block_verification();
     run_test_4_vcap_m5_max();
+    run_test_5_qwen4_causal_dflash2();
+    run_test_6_shared_cost_vcap_bank();
+    run_test_7_vcap_quant_profiles();
 
     std::printf("\n============================================================\n");
     std::printf("test_dflash2 SUMMARY: %d PASS, %d FAIL\n", g_pass, g_fail);

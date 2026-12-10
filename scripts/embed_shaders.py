@@ -20,6 +20,8 @@ ASSETS = [
     ("strata_dflash2.h",                     "include/strata_dflash2.h"),
     ("strata_inkling2_vision_kernels.metal", "src/gpu/strata_inkling2_vision_kernels.metal"),
     ("strata_inkling2_vision.h",             "include/strata_inkling2_vision.h"),
+    ("strata_qwen4_vision_kernels.metal",    "src/gpu/strata_qwen4_vision_kernels.metal"),
+    ("strata_qwen4_vision.h",                "include/strata_qwen4_vision.h"),
 ]
 
 def main() -> int:

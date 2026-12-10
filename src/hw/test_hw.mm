@@ -271,6 +271,30 @@ int main(int argc, char** argv) {
         epochs[i] = 100U + i;
     }
 
+    /* Untimed warmup: fault in MTLIOFileHandle / MTLIOCommandQueue / shared-event listener /
+     * GCD lane code & ring ready-table pages before the timed `ru_majflt == 0` measurement
+     * (prevents cold executable/dylib page faults right after memory-heavy suites like `test_gpu`). */
+    {
+        const uint64_t warm_offs[4]   = {0ULL, STRATA_LBA_ALIGN_BYTES, 2ULL * STRATA_LBA_ALIGN_BYTES, 3ULL * STRATA_LBA_ALIGN_BYTES};
+        const size_t   warm_sizes[4]  = {STRATA_LBA_ALIGN_BYTES, STRATA_LBA_ALIGN_BYTES, STRATA_LBA_ALIGN_BYTES, STRATA_LBA_ALIGN_BYTES};
+        const uint32_t warm_slots[4]  = {0U, 1U, 2U, 3U};
+        const uint32_t warm_epochs[4] = {1U, 2U, 3U, 4U};
+        HW_REQUIRE(strata_hw_ring_stream_extents(hw, ring_path, warm_offs, warm_sizes,
+                                                 warm_slots, warm_epochs, 4U, true, nullptr) == 0);
+        uint32_t* warm_ready = strata_hw_ring_get_ready_table(hw);
+        for (uint32_t i = 0; i < 4U; ++i) {
+            double warm_wait_us = 0.0;
+            HW_REQUIRE(strata_hw_ring_wait_slot(hw, i, warm_epochs[i], &warm_wait_us) == 0);
+            HW_REQUIRE(warm_ready[i] == warm_epochs[i]);
+        }
+        const uint32_t warm_async_ep[1] = {5U};
+        HW_REQUIRE(strata_hw_ring_stream_extents(hw, ring_path, warm_offs, warm_sizes,
+                                                 warm_slots, warm_async_ep, 1U, false, nullptr) == 0);
+        double warm_async_wait_us = 0.0;
+        HW_REQUIRE(strata_hw_ring_wait_slot(hw, 0U, warm_async_ep[0], &warm_async_wait_us) == 0);
+        HW_REQUIRE(warm_ready[0] == warm_async_ep[0]);
+    }
+
     StrataRingIoMetrics rm_sync{};
     HW_REQUIRE(strata_hw_ring_stream_extents(hw, ring_path, offs.data(), sizes.data(),
                                              slots.data(), epochs.data(), 16U, true, &rm_sync) == 0);
@@ -312,9 +336,6 @@ int main(int argc, char** argv) {
     StrataAneProbe* probe_qw = strata_ane_probe_init(kQwenD, 256U, 512U, 4U);
     HW_REQUIRE(probe_ds && probe_qw);
 
-    struct rusage ru_probe0{};
-    getrusage(RUSAGE_SELF, &ru_probe0);
-
     double sqnr_ds_db = 0.0, sqnr_qw_db = 0.0;
     bool plan_all_ane_ds = false, plan_all_ane_qw = false;
     int rc_ver_ds = strata_ane_probe_verify_vs_sme2(probe_ds, &sqnr_ds_db, &plan_all_ane_ds);
@@ -329,12 +350,21 @@ int main(int argc, char** argv) {
 
     std::vector<uint16_t> hidden_ds((size_t)kBatchB * kDeepSeekD, 0x3800U);
     std::vector<float> scores_ds(4U * 384U, 0.0f);
+    std::vector<uint16_t> hidden_qw((size_t)kBatchB * kQwenD, 0x3800U);
+    std::vector<float> scores_qw(4U * 512U, 0.0f);
     bool ran_ane_ds = false;
+    bool ran_ane_qw = false;
     double dummy_us = 0.0;
+    /* Warm up both probes & working buffers before taking the steady-state `ru_majflt == 0` snapshot */
     for (uint32_t w = 0; w < 4U; ++w) {
         HW_REQUIRE(strata_ane_probe_predict_window(probe_ds, w, hidden_ds.data(), kBatchB,
                                                    scores_ds.data(), &dummy_us, &ran_ane_ds) == 0);
+        HW_REQUIRE(strata_ane_probe_predict_window(probe_qw, w, hidden_qw.data(), kBatchB,
+                                                   scores_qw.data(), &dummy_us, &ran_ane_qw) == 0);
     }
+
+    struct rusage ru_probe0{};
+    getrusage(RUSAGE_SELF, &ru_probe0);
 
     double sum_ds_us = 0.0;
     constexpr int kProbeIters = 50;
@@ -348,13 +378,6 @@ int main(int argc, char** argv) {
     }
     double avg_ds_probe_us = sum_ds_us / kProbeIters;
 
-    std::vector<uint16_t> hidden_qw((size_t)kBatchB * kQwenD, 0x3800U);
-    std::vector<float> scores_qw(4U * 512U, 0.0f);
-    bool ran_ane_qw = false;
-    for (uint32_t w = 0; w < 4U; ++w) {
-        HW_REQUIRE(strata_ane_probe_predict_window(probe_qw, w, hidden_qw.data(), kBatchB,
-                                                   scores_qw.data(), &dummy_us, &ran_ane_qw) == 0);
-    }
     double sum_qw_us = 0.0;
     for (int it = 0; it < kProbeIters; ++it) {
         double l_us = 0.0;

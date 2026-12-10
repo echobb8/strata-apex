@@ -263,6 +263,233 @@ static inline void quantize_group_f32(
     }
 }
 
+/* ============================================================================
+ * 1b. Exact Q8_0 (gs=64) & NVFP4 (E2M1 + F8_E4M3FN blk-16 + F32 outer scale)
+ *     100% bit-identical to `src/model/strata_inkling2_convert.cpp`!
+ * ============================================================================ */
+
+struct SqfFp8LutTables {
+    float e4m3[256];
+
+    SqfFp8LutTables() {
+        for (uint32_t c = 0; c < 256u; ++c) {
+            const float sign = (c & 0x80u) ? -1.0f : 1.0f;
+            const uint32_t exp  = (c >> 3) & 0xFu;
+            const uint32_t mant = c & 0x7u;
+            if (exp == 0u) {
+                e4m3[c] = sign * static_cast<float>(mant) * 0.001953125f; /* mant * 2^-9 */
+            } else if (exp == 15u && mant == 7u) {
+                e4m3[c] = std::numeric_limits<float>::quiet_NaN();
+            } else {
+                const float v = (1.0f + static_cast<float>(mant) * 0.125f) *
+                                std::ldexp(1.0f, static_cast<int>(exp) - 7);
+                e4m3[c] = sign * v;
+            }
+        }
+    }
+};
+
+static const SqfFp8LutTables& sqf_get_fp8_luts() {
+    static const SqfFp8LutTables kLuts;
+    return kLuts;
+}
+
+static inline uint8_t sqf_f32_to_e4m3fn_pos(float x) {
+    if (!(x > 0.0f) || !std::isfinite(x)) return 0u;
+    if (x >= 448.0f) return 0x7Eu;
+    if (x < 0.015625f) {
+        uint32_t m = static_cast<uint32_t>(std::nearbyintf(x * 512.0f));
+        if (m > 8u) m = 8u;
+        return static_cast<uint8_t>(m);
+    }
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &x, sizeof(bits));
+    int32_t  e4     = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 7;
+    uint32_t mant23 = bits & 0x7FFFFFu;
+    uint32_t top3   = mant23 >> 20;
+    uint32_t rem    = mant23 & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (top3 & 1u) != 0u)) {
+        ++top3;
+        if (top3 == 8u) {
+            top3 = 0u;
+            ++e4;
+        }
+    }
+    if (e4 <= 0) return 0u;
+    uint32_t code = (static_cast<uint32_t>(e4) << 3) | top3;
+    if (code > 0x7Eu) code = 0x7Eu;
+    return static_cast<uint8_t>(code);
+}
+
+static inline uint8_t sqf_f32_to_e2m1_nibble(float v) {
+    const uint8_t sign = (v < 0.0f) ? 8u : 0u;
+    const float a = std::fabs(v);
+    uint8_t mag = 0u;
+    if (a > 0.25f) {
+        if (a < 0.75f)       mag = 1u;
+        else if (a <= 1.25f) mag = 2u;
+        else if (a < 1.75f)  mag = 3u;
+        else if (a <= 2.50f) mag = 4u;
+        else if (a < 3.50f)  mag = 5u;
+        else if (a <= 5.00f) mag = 6u;
+        else                 mag = 7u;
+    }
+    return static_cast<uint8_t>(sign | mag);
+}
+
+static bool sqf_quantize_f32_expert_to_nvfp4(
+    const float* src_f32,
+    uint32_t     rows,
+    uint32_t     cols,
+    uint8_t*     dst_w,
+    uint8_t*     dst_s,
+    float*       dst_outer_scale
+) {
+    if ((cols % 16u) != 0u) return false;
+    const SqfFp8LutTables& lut = sqf_get_fp8_luts();
+    const uint64_t total = static_cast<uint64_t>(rows) * cols;
+    float expert_amax = 0.0f;
+#if defined(__aarch64__)
+    uint64_t i = 0;
+    float32x4_t vmax4 = vdupq_n_f32(0.0f);
+    const uint32x4_t v_exp_mask = vdupq_n_u32(0x7F800000u);
+    uint32x4_t bad_acc = vdupq_n_u32(0);
+    for (; i + 4 <= total; i += 4) {
+        float32x4_t v = vld1q_f32(src_f32 + i);
+        bad_acc = vorrq_u32(bad_acc, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), v_exp_mask), v_exp_mask));
+        vmax4 = vmaxq_f32(vmax4, vabsq_f32(v));
+    }
+    if (vmaxvq_u32(bad_acc) != 0u) return false;
+    expert_amax = vmaxvq_f32(vmax4);
+    for (; i < total; ++i) {
+        const float v = src_f32[i];
+        if (!std::isfinite(v)) return false;
+        const float a = std::fabs(v);
+        if (a > expert_amax) expert_amax = a;
+    }
+#else
+    for (uint64_t i = 0; i < total; ++i) {
+        const float v = src_f32[i];
+        if (!std::isfinite(v)) return false;
+        const float a = std::fabs(v);
+        if (a > expert_amax) expert_amax = a;
+    }
+#endif
+    if (!(expert_amax > 0.0f)) {
+        *dst_outer_scale = 0.0f;
+        std::memset(dst_w, 0, static_cast<size_t>(rows) * (cols / 2u));
+        std::memset(dst_s, 0, static_cast<size_t>(rows) * (cols / 16u));
+        return true;
+    }
+    const float outer_scale = expert_amax / (6.0f * 448.0f);
+    if (!std::isfinite(outer_scale) || !(outer_scale > 0.0f)) return false;
+    *dst_outer_scale = outer_scale;
+    const float inv_6_outer = 1.0f / (6.0f * outer_scale);
+
+    const uint64_t blk16_total = static_cast<uint64_t>(rows) * (cols / 16u);
+    for (uint64_t b16 = 0; b16 < blk16_total; ++b16) {
+        const float* vp16 = src_f32 + b16 * 16ULL;
+        uint8_t*     dw8  = dst_w + b16 * 8ULL;
+        float blk_amax = 0.0f;
+#if defined(__aarch64__)
+        float32x4_t m0 = vmaxq_f32(vabsq_f32(vld1q_f32(vp16 + 0)), vabsq_f32(vld1q_f32(vp16 + 4)));
+        float32x4_t m1 = vmaxq_f32(vabsq_f32(vld1q_f32(vp16 + 8)), vabsq_f32(vld1q_f32(vp16 + 12)));
+        blk_amax = vmaxvq_f32(vmaxq_f32(m0, m1));
+#else
+        for (int j = 0; j < 16; ++j) {
+            const float a = std::fabs(vp16[j]);
+            if (a > blk_amax) blk_amax = a;
+        }
+#endif
+        const uint8_t sc_byte = sqf_f32_to_e4m3fn_pos(blk_amax * inv_6_outer);
+        dst_s[b16] = sc_byte;
+        if (sc_byte == 0u) {
+            std::memset(dw8, 0, 8);
+            continue;
+        }
+        const float inv_sc = 1.0f / (lut.e4m3[sc_byte] * outer_scale);
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t n0 = sqf_f32_to_e2m1_nibble(vp16[k * 2 + 0] * inv_sc);
+            const uint8_t n1 = sqf_f32_to_e2m1_nibble(vp16[k * 2 + 1] * inv_sc);
+            dw8[k] = static_cast<uint8_t>((n0 & 0xFu) | ((n1 & 0xFu) << 4));
+        }
+    }
+    return true;
+}
+
+static inline void quantize_group_f32_to_q8(
+    const float* src_f32,
+    uint32_t     g_len,
+    int8_t*      dst_i8,
+    uint16_t*    dst_scale
+) {
+    float max_abs = 0.0f;
+#if defined(__aarch64__)
+    if (g_len == 64u) {
+        float32x4_t vmax4 = vdupq_n_f32(0.0f);
+        for (int k = 0; k < 16; ++k) {
+            vmax4 = vmaxq_f32(vmax4, vabsq_f32(vld1q_f32(src_f32 + k * 4)));
+        }
+        max_abs = vmaxvq_f32(vmax4);
+    } else
+#endif
+    {
+        for (uint32_t i = 0; i < g_len; ++i) {
+            float ax = std::fabs(src_f32[i]);
+            if (ax > max_abs) max_abs = ax;
+        }
+    }
+    const uint16_t scale_h = f32_to_fp16_fast(max_abs * (1.0f / 127.0f));
+    *dst_scale = scale_h;
+    const float scale_eff = fp16_to_f32_fast(scale_h);
+    if (!(scale_eff > 0.0f)) {
+        std::memset(dst_i8, 0, g_len);
+        return;
+    }
+    const float inv_s = 1.0f / scale_eff;
+#if defined(__aarch64__)
+    if (g_len == 64u) {
+        const float32x4_t v_invs = vdupq_n_f32(inv_s);
+        const float32x4_t v_lo   = vdupq_n_f32(-127.0f);
+        const float32x4_t v_hi   = vdupq_n_f32(127.0f);
+        for (int k = 0; k < 16; ++k) {
+            float32x4_t qf = vrndnq_f32(vmulq_f32(vld1q_f32(src_f32 + k * 4), v_invs));
+            qf = vminq_f32(v_hi, vmaxq_f32(v_lo, qf));
+            int32x4_t qi = vcvtq_s32_f32(qf);
+            dst_i8[k * 4 + 0] = static_cast<int8_t>(vgetq_lane_s32(qi, 0));
+            dst_i8[k * 4 + 1] = static_cast<int8_t>(vgetq_lane_s32(qi, 1));
+            dst_i8[k * 4 + 2] = static_cast<int8_t>(vgetq_lane_s32(qi, 2));
+            dst_i8[k * 4 + 3] = static_cast<int8_t>(vgetq_lane_s32(qi, 3));
+        }
+        return;
+    }
+#endif
+    for (uint32_t i = 0; i < g_len; ++i) {
+        float qf = std::nearbyintf(src_f32[i] * inv_s);
+        if (qf < -127.0f) qf = -127.0f;
+        else if (qf > 127.0f) qf = 127.0f;
+        dst_i8[i] = static_cast<int8_t>(qf);
+    }
+}
+
+static inline void quantize_group64_bf16_to_q8(
+    const uint16_t* src_bf16,
+    int8_t*         dst_i8,
+    uint16_t*       dst_scale
+) {
+    float vals[64];
+#if defined(__aarch64__)
+    for (int k = 0; k < 8; ++k) {
+        uint16x8_t bf = vld1q_u16(src_bf16 + k * 8);
+        vst1q_f32(vals + k * 8 + 0, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(bf), 16)));
+        vst1q_f32(vals + k * 8 + 4, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(bf), 16)));
+    }
+#else
+    for (int i = 0; i < 64; ++i) vals[i] = bf16_to_f32_scalar(src_bf16[i]);
+#endif
+    quantize_group_f32_to_q8(vals, 64u, dst_i8, dst_scale);
+}
+
 static double current_peak_rss_gib() {
     struct rusage ru;
     if (getrusage(RUSAGE_SELF, &ru) != 0) return 0.0;
@@ -1139,7 +1366,11 @@ enum TargetKind {
     TGT_PLE_SHARD           = 3,
     TGT_PLE_CHK_MULTIPLIERS = 4,
     TGT_PLE_CHK_OFFSETS     = 5,
-    TGT_PLE_CHK_VOCABS      = 6
+    TGT_PLE_CHK_VOCABS      = 6,
+    TGT_UMA_Q8_MAT          = 7,
+    TGT_UMA_NVFP4           = 8,
+    TGT_UMA_SLICE_Q8        = 9,
+    TGT_UMA_SLICE_Q4        = 10
 };
 
 struct TargetSpec {
@@ -1151,6 +1382,7 @@ struct TargetSpec {
     StrataQwenFlashQuantMatrix qm{};
     StrataQwenFlashTensorSlice slice{};
     uint32_t                   ple_shard_idx = 0;
+    uint32_t                   num_experts   = 0; /* For TGT_UMA_NVFP4 */
 };
 
 class TargetRegistry {
@@ -1158,21 +1390,44 @@ public:
     std::vector<TargetSpec>                   specs;
     std::unordered_map<std::string, uint32_t> name_to_id;
 
-    void add_q4(const std::string& name, uint32_t part_id, const StrataQwenFlashQuantMatrix& qm, bool is_mtp) {
+    void add_qmat(
+        const std::string& name,
+        uint32_t part_id,
+        const StrataQwenFlashQuantMatrix& qm,
+        uint32_t num_experts,
+        bool is_mtp
+    ) {
         TargetSpec s{};
-        s.id      = static_cast<uint32_t>(specs.size());
-        s.kind    = TGT_UMA_Q4;
-        s.part_id = part_id;
-        s.is_mtp  = is_mtp;
-        s.qm      = qm;
+        s.id          = static_cast<uint32_t>(specs.size());
+        s.part_id     = part_id;
+        s.is_mtp      = is_mtp;
+        s.qm          = qm;
+        s.num_experts = num_experts;
+        if (sqf_qmat_is_nvfp4(&qm)) {
+            s.kind = TGT_UMA_NVFP4;
+        } else if (sqf_qmat_is_q8(&qm)) {
+            s.kind = TGT_UMA_Q8_MAT;
+        } else {
+            s.kind = TGT_UMA_Q4;
+        }
         specs.push_back(s);
         name_to_id[name] = s.id;
+    }
+
+    void add_q4(const std::string& name, uint32_t part_id, const StrataQwenFlashQuantMatrix& qm, bool is_mtp) {
+        add_qmat(name, part_id, qm, 0u, is_mtp);
     }
 
     void add_f16(const std::string& name, uint32_t part_id, const StrataQwenFlashTensorSlice& sl, bool is_mtp) {
         TargetSpec s{};
         s.id      = static_cast<uint32_t>(specs.size());
-        s.kind    = TGT_UMA_F16;
+        if (sl.dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0) {
+            s.kind = TGT_UMA_SLICE_Q8;
+        } else if (sl.dtype == STRATA_QWEN_FLASH_DTYPE_Q4_A) {
+            s.kind = TGT_UMA_SLICE_Q4;
+        } else {
+            s.kind = TGT_UMA_F16;
+        }
         s.part_id = part_id;
         s.is_mtp  = is_mtp;
         s.slice   = sl;
@@ -1240,6 +1495,7 @@ static void register_mixer_targets(
 static void register_decoder_layer_targets(
     TargetRegistry& reg,
     const std::string& lp,
+    const StrataQwenFlashConfig& cfg,
     const StrataQwenFlashLayerDesc& ld,
     const StrataQwenFlashPleHeader& ple_hdr,
     bool is_mtp
@@ -1295,8 +1551,8 @@ static void register_decoder_layer_targets(
 
     const std::string mp = lp + "mlp.";
     reg.add_f16(mp + "gate.weight",                    p, ld.moe_router_gate,    is_mtp);
-    reg.add_q4(mp + "experts.gate_up_proj",            p, ld.moe_experts_gate_up, is_mtp);
-    reg.add_q4(mp + "experts.down_proj",               p, ld.moe_experts_down,    is_mtp);
+    reg.add_qmat(mp + "experts.gate_up_proj",          p, ld.moe_experts_gate_up, cfg.num_experts, is_mtp);
+    reg.add_qmat(mp + "experts.down_proj",             p, ld.moe_experts_down,    cfg.num_experts, is_mtp);
     /* Alias fallback in case a synthetic checkpoint appends `.weight` to 3D expert tensors */
     reg.name_to_id[mp + "experts.gate_up_proj.weight"] = reg.name_to_id[mp + "experts.gate_up_proj"];
     reg.name_to_id[mp + "experts.down_proj.weight"]    = reg.name_to_id[mp + "experts.down_proj"];
@@ -1319,17 +1575,17 @@ static void build_target_registry(
 
     for (uint32_t l = 0; l < p0.num_part0_layers; ++l) {
         register_decoder_layer_targets(
-            reg, "model.layers." + std::to_string(l) + ".", p0.layers[l], ple, false);
+            reg, "model.layers." + std::to_string(l) + ".", cfg, p0.layers[l], ple, false);
     }
     for (uint32_t i = 0; i < p1.num_part1_layers; ++i) {
         uint32_t gl = p1.first_global_layer_idx + i;
         register_decoder_layer_targets(
-            reg, "model.layers." + std::to_string(gl) + ".", p1.layers[i], ple, false);
+            reg, "model.layers." + std::to_string(gl) + ".", cfg, p1.layers[i], ple, false);
     }
 
     register_mixer_targets(reg, "model.hyper_connection_mixer.", 1u, p1.final_mixer, false);
     if (!cfg.tie_word_embeddings) {
-        reg.add_q4("lm_head.weight", 1u, p1.lm_head, false);
+        reg.add_qmat("lm_head.weight", 1u, p1.lm_head, 0u, false);
     }
 
     if (cfg.has_mtp && p1.mtp.enabled) {
@@ -1338,7 +1594,7 @@ static void build_target_registry(
         reg.add_f32("mtp.pre_fc_norm_hidden.weight",    1u, p1.mtp.pre_fc_norm_hidden,    true, true);
         reg.add_f16("mtp.fc_embedding.weight",          1u, p1.mtp.fc_embedding,                true);
         reg.add_f16("mtp.fc_hidden.weight",             1u, p1.mtp.fc_hidden,                   true);
-        register_decoder_layer_targets(reg, "mtp.layers.0.", p1.mtp.layer0, ple, true);
+        register_decoder_layer_targets(reg, "mtp.layers.0.", cfg, p1.mtp.layer0, ple, true);
         register_mixer_targets(reg, "mtp.hyper_connection_mixer.", 1u, p1.mtp.mixer, true);
     }
 }
@@ -1480,10 +1736,10 @@ struct ShardConverter {
         return true;
     }
 
-    bool convert_q4_target(int shard_fd, const SafetensorEntry& ent, const TargetSpec& spec) {
-        const uint64_t rows = spec.qm.rows_logical;
-        const uint64_t cols = spec.qm.cols;
-        const uint64_t gs   = spec.qm.group_size;
+    bool convert_q4_mat_impl(int shard_fd, const SafetensorEntry& ent, uint32_t part_id, const StrataQwenFlashQuantMatrix& qm) {
+        const uint64_t rows = qm.rows_logical;
+        const uint64_t cols = qm.cols;
+        const uint64_t gs   = qm.group_size;
         const uint64_t elems = shape_elems(ent.shape);
         const uint64_t bpe   = dtype_bpe(ent.dtype);
         if (gs != 64ULL || (cols % 64ULL) != 0ULL || elems != rows * cols ||
@@ -1494,7 +1750,7 @@ struct ShardConverter {
             return false;
         }
 
-        const int      out_fd         = part_fds[spec.part_id];
+        const int      out_fd         = part_fds[part_id];
         const uint64_t in_row_bytes   = cols * bpe;
         const uint64_t w_row_bytes    = cols / 2ULL;              /* 8 nibbles -> 4B = 0.5B/elem */
         const uint64_t groups_per_row = cols / 64ULL;
@@ -1556,16 +1812,294 @@ struct ShardConverter {
             }
 
             if (!pwrite_exact(out_fd, w_base, static_cast<size_t>(batch_rows * w_row_bytes),
-                              spec.qm.weight_off + row_done * w_row_bytes) ||
+                              qm.weight_off + row_done * w_row_bytes) ||
                 !pwrite_exact(out_fd, s_base, static_cast<size_t>(batch_rows * sb_row_bytes),
-                              spec.qm.scales_off + row_done * sb_row_bytes) ||
+                              qm.scales_off + row_done * sb_row_bytes) ||
                 !pwrite_exact(out_fd, b_base, static_cast<size_t>(batch_rows * sb_row_bytes),
-                              spec.qm.biases_off + row_done * sb_row_bytes)) {
+                              qm.biases_off + row_done * sb_row_bytes)) {
                 return false;
             }
             row_done += batch_rows;
         }
         return true;
+    }
+
+    bool convert_q4_target(int shard_fd, const SafetensorEntry& ent, const TargetSpec& spec) {
+        return convert_q4_mat_impl(shard_fd, ent, spec.part_id, spec.qm);
+    }
+
+    bool convert_q4_slice_target(int shard_fd, const SafetensorEntry& ent, const TargetSpec& spec) {
+        const StrataQwenFlashQuantMatrix qm = sqf_q4_slice_as_qmat(&spec.slice);
+        return convert_q4_mat_impl(shard_fd, ent, spec.part_id, qm);
+    }
+
+    bool convert_q8_mat_impl(int shard_fd, const SafetensorEntry& ent, uint32_t part_id, const StrataQwenFlashQuantMatrix& qm) {
+        const uint64_t rows  = qm.rows_logical;
+        const uint64_t cols  = qm.cols;
+        const uint64_t gs    = qm.group_size;
+        const uint64_t elems = shape_elems(ent.shape);
+        const uint64_t bpe   = dtype_bpe(ent.dtype);
+        if (gs != 64ULL || (cols % 64ULL) != 0ULL || elems != rows * cols ||
+            bpe == 0 || ent.byte_len != elems * bpe || ent.shape.empty() || ent.shape.back() != cols) {
+            std::fprintf(stderr, "[flash-stream] ERROR: Q8_0 shape/size mismatch on '%s' (got %llu elems, expected [%llu, %llu])\n",
+                         ent.canon_name.c_str(), static_cast<unsigned long long>(elems),
+                         static_cast<unsigned long long>(rows), static_cast<unsigned long long>(cols));
+            return false;
+        }
+
+        const int      out_fd         = part_fds[part_id];
+        const uint64_t in_row_bytes   = cols * bpe;
+        const uint64_t w_row_bytes    = cols;
+        const uint64_t groups_per_row = cols / 64ULL;
+        const uint64_t s_row_bytes    = groups_per_row * 2ULL;
+
+        uint64_t max_rows = in_buf.size() / in_row_bytes;
+        max_rows = std::min<uint64_t>(max_rows, out_w_buf.size() / w_row_bytes);
+        max_rows = std::min<uint64_t>(max_rows, out_s_buf.size() / s_row_bytes);
+        if (max_rows == 0) return false;
+
+        uint64_t row_done = 0;
+        while (row_done < rows) {
+            const uint64_t batch_rows = std::min<uint64_t>(max_rows, rows - row_done);
+            if (!pread_exact(shard_fd, in_buf.data(), static_cast<size_t>(batch_rows * in_row_bytes),
+                             ent.abs_offset + row_done * in_row_bytes)) {
+                return false;
+            }
+
+            int8_t*   w_base = reinterpret_cast<int8_t*>(out_w_buf.data());
+            uint16_t* s_base = reinterpret_cast<uint16_t*>(out_s_buf.data());
+            const uint64_t grain = std::max<uint64_t>(1ULL, std::min<uint64_t>(64ULL, batch_rows / (pool->num_threads() * 4ULL + 1ULL)));
+
+            if (ent.dtype == ST_BF16) {
+                const uint16_t* src_bf = reinterpret_cast<const uint16_t*>(in_buf.data());
+                pool->parallel_for_rows(batch_rows, grain, [&](uint64_t r0, uint64_t r1) {
+                    for (uint64_t r = r0; r < r1; ++r) {
+                        const uint16_t* s_row = src_bf + r * cols;
+                        int8_t*         q_row = w_base + r * w_row_bytes;
+                        uint16_t*       sc_r  = s_base + r * groups_per_row;
+                        for (uint64_t g = 0; g < groups_per_row; ++g) {
+                            quantize_group64_bf16_to_q8(s_row + g * 64ULL, q_row + g * 64ULL, &sc_r[g]);
+                        }
+                    }
+                });
+            } else {
+                const uint8_t* src_raw = in_buf.data();
+                pool->parallel_for_rows(batch_rows, grain, [&](uint64_t r0, uint64_t r1) {
+                    float tmp[64];
+                    for (uint64_t r = r0; r < r1; ++r) {
+                        int8_t*   q_row = w_base + r * w_row_bytes;
+                        uint16_t* sc_r  = s_base + r * groups_per_row;
+                        for (uint64_t g = 0; g < groups_per_row; ++g) {
+                            const uint64_t base_c = r * cols + g * 64ULL;
+                            if (ent.dtype == ST_F16) {
+                                const uint16_t* p16 = reinterpret_cast<const uint16_t*>(src_raw) + base_c;
+                                for (int j = 0; j < 64; ++j) tmp[j] = fp16_to_f32_fast(p16[j]);
+                            } else {
+                                const float* pf = reinterpret_cast<const float*>(src_raw) + base_c;
+                                std::memcpy(tmp, pf, 64 * sizeof(float));
+                            }
+                            quantize_group_f32_to_q8(tmp, 64u, q_row + g * 64ULL, &sc_r[g]);
+                        }
+                    }
+                });
+            }
+
+            if (!pwrite_exact(out_fd, w_base, static_cast<size_t>(batch_rows * w_row_bytes),
+                              qm.weight_off + row_done * w_row_bytes) ||
+                !pwrite_exact(out_fd, s_base, static_cast<size_t>(batch_rows * s_row_bytes),
+                              qm.scales_off + row_done * s_row_bytes)) {
+                return false;
+            }
+            row_done += batch_rows;
+        }
+        return true;
+    }
+
+    bool convert_q8_mat_target(int shard_fd, const SafetensorEntry& ent, const TargetSpec& spec) {
+        return convert_q8_mat_impl(shard_fd, ent, spec.part_id, spec.qm);
+    }
+
+    bool convert_q8_slice_target(int shard_fd, const SafetensorEntry& ent, const TargetSpec& spec) {
+        uint64_t wb = 0ULL, sb = 0ULL;
+        sqf_q8_slice_layout(spec.slice.shape0, spec.slice.shape1, &wb, &sb);
+        StrataQwenFlashQuantMatrix qm{};
+        qm.weight_off   = spec.slice.offset;
+        qm.weight_bytes = wb;
+        qm.scales_off   = spec.slice.offset + wb;
+        qm.scales_bytes = sb;
+        qm.rows_logical = spec.slice.shape0;
+        qm.rows_padded  = spec.slice.shape0;
+        qm.cols         = spec.slice.shape1;
+        qm.group_size   = STRATA_QWEN_FLASH_QUANT_GROUP_SIZE;
+        return convert_q8_mat_impl(shard_fd, ent, spec.part_id, qm);
+    }
+
+    bool convert_nvfp4_target(int shard_fd, const SafetensorEntry& ent, const TargetSpec& spec) {
+        const uint32_t E = spec.num_experts;
+        const uint64_t total_rows = spec.qm.rows_logical;
+        const uint64_t cols = spec.qm.cols;
+        const uint64_t elems = shape_elems(ent.shape);
+        const uint64_t bpe   = dtype_bpe(ent.dtype);
+        if (E == 0u || (total_rows % E) != 0ULL || spec.qm.group_size != STRATA_QWEN_FLASH_NVFP4_BLOCK_SIZE ||
+            (cols % 16ULL) != 0ULL || elems != total_rows * cols ||
+            bpe == 0 || ent.byte_len != elems * bpe || ent.shape.empty() || ent.shape.back() != cols) {
+            std::fprintf(stderr, "[flash-stream] ERROR: NVFP4 shape/size mismatch on '%s' (E=%u, got %llu elems, expected [%llu, %llu])\n",
+                         ent.canon_name.c_str(), E, static_cast<unsigned long long>(elems),
+                         static_cast<unsigned long long>(total_rows), static_cast<unsigned long long>(cols));
+            return false;
+        }
+
+        const uint64_t rows_per_exp = total_rows / E;
+        const uint64_t exp_elems    = rows_per_exp * cols;
+        const uint64_t in_exp_bytes = exp_elems * bpe;
+        const uint64_t w_exp_bytes  = rows_per_exp * (cols / 2ULL);
+        const uint64_t s_exp_bytes  = rows_per_exp * (cols / 16ULL);
+        const uint64_t blk16_per_exp = exp_elems / 16ULL;
+        const int      out_fd       = part_fds[spec.part_id];
+        const SqfFp8LutTables& lut  = sqf_get_fp8_luts();
+
+        uint64_t max_exp = in_buf.size() / in_exp_bytes;
+        max_exp = std::min<uint64_t>(max_exp, out_w_buf.size() / w_exp_bytes);
+        max_exp = std::min<uint64_t>(max_exp, out_s_buf.size() / s_exp_bytes);
+        if (max_exp == 0ULL) return false;
+
+        std::vector<float> outer_scales(E, 0.0f);
+        std::atomic<bool>  any_err{false};
+
+        uint64_t exp_done = 0ULL;
+        while (exp_done < E) {
+            const uint64_t batch_e = std::min<uint64_t>(max_exp, static_cast<uint64_t>(E) - exp_done);
+            if (!pread_exact(shard_fd, in_buf.data(), static_cast<size_t>(batch_e * in_exp_bytes),
+                             ent.abs_offset + exp_done * in_exp_bytes)) {
+                return false;
+            }
+
+            const uint8_t* src_raw = in_buf.data();
+            uint8_t*       dst_w0  = out_w_buf.data();
+            uint8_t*       dst_s0  = out_s_buf.data();
+
+            pool->parallel_for_rows(batch_e, 1ULL, [&](uint64_t b0, uint64_t b1) {
+                for (uint64_t bi = b0; bi < b1; ++bi) {
+                    const uint64_t e_idx = exp_done + bi;
+                    const uint8_t* e_src = src_raw + bi * in_exp_bytes;
+                    uint8_t*       e_w   = dst_w0 + bi * w_exp_bytes;
+                    uint8_t*       e_s   = dst_s0 + bi * s_exp_bytes;
+
+                    /* Fast NEON exact path for F32 inputs */
+                    if (ent.dtype == ST_F32) {
+                        if (!sqf_quantize_f32_expert_to_nvfp4(
+                                reinterpret_cast<const float*>(e_src),
+                                static_cast<uint32_t>(rows_per_exp),
+                                static_cast<uint32_t>(cols),
+                                e_w, e_s, &outer_scales[e_idx])) {
+                            any_err.store(true, std::memory_order_relaxed);
+                        }
+                        continue;
+                    }
+
+                    /* Pass 1: Zero-allocation exact per-expert amax & finite check (BF16/F16) */
+                    float expert_amax = 0.0f;
+                    bool  finite_ok   = true;
+                    if (ent.dtype == ST_BF16) {
+                        const uint16_t* s16 = reinterpret_cast<const uint16_t*>(e_src);
+                        for (uint64_t k = 0; k < exp_elems; ++k) {
+                            const float v = bf16_to_f32_scalar(s16[k]);
+                            if (!std::isfinite(v)) { finite_ok = false; break; }
+                            const float a = std::fabs(v);
+                            if (a > expert_amax) expert_amax = a;
+                        }
+                    } else if (ent.dtype == ST_F16) {
+                        const uint16_t* s16 = reinterpret_cast<const uint16_t*>(e_src);
+                        for (uint64_t k = 0; k < exp_elems; ++k) {
+                            const float v = fp16_to_f32_fast(s16[k]);
+                            if (!std::isfinite(v)) { finite_ok = false; break; }
+                            const float a = std::fabs(v);
+                            if (a > expert_amax) expert_amax = a;
+                        }
+                    } else {
+                        finite_ok = false;
+                    }
+                    if (!finite_ok) {
+                        any_err.store(true, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (!(expert_amax > 0.0f)) {
+                        outer_scales[e_idx] = 0.0f;
+                        std::memset(e_w, 0, static_cast<size_t>(w_exp_bytes));
+                        std::memset(e_s, 0, static_cast<size_t>(s_exp_bytes));
+                        continue;
+                    }
+
+                    const float outer_scale = expert_amax / (6.0f * 448.0f);
+                    if (!std::isfinite(outer_scale) || !(outer_scale > 0.0f)) {
+                        any_err.store(true, std::memory_order_relaxed);
+                        continue;
+                    }
+                    outer_scales[e_idx] = outer_scale;
+                    const float inv_6_outer = 1.0f / (6.0f * outer_scale);
+
+                    /* Pass 2: Per-block-16 F8_E4M3FN scale + packed E2M1 nibbles (100% strata_inkling2 match) */
+                    float vp16[16];
+                    for (uint64_t b16 = 0; b16 < blk16_per_exp; ++b16) {
+                        float blk_amax = 0.0f;
+                        if (ent.dtype == ST_BF16) {
+                            const uint16_t* p16 = reinterpret_cast<const uint16_t*>(e_src) + b16 * 16ULL;
+                            for (int j = 0; j < 16; ++j) {
+                                vp16[j] = bf16_to_f32_scalar(p16[j]);
+                                const float a = std::fabs(vp16[j]);
+                                if (a > blk_amax) blk_amax = a;
+                            }
+                        } else if (ent.dtype == ST_F16) {
+                            const uint16_t* p16 = reinterpret_cast<const uint16_t*>(e_src) + b16 * 16ULL;
+                            for (int j = 0; j < 16; ++j) {
+                                vp16[j] = fp16_to_f32_fast(p16[j]);
+                                const float a = std::fabs(vp16[j]);
+                                if (a > blk_amax) blk_amax = a;
+                            }
+                        } else {
+                            const float* pf = reinterpret_cast<const float*>(e_src) + b16 * 16ULL;
+                            for (int j = 0; j < 16; ++j) {
+                                vp16[j] = pf[j];
+                                const float a = std::fabs(vp16[j]);
+                                if (a > blk_amax) blk_amax = a;
+                            }
+                        }
+
+                        const uint8_t sc_byte = sqf_f32_to_e4m3fn_pos(blk_amax * inv_6_outer);
+                        e_s[b16] = sc_byte;
+                        uint8_t* dw8 = e_w + b16 * 8ULL;
+                        if (sc_byte == 0u) {
+                            std::memset(dw8, 0, 8);
+                            continue;
+                        }
+                        const float inv_sc = 1.0f / (lut.e4m3[sc_byte] * outer_scale);
+                        for (int k = 0; k < 8; ++k) {
+                            const uint8_t n0 = sqf_f32_to_e2m1_nibble(vp16[k * 2 + 0] * inv_sc);
+                            const uint8_t n1 = sqf_f32_to_e2m1_nibble(vp16[k * 2 + 1] * inv_sc);
+                            dw8[k] = static_cast<uint8_t>((n0 & 0xFu) | ((n1 & 0xFu) << 4));
+                        }
+                    }
+                }
+            });
+
+            if (any_err.load(std::memory_order_relaxed)) {
+                std::fprintf(stderr, "[flash-stream] ERROR: non-finite values in NVFP4 expert tensor '%s'\n",
+                             ent.canon_name.c_str());
+                return false;
+            }
+            if (!pwrite_exact(out_fd, dst_w0, static_cast<size_t>(batch_e * w_exp_bytes),
+                              spec.qm.weight_off + exp_done * w_exp_bytes) ||
+                !pwrite_exact(out_fd, dst_s0, static_cast<size_t>(batch_e * s_exp_bytes),
+                              spec.qm.scales_off + exp_done * s_exp_bytes)) {
+                return false;
+            }
+            exp_done += batch_e;
+        }
+
+        /* Write 256B-aligned float32[E] per-expert outer scales to `biases_off` */
+        std::vector<uint8_t> es_pad(static_cast<size_t>(spec.qm.biases_bytes), 0u);
+        std::memcpy(es_pad.data(), outer_scales.data(), static_cast<size_t>(E) * sizeof(float));
+        return pwrite_exact(out_fd, es_pad.data(), es_pad.size(), spec.qm.biases_off);
     }
 
     bool convert_ple_shard(int shard_fd, const SafetensorEntry& ent, uint32_t ple_shard_idx) {
@@ -1576,6 +2110,7 @@ struct ShardConverter {
         const uint32_t gs         = ple_hdr->quant_group_size;
         const uint32_t num_groups = ple_hdr->num_groups_per_row;
         const uint32_t row_bytes  = ple_hdr->row_bytes;
+        const uint32_t row_dtype  = sqf_ple_effective_row_dtype(ple_hdr);
         const uint64_t elems      = shape_elems(ent.shape);
         const uint64_t bpe        = dtype_bpe(ent.dtype);
 
@@ -1591,7 +2126,9 @@ struct ShardConverter {
         }
 
         const uint64_t in_row_bytes = static_cast<uint64_t>(head_dim) * bpe;
-        const uint64_t q_bytes      = static_cast<uint64_t>(head_dim / 2u);
+        const uint64_t q_bytes      = (row_dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0)
+                                          ? static_cast<uint64_t>(head_dim)
+                                          : static_cast<uint64_t>(head_dim / 2u);
         const uint64_t s_bytes      = static_cast<uint64_t>(num_groups * 2u);
         const uint64_t max_rows     = std::min<uint64_t>(in_buf.size() / in_row_bytes,
                                                          out_w_buf.size() / row_bytes);
@@ -1613,32 +2150,56 @@ struct ShardConverter {
             pool->parallel_for_rows(batch_rows, 512ULL, [&](uint64_t r0, uint64_t r1) {
                 float tail_f32[64];
                 for (uint64_t r = r0; r < r1; ++r) {
-                    uint8_t*  out_row = dst_base + r * row_bytes;
-                    uint32_t* q_ptr   = reinterpret_cast<uint32_t*>(out_row);
-                    uint16_t  sc_arr[STRATA_QWEN_FLASH_MAX_PLE_GROUPS];
-                    uint16_t  bi_arr[STRATA_QWEN_FLASH_MAX_PLE_GROUPS];
+                    uint8_t* out_row = dst_base + r * row_bytes;
+                    uint16_t sc_arr[STRATA_QWEN_FLASH_MAX_PLE_GROUPS];
 
-                    for (uint32_t g = 0; g < num_groups; ++g) {
-                        const uint32_t c0    = g * gs;
-                        const uint32_t g_len = std::min<uint32_t>(gs, head_dim - c0);
-                        if (ent.dtype == ST_BF16 && g_len == 64u) {
-                            const uint16_t* s_bf = reinterpret_cast<const uint16_t*>(src_raw + r * in_row_bytes) + c0;
-                            quantize_group64_bf16(s_bf, q_ptr + (c0 >> 3u), &sc_arr[g], &bi_arr[g]);
-                        } else if (ent.dtype == ST_BF16) {
-                            const uint16_t* s_bf = reinterpret_cast<const uint16_t*>(src_raw + r * in_row_bytes) + c0;
-                            for (uint32_t j = 0; j < g_len; ++j) tail_f32[j] = bf16_to_f32_scalar(s_bf[j]);
-                            quantize_group_f32(tail_f32, g_len, q_ptr + (c0 >> 3u), &sc_arr[g], &bi_arr[g]);
-                        } else if (ent.dtype == ST_F16) {
-                            const uint16_t* s_h = reinterpret_cast<const uint16_t*>(src_raw + r * in_row_bytes) + c0;
-                            for (uint32_t j = 0; j < g_len; ++j) tail_f32[j] = fp16_to_f32_fast(s_h[j]);
-                            quantize_group_f32(tail_f32, g_len, q_ptr + (c0 >> 3u), &sc_arr[g], &bi_arr[g]);
-                        } else {
-                            const float* s_f = reinterpret_cast<const float*>(src_raw + r * in_row_bytes) + c0;
-                            quantize_group_f32(s_f, g_len, q_ptr + (c0 >> 3u), &sc_arr[g], &bi_arr[g]);
+                    if (row_dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0) {
+                        int8_t* q_ptr = reinterpret_cast<int8_t*>(out_row);
+                        for (uint32_t g = 0; g < num_groups; ++g) {
+                            const uint32_t c0    = g * gs;
+                            const uint32_t g_len = std::min<uint32_t>(gs, head_dim - c0);
+                            if (ent.dtype == ST_BF16 && g_len == 64u) {
+                                const uint16_t* s_bf = reinterpret_cast<const uint16_t*>(src_raw + r * in_row_bytes) + c0;
+                                quantize_group64_bf16_to_q8(s_bf, q_ptr + c0, &sc_arr[g]);
+                            } else if (ent.dtype == ST_BF16) {
+                                const uint16_t* s_bf = reinterpret_cast<const uint16_t*>(src_raw + r * in_row_bytes) + c0;
+                                for (uint32_t j = 0; j < g_len; ++j) tail_f32[j] = bf16_to_f32_scalar(s_bf[j]);
+                                quantize_group_f32_to_q8(tail_f32, g_len, q_ptr + c0, &sc_arr[g]);
+                            } else if (ent.dtype == ST_F16) {
+                                const uint16_t* s_h = reinterpret_cast<const uint16_t*>(src_raw + r * in_row_bytes) + c0;
+                                for (uint32_t j = 0; j < g_len; ++j) tail_f32[j] = fp16_to_f32_fast(s_h[j]);
+                                quantize_group_f32_to_q8(tail_f32, g_len, q_ptr + c0, &sc_arr[g]);
+                            } else {
+                                const float* s_f = reinterpret_cast<const float*>(src_raw + r * in_row_bytes) + c0;
+                                quantize_group_f32_to_q8(s_f, g_len, q_ptr + c0, &sc_arr[g]);
+                            }
                         }
+                        std::memcpy(out_row + q_bytes, sc_arr, static_cast<size_t>(s_bytes));
+                    } else {
+                        uint32_t* q_ptr = reinterpret_cast<uint32_t*>(out_row);
+                        uint16_t  bi_arr[STRATA_QWEN_FLASH_MAX_PLE_GROUPS];
+                        for (uint32_t g = 0; g < num_groups; ++g) {
+                            const uint32_t c0    = g * gs;
+                            const uint32_t g_len = std::min<uint32_t>(gs, head_dim - c0);
+                            if (ent.dtype == ST_BF16 && g_len == 64u) {
+                                const uint16_t* s_bf = reinterpret_cast<const uint16_t*>(src_raw + r * in_row_bytes) + c0;
+                                quantize_group64_bf16(s_bf, q_ptr + (c0 >> 3u), &sc_arr[g], &bi_arr[g]);
+                            } else if (ent.dtype == ST_BF16) {
+                                const uint16_t* s_bf = reinterpret_cast<const uint16_t*>(src_raw + r * in_row_bytes) + c0;
+                                for (uint32_t j = 0; j < g_len; ++j) tail_f32[j] = bf16_to_f32_scalar(s_bf[j]);
+                                quantize_group_f32(tail_f32, g_len, q_ptr + (c0 >> 3u), &sc_arr[g], &bi_arr[g]);
+                            } else if (ent.dtype == ST_F16) {
+                                const uint16_t* s_h = reinterpret_cast<const uint16_t*>(src_raw + r * in_row_bytes) + c0;
+                                for (uint32_t j = 0; j < g_len; ++j) tail_f32[j] = fp16_to_f32_fast(s_h[j]);
+                                quantize_group_f32(tail_f32, g_len, q_ptr + (c0 >> 3u), &sc_arr[g], &bi_arr[g]);
+                            } else {
+                                const float* s_f = reinterpret_cast<const float*>(src_raw + r * in_row_bytes) + c0;
+                                quantize_group_f32(s_f, g_len, q_ptr + (c0 >> 3u), &sc_arr[g], &bi_arr[g]);
+                            }
+                        }
+                        std::memcpy(out_row + q_bytes, sc_arr, static_cast<size_t>(s_bytes));
+                        std::memcpy(out_row + q_bytes + s_bytes, bi_arr, static_cast<size_t>(s_bytes));
                     }
-                    std::memcpy(out_row + q_bytes, sc_arr, static_cast<size_t>(s_bytes));
-                    std::memcpy(out_row + q_bytes + s_bytes, bi_arr, static_cast<size_t>(s_bytes));
                 }
             });
 
@@ -1907,23 +2468,128 @@ struct MergeSlot {
     uint32_t merged_id;
 };
 
+struct RawPieceSlot {
+    uint64_t hash;
+    uint32_t id;
+};
+
 struct AddedTokenEntry {
     std::string content;
     uint32_t    id;
     bool        special;
 };
 
+static inline uint64_t fnv1a_64_bytes(const uint8_t* data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool base64_decode_strict(const char* src, size_t len, std::string& out) {
+    static const int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    out.clear();
+    if ((len & 3u) != 0u) return false;
+    out.reserve((len / 4u) * 3u);
+    for (size_t i = 0; i < len; i += 4u) {
+        const int8_t a = kDec[static_cast<uint8_t>(src[i + 0])];
+        const int8_t b = kDec[static_cast<uint8_t>(src[i + 1])];
+        const int8_t c = kDec[static_cast<uint8_t>(src[i + 2])];
+        const int8_t d = kDec[static_cast<uint8_t>(src[i + 3])];
+        if (a < 0 || b < 0 || c == -1 || d == -1) return false;
+        const uint32_t v0 = static_cast<uint32_t>(a);
+        const uint32_t v1 = static_cast<uint32_t>(b);
+        out.push_back(static_cast<char>((v0 << 2) | (v1 >> 4)));
+        if (c == -2) {
+            if (d != -2 || i + 4u != len) return false;
+            break;
+        }
+        const uint32_t v2 = static_cast<uint32_t>(c);
+        out.push_back(static_cast<char>(((v1 & 0xFu) << 4) | (v2 >> 2)));
+        if (d == -2) {
+            if (i + 4u != len) return false;
+            break;
+        }
+        const uint32_t v3 = static_cast<uint32_t>(d);
+        out.push_back(static_cast<char>(((v2 & 0x3u) << 6) | v3));
+    }
+    return true;
+}
+
 } /* anonymous namespace */
 
 struct StrataQwenFlashTokenizer {
     uint32_t                     vocab_size = 0;
+    bool                         is_tiktoken = false;
     uint32_t                     byte_token_ids[256] = {};
     std::vector<std::string>     id_to_raw_bytes;
     std::vector<uint8_t>         id_is_special;
     std::vector<MergeSlot>       merge_ht;
     uint64_t                     merge_mask = 0;
+    std::vector<RawPieceSlot>    raw_piece_ht;
+    uint64_t                     raw_piece_mask = 0;
     std::vector<AddedTokenEntry> added_sorted;
     std::vector<uint32_t>        added_by_b0[256];
+
+    inline bool lookup_raw_piece(const uint8_t* bytes, uint32_t len, uint32_t* id_out) const {
+        if (raw_piece_ht.empty() || len == 0u) return false;
+        const uint64_t h = fnv1a_64_bytes(bytes, len);
+        uint64_t idx = h & raw_piece_mask;
+        while (true) {
+            const RawPieceSlot& s = raw_piece_ht[idx];
+            if (s.id == std::numeric_limits<uint32_t>::max()) {
+                return false;
+            }
+            if (s.hash == h) {
+                const std::string& cand = id_to_raw_bytes[s.id];
+                if (cand.size() == len && std::memcmp(cand.data(), bytes, len) == 0) {
+                    *id_out = s.id;
+                    return true;
+                }
+            }
+            idx = (idx + 1ULL) & raw_piece_mask;
+        }
+    }
+
+    inline void insert_raw_piece(uint32_t id) {
+        if (raw_piece_ht.empty() || id >= id_to_raw_bytes.size()) return;
+        const std::string& s = id_to_raw_bytes[id];
+        if (s.empty()) return;
+        const uint64_t h = fnv1a_64_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+        uint64_t idx = h & raw_piece_mask;
+        while (true) {
+            RawPieceSlot& slot = raw_piece_ht[idx];
+            if (slot.id == std::numeric_limits<uint32_t>::max()) {
+                slot.hash = h;
+                slot.id   = id;
+                return;
+            }
+            if (slot.hash == h && id_to_raw_bytes[slot.id] == s) {
+                if (id < slot.id) slot.id = id;
+                return;
+            }
+            idx = (idx + 1ULL) & raw_piece_mask;
+        }
+    }
 
     inline bool lookup_merge(uint32_t left_id, uint32_t right_id, uint32_t* rank_out, uint32_t* merged_out) const {
         uint64_t key = (static_cast<uint64_t>(left_id) << 32) | static_cast<uint64_t>(right_id);
@@ -2017,6 +2683,112 @@ static void bpe_encode_piece(
     if (len == 0) return;
     if (len == 1) {
         out_ids.push_back(tok->byte_token_ids[bytes[0]]);
+        return;
+    }
+
+    /* CRITICAL Qwen4Tokenizer / tiktoken parity: exact whole-piece lookup in `raw_bytes -> id`
+     * BEFORE running BPE merges catches ALL 201 multi-byte CJK/phrase tokens in `tiktoken.model`! */
+    uint32_t whole_id = 0u;
+    if (tok->lookup_raw_piece(bytes, len, &whole_id)) {
+        out_ids.push_back(whole_id);
+        return;
+    }
+
+    if (tok->is_tiktoken) {
+        if (len <= 64u) {
+            uint32_t starts[65];
+            uint32_t n = len;
+            for (uint32_t i = 0; i <= n; ++i) starts[i] = i;
+
+            while (n >= 2u) {
+                uint32_t best_rank = std::numeric_limits<uint32_t>::max();
+                uint32_t best_pos  = 0u;
+                for (uint32_t i = 0; i + 1u < n; ++i) {
+                    uint32_t rk = 0u;
+                    if (tok->lookup_raw_piece(bytes + starts[i], starts[i + 2u] - starts[i], &rk) && rk < best_rank) {
+                        best_rank = rk;
+                        best_pos  = i;
+                    }
+                }
+                if (best_rank == std::numeric_limits<uint32_t>::max()) break;
+                for (uint32_t j = best_pos + 1u; j < n; ++j) {
+                    starts[j] = starts[j + 1u];
+                }
+                --n;
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                uint32_t tid = 0u;
+                if (tok->lookup_raw_piece(bytes + starts[i], starts[i + 1u] - starts[i], &tid)) {
+                    out_ids.push_back(tid);
+                } else {
+                    for (uint32_t b = starts[i]; b < starts[i + 1u]; ++b) {
+                        out_ids.push_back(tok->byte_token_ids[bytes[b]]);
+                    }
+                }
+            }
+            return;
+        }
+
+        struct TNode {
+            uint32_t start;
+            uint32_t end;
+            int32_t  prev;
+            int32_t  next;
+            uint32_t ver;
+            bool     alive;
+        };
+        struct THeapItem {
+            uint32_t rank;
+            int32_t  left;
+            uint32_t left_ver;
+            uint32_t right_ver;
+            bool operator>(const THeapItem& o) const {
+                return (rank != o.rank) ? (rank > o.rank) : (left > o.left);
+            }
+        };
+        std::vector<TNode> nodes(len);
+        for (uint32_t i = 0; i < len; ++i) {
+            nodes[i] = {i, i + 1u, static_cast<int32_t>(i) - 1, (i + 1u < len) ? static_cast<int32_t>(i + 1u) : -1, 0u, true};
+        }
+        std::priority_queue<THeapItem, std::vector<THeapItem>, std::greater<THeapItem>> pq;
+        auto try_push = [&](int32_t l) {
+            if (l < 0) return;
+            int32_t r = nodes[l].next;
+            if (r < 0) return;
+            uint32_t rk = 0u;
+            if (tok->lookup_raw_piece(bytes + nodes[l].start, nodes[r].end - nodes[l].start, &rk)) {
+                pq.push({rk, l, nodes[l].ver, nodes[r].ver});
+            }
+        };
+        for (uint32_t i = 0; i + 1u < len; ++i) try_push(static_cast<int32_t>(i));
+
+        while (!pq.empty()) {
+            THeapItem top = pq.top();
+            pq.pop();
+            int32_t l = top.left;
+            if (!nodes[l].alive || nodes[l].ver != top.left_ver) continue;
+            int32_t r = nodes[l].next;
+            if (r < 0 || !nodes[r].alive || nodes[r].ver != top.right_ver) continue;
+            nodes[l].end = nodes[r].end;
+            ++nodes[l].ver;
+            nodes[r].alive = false;
+            int32_t rn = nodes[r].next;
+            nodes[l].next = rn;
+            if (rn >= 0) nodes[rn].prev = l;
+            try_push(nodes[l].prev);
+            try_push(l);
+        }
+        for (int32_t cur = 0; cur >= 0; cur = nodes[cur].next) {
+            if (!nodes[cur].alive) continue;
+            uint32_t tid = 0u;
+            if (tok->lookup_raw_piece(bytes + nodes[cur].start, nodes[cur].end - nodes[cur].start, &tid)) {
+                out_ids.push_back(tid);
+            } else {
+                for (uint32_t b = nodes[cur].start; b < nodes[cur].end; ++b) {
+                    out_ids.push_back(tok->byte_token_ids[bytes[b]]);
+                }
+            }
+        }
         return;
     }
 
@@ -2120,7 +2892,6 @@ static bool parse_config_into(
     const std::string& gen_cfg_path,
     StrataQwenFlashConfig& cfg
 ) {
-    strata_qwen_flash_default_config(&cfg);
     std::string raw;
     if (!read_whole_file(cfg_path, raw)) return false;
     SmallJson root;
@@ -2128,6 +2899,31 @@ static bool parse_config_into(
 
     const SmallJson* tc = root.get("text_config");
     if (!tc || tc->type != SmallJson::J_OBJ) tc = &root;
+
+    /* Detect model family (`qwen4_moe` / `Qwen4MoeForConditionalGeneration` vs `qwen4_exp`) */
+    bool is_qwen4_moe = false;
+    const std::string root_mt = root.get_str("model_type", "");
+    const std::string tc_mt   = tc->get_str("model_type", "");
+    if (root_mt.rfind("qwen4_moe", 0) == 0 || tc_mt.rfind("qwen4_moe", 0) == 0) {
+        is_qwen4_moe = true;
+    }
+    if (!is_qwen4_moe) {
+        if (const SmallJson* archs = root.get("architectures")) {
+            if (archs->type == SmallJson::J_ARR) {
+                for (const auto& a : archs->arr) {
+                    if (a.type == SmallJson::J_STR && a.s_val.find("Qwen4Moe") != std::string::npos) {
+                        is_qwen4_moe = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (is_qwen4_moe) {
+        strata_qwen4_default_config(&cfg);
+    } else {
+        strata_qwen_flash_default_config(&cfg);
+    }
 
     cfg.num_hidden_layers       = static_cast<uint32_t>(tc->get_i64("num_hidden_layers", cfg.num_hidden_layers));
     cfg.split_layer_idx         = cfg.num_hidden_layers / 2u;
@@ -2197,8 +2993,11 @@ static bool parse_config_into(
     cfg.ngram_vocab_size_base = static_cast<uint32_t>(raw_ngram_base);
     cfg.ngram_vocab_pad_div   = static_cast<uint32_t>(tc->get_i64("make_ngram_vocab_size_divisible_by", cfg.ngram_vocab_pad_div));
     cfg.split_ngram_parts     = static_cast<uint32_t>(raw_split_parts);
+    cfg.ple_seed              = static_cast<uint32_t>(tc->get_i64("seed", root.get_i64("seed", cfg.ple_seed)));
     cfg.ple_eos_token_id      = static_cast<uint32_t>(tc->get_i64("eos_token_id", cfg.ple_eos_token_id));
     cfg.has_mtp               = (tc->get_i64("mtp_num_hidden_layers", 1) > 0) ? 1u : 0u;
+    cfg.model_type_id         = is_qwen4_moe ? STRATA_QWEN_FLASH_MODEL_TYPE_QWEN4_MOE
+                                             : STRATA_QWEN_FLASH_MODEL_TYPE_QWEN4_EXP;
 
     cfg.rms_norm_eps            = static_cast<float>(tc->get_f64("rms_norm_eps", 1e-6));
     cfg.tie_word_embeddings     = root.get_bool("tie_word_embeddings", tc->get_bool("tie_word_embeddings", false)) ? 1u : 0u;
@@ -2289,10 +3088,11 @@ static void clean_staging_part_files(const std::string& staging_dir) {
 }
 
 /* Shared header validation used by both `strata_qwen_flash_load_bundle` and `strata_qwen_flash_repack_bundle` */
-static constexpr uint32_t kSqfDtF32   = 1U << STRATA_QWEN_FLASH_DTYPE_F32;
-static constexpr uint32_t kSqfDtF16   = 1U << STRATA_QWEN_FLASH_DTYPE_F16;
-static constexpr uint32_t kSqfDtF16Q8 = kSqfDtF16 | (1U << STRATA_QWEN_FLASH_DTYPE_Q8_0);
-static constexpr uint32_t kSqfDtF16Q4 = kSqfDtF16 | (1U << STRATA_QWEN_FLASH_DTYPE_Q4_A);
+static constexpr uint32_t kSqfDtF32     = 1U << STRATA_QWEN_FLASH_DTYPE_F32;
+static constexpr uint32_t kSqfDtF16     = 1U << STRATA_QWEN_FLASH_DTYPE_F16;
+static constexpr uint32_t kSqfDtF16Q8   = kSqfDtF16 | (1U << STRATA_QWEN_FLASH_DTYPE_Q8_0);
+static constexpr uint32_t kSqfDtF16Q4   = kSqfDtF16 | (1U << STRATA_QWEN_FLASH_DTYPE_Q4_A);
+static constexpr uint32_t kSqfDtF16Q4Q8 = kSqfDtF16Q4 | (1U << STRATA_QWEN_FLASH_DTYPE_Q8_0);
 
 static bool validate_sqf_config(const StrataQwenFlashConfig& c) {
     return c.num_hidden_layers > 0U && c.num_hidden_layers <= STRATA_QWEN_FLASH_MAX_LAYERS &&
@@ -2381,6 +3181,55 @@ static bool validate_sqf_q4(
            in_rng(m.biases_off, m.biases_bytes);
 }
 
+static bool validate_sqf_q8_mat(
+    const StrataQwenFlashQuantMatrix& m,
+    uint32_t gs_cfg,
+    uint64_t exp_rows,
+    uint64_t exp_cols,
+    uint64_t fsz
+) {
+    if (exp_rows == 0ULL || exp_cols == 0ULL || exp_rows > 0xFFFFFFFFULL || exp_cols > 0xFFFFFFFFULL) return false;
+    if (m.group_size != STRATA_QWEN_FLASH_QUANT_GROUP_SIZE || m.group_size != gs_cfg) return false;
+    if (m.cols == 0U || (m.cols % m.group_size) != 0U || m.biases_bytes != 0ULL || m.biases_off != 0ULL) return false;
+    if (static_cast<uint64_t>(m.rows_logical) != exp_rows || static_cast<uint64_t>(m.cols) != exp_cols) return false;
+    const uint64_t exp_rp = (exp_rows + 63ULL) & ~63ULL;
+    if (static_cast<uint64_t>(m.rows_padded) != exp_rp) return false;
+    const uint64_t min_w = static_cast<uint64_t>(m.rows_padded) * m.cols;
+    const uint64_t min_s = static_cast<uint64_t>(m.rows_padded) * (m.cols / m.group_size) * 2ULL;
+    if (m.weight_bytes < min_w || m.scales_bytes < min_s) return false;
+    auto in_rng = [&](uint64_t off, uint64_t len) -> bool {
+        return off >= STRATA_QWEN_FLASH_HEADER_PADDED_BYTES && off <= fsz && len <= fsz - off;
+    };
+    return in_rng(m.weight_off, m.weight_bytes) &&
+           in_rng(m.scales_off, m.scales_bytes);
+}
+
+static bool validate_sqf_nvfp4(
+    const StrataQwenFlashQuantMatrix& m,
+    uint32_t num_experts,
+    uint64_t exp_rows,
+    uint64_t exp_cols,
+    uint64_t fsz
+) {
+    if (num_experts == 0U || exp_rows == 0ULL || exp_cols == 0ULL ||
+        exp_rows > 0xFFFFFFFFULL || exp_cols > 0xFFFFFFFFULL || (exp_rows % num_experts) != 0ULL) return false;
+    if (m.group_size != STRATA_QWEN_FLASH_NVFP4_BLOCK_SIZE) return false;
+    if ((m.cols % STRATA_QWEN_FLASH_NVFP4_BLOCK_SIZE) != 0U) return false;
+    if (static_cast<uint64_t>(m.rows_logical) != exp_rows ||
+        static_cast<uint64_t>(m.rows_padded)  != exp_rows ||
+        static_cast<uint64_t>(m.cols)         != exp_cols) return false;
+    const uint64_t min_w = (exp_rows * exp_cols) / 2ULL;
+    const uint64_t min_s = exp_rows * (exp_cols / STRATA_QWEN_FLASH_NVFP4_BLOCK_SIZE);
+    const uint64_t min_e = static_cast<uint64_t>(num_experts) * sizeof(float);
+    if (m.weight_bytes < min_w || m.scales_bytes < min_s || m.biases_bytes < min_e) return false;
+    auto in_rng = [&](uint64_t off, uint64_t len) -> bool {
+        return off >= STRATA_QWEN_FLASH_HEADER_PADDED_BYTES && off <= fsz && len <= fsz - off;
+    };
+    return in_rng(m.weight_off, m.weight_bytes) &&
+           in_rng(m.scales_off, m.scales_bytes) &&
+           in_rng(m.biases_off, m.biases_bytes);
+}
+
 static bool validate_sqf_layer(
     const StrataQwenFlashLayerDesc& ld,
     const StrataQwenFlashConfig& c,
@@ -2395,7 +3244,10 @@ static bool validate_sqf_layer(
     auto chk_sl = [&](const StrataQwenFlashTensorSlice& s, uint32_t dm, uint64_t er, uint64_t ec) -> bool {
         return validate_sqf_slice(s, dm, er, ec, fsz);
     };
-    auto chk_q4 = [&](const StrataQwenFlashQuantMatrix& m, uint64_t er, uint64_t ec) -> bool {
+    auto chk_q4_or_q8 = [&](const StrataQwenFlashQuantMatrix& m, uint64_t er, uint64_t ec) -> bool {
+        if (sqf_qmat_is_q8(&m)) {
+            return validate_sqf_q8_mat(m, c.quant_group_size, er, ec, fsz);
+        }
         return validate_sqf_q4(m, c.quant_group_size, er, ec, fsz);
     };
     const uint64_t d      = c.hidden_size;
@@ -2430,8 +3282,8 @@ static bool validate_sqf_layer(
         const uint64_t v_dim    = static_cast<uint64_t>(c.linear_num_value_heads) * c.linear_value_head_dim;
         const uint64_t conv_dim = 2ULL * k_dim + v_dim;
         const uint64_t nv       = c.linear_num_value_heads;
-        if (!chk_q4(ld.lin_in_proj_qkv, conv_dim, d) || !chk_q4(ld.lin_in_proj_z, v_dim, d) ||
-            !chk_q4(ld.lin_out_proj, d, v_dim) ||
+        if (!chk_q4_or_q8(ld.lin_in_proj_qkv, conv_dim, d) || !chk_q4_or_q8(ld.lin_in_proj_z, v_dim, d) ||
+            !chk_q4_or_q8(ld.lin_out_proj, d, v_dim) ||
             !chk_sl(ld.lin_in_proj_a, kSqfDtF16, nv, d) || !chk_sl(ld.lin_in_proj_b, kSqfDtF16, nv, d) ||
             !chk_sl(ld.lin_conv1d_weight, kSqfDtF32, conv_dim, c.linear_conv_kernel_dim) ||
             !chk_sl(ld.lin_A_log, kSqfDtF32, nv, 1ULL) || !chk_sl(ld.lin_dt_bias, kSqfDtF32, nv, 1ULL) ||
@@ -2447,8 +3299,8 @@ static bool validate_sqf_layer(
         const uint64_t o_in    = static_cast<uint64_t>(c.num_attention_heads) * c.head_dim;
         const uint64_t idx_out = (static_cast<uint64_t>(c.indexer_n_heads) + c.indexer_kv_heads) * c.indexer_head_dim;
         if (idx_out == 0ULL) return false;
-        if (!chk_q4(ld.attn_q_proj, q_out, d) || !chk_q4(ld.attn_k_proj, kv_out, d) ||
-            !chk_q4(ld.attn_v_proj, kv_out, d) || !chk_q4(ld.attn_o_proj, d, o_in) ||
+        if (!chk_q4_or_q8(ld.attn_q_proj, q_out, d) || !chk_q4_or_q8(ld.attn_k_proj, kv_out, d) ||
+            !chk_q4_or_q8(ld.attn_v_proj, kv_out, d) || !chk_q4_or_q8(ld.attn_o_proj, d, o_in) ||
             !chk_sl(ld.attn_q_norm, kSqfDtF32, c.head_dim, 1ULL) || !chk_sl(ld.attn_k_norm, kSqfDtF32, c.head_dim, 1ULL) ||
             !chk_sl(ld.indexer_qk_proj, kSqfDtF16, idx_out, d) ||
             !chk_sl(ld.indexer_q_norm, kSqfDtF32, c.indexer_head_dim, 1ULL) ||
@@ -2458,19 +3310,28 @@ static bool validate_sqf_layer(
     } else {
         return false;
     }
+    auto chk_expert_mat = [&](const StrataQwenFlashQuantMatrix& m, uint64_t er, uint64_t ec) -> bool {
+        if (sqf_qmat_is_nvfp4(&m)) {
+            return validate_sqf_nvfp4(m, c.num_experts, er, ec, fsz);
+        }
+        if (sqf_qmat_is_q8(&m)) {
+            return validate_sqf_q8_mat(m, c.quant_group_size, er, ec, fsz);
+        }
+        return validate_sqf_q4(m, c.quant_group_size, er, ec, fsz);
+    };
     return chk_sl(ld.moe_router_gate, kSqfDtF16, c.num_experts, d) &&
-           chk_q4(ld.moe_experts_gate_up, static_cast<uint64_t>(c.num_experts) * (2ULL * c.moe_intermediate_size), d) &&
-           chk_q4(ld.moe_experts_down, static_cast<uint64_t>(c.num_experts) * d, c.moe_intermediate_size) &&
-           chk_sl(ld.shared_gate_proj, kSqfDtF16Q4, c.shared_intermediate_size, d) &&
-           chk_sl(ld.shared_up_proj, kSqfDtF16Q4, c.shared_intermediate_size, d) &&
-           chk_sl(ld.shared_down_proj, kSqfDtF16Q4, d, c.shared_intermediate_size) &&
+           chk_expert_mat(ld.moe_experts_gate_up, static_cast<uint64_t>(c.num_experts) * (2ULL * c.moe_intermediate_size), d) &&
+           chk_expert_mat(ld.moe_experts_down, static_cast<uint64_t>(c.num_experts) * d, c.moe_intermediate_size) &&
+           chk_sl(ld.shared_gate_proj, kSqfDtF16Q4Q8, c.shared_intermediate_size, d) &&
+           chk_sl(ld.shared_up_proj, kSqfDtF16Q4Q8, c.shared_intermediate_size, d) &&
+           chk_sl(ld.shared_down_proj, kSqfDtF16Q4Q8, d, c.shared_intermediate_size) &&
            chk_sl(ld.shared_expert_gate, kSqfDtF32, d, 1ULL);
 }
 
 static bool validate_sqf_part0_header(const StrataQwenFlashPart0Header* h0, uint64_t fsz) {
     if (!h0 ||
         h0->magic != STRATA_QWEN_FLASH_PART0_MAGIC_U64 ||
-        h0->version != STRATA_QWEN_FLASH_FORMAT_VERSION ||
+        !strata_qwen_flash_version_supported(h0->version) ||
         h0->header_padded_bytes != STRATA_QWEN_FLASH_HEADER_PADDED_BYTES ||
         h0->total_file_bytes != fsz ||
         !validate_sqf_config(h0->cfg) ||
@@ -2481,8 +3342,10 @@ static bool validate_sqf_part0_header(const StrataQwenFlashPart0Header* h0, uint
     auto in_rng = [&](uint64_t off, uint64_t len) -> bool {
         return off >= STRATA_QWEN_FLASH_HEADER_PADDED_BYTES && off <= fsz && len <= fsz - off;
     };
-    if (!in_rng(h0->embed_page_off, h0->embed_page_bytes) ||
-        !validate_sqf_q4(h0->embed_tokens, h0->cfg.quant_group_size, h0->cfg.vocab_size, h0->cfg.hidden_size, fsz)) {
+    const bool embed_ok = sqf_qmat_is_q8(&h0->embed_tokens)
+                              ? validate_sqf_q8_mat(h0->embed_tokens, h0->cfg.quant_group_size, h0->cfg.vocab_size, h0->cfg.hidden_size, fsz)
+                              : validate_sqf_q4(h0->embed_tokens, h0->cfg.quant_group_size, h0->cfg.vocab_size, h0->cfg.hidden_size, fsz);
+    if (!in_rng(h0->embed_page_off, h0->embed_page_bytes) || !embed_ok) {
         return false;
     }
     for (uint32_t l = 0U; l < h0->num_part0_layers; ++l) {
@@ -2498,7 +3361,8 @@ static bool validate_sqf_part1_header(
 ) {
     if (!h0 || !h1 ||
         h1->magic != STRATA_QWEN_FLASH_PART1_MAGIC_U64 ||
-        h1->version != STRATA_QWEN_FLASH_FORMAT_VERSION ||
+        !strata_qwen_flash_version_supported(h1->version) ||
+        h1->version != h0->version ||
         h1->header_padded_bytes != STRATA_QWEN_FLASH_HEADER_PADDED_BYTES ||
         h1->total_file_bytes != fsz ||
         !validate_sqf_config(h1->cfg) ||
@@ -2535,9 +3399,12 @@ static bool validate_sqf_part1_header(
         else ++n_full;
     }
     if (c.num_linear_layers != n_lin || c.num_full_attn_layers != n_full) return false;
+    const bool lm_head_ok = sqf_qmat_is_q8(&h1->lm_head)
+                                ? validate_sqf_q8_mat(h1->lm_head, c.quant_group_size, c.vocab_size, d, fsz)
+                                : validate_sqf_q4(h1->lm_head, c.quant_group_size, c.vocab_size, d, fsz);
     if (!in_rng(h1->head_page_off, h1->head_page_bytes) ||
         !chk_mx(h1->final_mixer) ||
-        !validate_sqf_q4(h1->lm_head, c.quant_group_size, c.vocab_size, d, fsz)) {
+        !lm_head_ok) {
         return false;
     }
     if (h1->mtp.enabled) {
@@ -2605,16 +3472,208 @@ static std::string format_manifest_source_json(const std::string& raw, bool forc
     return json_escape_str(label);
 }
 
-} /* anonymous namespace */
+static bool load_special_tokens_from_config_json(
+    const std::string& path,
+    std::vector<AddedTokenEntry>& out_added,
+    uint32_t& max_id_seen
+) {
+    std::string raw;
+    if (!read_whole_file(path, raw) || raw.empty()) return false;
+    SmallJson root;
+    if (!parse_small_json(raw, root) || root.type != SmallJson::J_OBJ) return false;
+    const SmallJson* atd = root.get("added_tokens_decoder");
+    if (!atd || atd->type != SmallJson::J_OBJ) return false;
 
-/* ============================================================================
- * 7. Public C ABI Implementations (`include/strata_qwen_flash.h`)
- * ============================================================================ */
+    bool found_any = false;
+    for (const auto& kv : atd->obj) {
+        if (kv.second.type != SmallJson::J_OBJ) continue;
+        char* ep = nullptr;
+        unsigned long long id_ull = std::strtoull(kv.first.c_str(), &ep, 10);
+        if (!ep || *ep != '\0' || id_ull >= (1ULL << 22)) continue;
+        const std::string content = kv.second.get_str("content", "");
+        if (content.empty()) continue;
+        const bool is_special = kv.second.get_bool("special", true);
+        const uint32_t id32 = static_cast<uint32_t>(id_ull);
+        max_id_seen = std::max(max_id_seen, id32);
+        out_added.push_back({content, id32, is_special});
+        found_any = true;
+    }
+    return found_any;
+}
 
-extern "C" {
+static bool load_special_tokens_from_tokenizer_json(
+    const std::string& path,
+    std::vector<AddedTokenEntry>& out_added,
+    uint32_t& max_id_seen
+) {
+    std::string json_str;
+    if (!read_whole_file(path, json_str) || json_str.empty()) return false;
+    JsonCursor cur(json_str.data(), json_str.size());
+    if (!cur.consume('{')) return false;
+    std::string top_key, sub_key;
+    bool found_any = false;
+    if (!cur.consume('}')) {
+        while (true) {
+            if (!cur.parse_string(top_key)) return false;
+            if (!cur.consume(':')) return false;
+            if (top_key == "added_tokens") {
+                if (!cur.consume('[')) return false;
+                if (!cur.consume(']')) {
+                    while (true) {
+                        if (!cur.consume('{')) return false;
+                        AddedTokenEntry at{"", 0, false};
+                        if (!cur.consume('}')) {
+                            while (true) {
+                                if (!cur.parse_string(sub_key)) return false;
+                                if (!cur.consume(':')) return false;
+                                if (sub_key == "id") {
+                                    uint64_t id_u64 = 0;
+                                    if (!cur.parse_uint64(id_u64) || id_u64 >= (1ULL << 22)) return false;
+                                    at.id = static_cast<uint32_t>(id_u64);
+                                } else if (sub_key == "content") {
+                                    if (!cur.parse_string(at.content)) return false;
+                                } else if (sub_key == "special") {
+                                    if (!cur.parse_bool(at.special)) return false;
+                                } else {
+                                    if (!cur.skip_value()) return false;
+                                }
+                                if (cur.consume('}')) break;
+                                if (!cur.consume(',')) return false;
+                            }
+                        }
+                        if (!at.content.empty()) {
+                            max_id_seen = std::max(max_id_seen, at.id);
+                            out_added.push_back(std::move(at));
+                            found_any = true;
+                        }
+                        if (cur.consume(']')) break;
+                        if (!cur.consume(',')) return false;
+                    }
+                }
+                break;
+            } else {
+                if (!cur.skip_value()) return false;
+            }
+            if (cur.consume('}')) break;
+            if (!cur.consume(',')) return false;
+        }
+    }
+    return found_any;
+}
 
-StrataQwenFlashTokenizer* strata_qwen_flash_tokenizer_load(const char* tokenizer_json_path) {
-    if (!tokenizer_json_path) return nullptr;
+static std::string dirname_of_path(const std::string& p) {
+    size_t pos = p.find_last_of('/');
+    if (pos == std::string::npos) return ".";
+    if (pos == 0) return "/";
+    return p.substr(0, pos);
+}
+
+static StrataQwenFlashTokenizer* load_tiktoken_model_file(const char* tiktoken_path) {
+    std::string data;
+    if (!read_whole_file(tiktoken_path, data) || data.empty()) {
+        std::fprintf(stderr, "[flash-tok] ERROR: failed to read '%s'\n", tiktoken_path);
+        return nullptr;
+    }
+
+    struct RawTok {
+        std::string raw_bytes;
+        uint32_t    rank;
+    };
+    std::vector<RawTok> entries;
+    entries.reserve(250000);
+    uint32_t max_id_seen = 0;
+
+    size_t pos = 0;
+    const size_t n = data.size();
+    std::string decoded;
+    while (pos < n) {
+        size_t nl = data.find('\n', pos);
+        size_t line_end = (nl == std::string::npos) ? n : nl;
+        while (line_end > pos && (data[line_end - 1] == '\r' || data[line_end - 1] == ' ' || data[line_end - 1] == '\t')) {
+            --line_end;
+        }
+        size_t line_start = pos;
+        while (line_start < line_end && (data[line_start] == ' ' || data[line_start] == '\t')) {
+            ++line_start;
+        }
+        pos = (nl == std::string::npos) ? n : (nl + 1);
+        if (line_start >= line_end) continue;
+
+        size_t sp = line_start;
+        while (sp < line_end && data[sp] != ' ' && data[sp] != '\t') ++sp;
+        if (sp == line_start || sp >= line_end) return nullptr;
+        size_t rk_start = sp;
+        while (rk_start < line_end && (data[rk_start] == ' ' || data[rk_start] == '\t')) ++rk_start;
+        if (rk_start >= line_end) return nullptr;
+
+        if (!base64_decode_strict(data.data() + line_start, sp - line_start, decoded)) {
+            std::fprintf(stderr, "[flash-tok] ERROR: invalid base64 line in '%s'\n", tiktoken_path);
+            return nullptr;
+        }
+        uint64_t rk_u64 = 0;
+        for (size_t i = rk_start; i < line_end; ++i) {
+            char ch = data[i];
+            if (ch < '0' || ch > '9') return nullptr;
+            rk_u64 = rk_u64 * 10ULL + static_cast<uint64_t>(ch - '0');
+            if (rk_u64 >= (1ULL << 22)) return nullptr;
+        }
+        const uint32_t id32 = static_cast<uint32_t>(rk_u64);
+        max_id_seen = std::max(max_id_seen, id32);
+        entries.push_back({decoded, id32});
+    }
+
+    if (entries.empty() || max_id_seen >= (1U << 22)) return nullptr;
+
+    /* Load special tokens (`248044..248076`) from adjacent `tokenizer_config.json` or `tokenizer-compat/` */
+    const std::string dir = dirname_of_path(std::string(tiktoken_path));
+    std::vector<AddedTokenEntry> added_list;
+    if (!load_special_tokens_from_config_json(dir + "/tokenizer_config.json", added_list, max_id_seen)) {
+        if (!load_special_tokens_from_config_json(dir + "/tokenizer-compat/tokenizer_config.json", added_list, max_id_seen)) {
+            if (!load_special_tokens_from_tokenizer_json(dir + "/tokenizer-compat/tokenizer.json", added_list, max_id_seen)) {
+                (void)load_special_tokens_from_tokenizer_json(dir + "/tokenizer.json", added_list, max_id_seen);
+            }
+        }
+    }
+
+    auto* tok = new StrataQwenFlashTokenizer();
+    tok->vocab_size  = max_id_seen + 1u;
+    tok->is_tiktoken = true;
+    tok->id_to_raw_bytes.assign(tok->vocab_size, std::string());
+    tok->id_is_special.assign(tok->vocab_size, 0u);
+
+    uint64_t raw_cap = 1024ULL;
+    while (raw_cap < entries.size() * 2ULL + 64ULL) raw_cap <<= 1;
+    tok->raw_piece_ht.assign(static_cast<size_t>(raw_cap), RawPieceSlot{0ULL, std::numeric_limits<uint32_t>::max()});
+    tok->raw_piece_mask = raw_cap - 1ULL;
+
+    for (const auto& e : entries) {
+        tok->id_to_raw_bytes[e.rank] = e.raw_bytes;
+        if (e.raw_bytes.size() == 1u) {
+            tok->byte_token_ids[static_cast<uint8_t>(e.raw_bytes[0])] = e.rank;
+        }
+        tok->insert_raw_piece(e.rank);
+    }
+
+    for (const auto& at : added_list) {
+        if (at.id < tok->vocab_size) {
+            tok->id_to_raw_bytes[at.id] = at.content;
+            tok->id_is_special[at.id]   = at.special ? 1u : 0u;
+        }
+    }
+    tok->added_sorted = std::move(added_list);
+    std::sort(tok->added_sorted.begin(), tok->added_sorted.end(),
+              [](const AddedTokenEntry& x, const AddedTokenEntry& y) {
+                  if (x.content.size() != y.content.size()) return x.content.size() > y.content.size();
+                  return x.id < y.id;
+              });
+    for (uint32_t idx = 0; idx < tok->added_sorted.size(); ++idx) {
+        uint8_t b0 = static_cast<uint8_t>(tok->added_sorted[idx].content[0]);
+        tok->added_by_b0[b0].push_back(idx);
+    }
+    return tok;
+}
+
+static StrataQwenFlashTokenizer* load_tokenizer_json_file(const char* tokenizer_json_path) {
     std::string json_str;
     if (!read_whole_file(tokenizer_json_path, json_str) || json_str.empty()) {
         std::fprintf(stderr, "[flash-tok] ERROR: failed to read '%s'\n", tokenizer_json_path);
@@ -2746,7 +3805,8 @@ StrataQwenFlashTokenizer* strata_qwen_flash_tokenizer_load(const char* tokenizer
     if (str_to_id.empty() || max_id_seen >= (1U << 22)) return nullptr;
 
     auto* tok = new StrataQwenFlashTokenizer();
-    tok->vocab_size = max_id_seen + 1u;
+    tok->vocab_size  = max_id_seen + 1u;
+    tok->is_tiktoken = false;
     tok->id_to_raw_bytes.assign(tok->vocab_size, std::string());
     tok->id_is_special.assign(tok->vocab_size, 0u);
 
@@ -2778,6 +3838,19 @@ StrataQwenFlashTokenizer* strata_qwen_flash_tokenizer_load(const char* tokenizer
             tok->id_is_special[at.id]   = at.special ? 1u : 0u;
         }
     }
+
+    /* Populate whole-piece `raw_bytes -> id` hash table for all base (non-special) vocab entries
+     * so `tokenizer-compat/tokenizer.json` ALSO achieves exact whole-piece parity on all 201 CJK tokens! */
+    uint64_t raw_cap = 1024ULL;
+    while (raw_cap < str_to_id.size() * 2ULL + 64ULL) raw_cap <<= 1;
+    tok->raw_piece_ht.assign(static_cast<size_t>(raw_cap), RawPieceSlot{0ULL, std::numeric_limits<uint32_t>::max()});
+    tok->raw_piece_mask = raw_cap - 1ULL;
+    for (const auto& kv : str_to_id) {
+        if (kv.second < tok->vocab_size && !tok->id_is_special[kv.second]) {
+            tok->insert_raw_piece(kv.second);
+        }
+    }
+
     tok->added_sorted = std::move(added_list);
     std::sort(tok->added_sorted.begin(), tok->added_sorted.end(),
               [](const AddedTokenEntry& x, const AddedTokenEntry& y) {
@@ -2809,6 +3882,64 @@ StrataQwenFlashTokenizer* strata_qwen_flash_tokenizer_load(const char* tokenizer
     }
 
     return tok;
+}
+
+} /* anonymous namespace */
+
+/* ============================================================================
+ * 7. Public C ABI Implementations (`include/strata_qwen_flash.h`)
+ * ============================================================================ */
+
+extern "C" {
+
+StrataQwenFlashTokenizer* strata_qwen_flash_tokenizer_load_dir(const char* bundle_or_hf_dir) {
+    if (!bundle_or_hf_dir || bundle_or_hf_dir[0] == '\0') return nullptr;
+    const std::string dir(bundle_or_hf_dir);
+    const std::string tik = dir + "/tiktoken.model";
+    if (file_exists_nonempty(tik)) {
+        return load_tiktoken_model_file(tik.c_str());
+    }
+    const std::string tj = dir + "/tokenizer.json";
+    if (file_exists_nonempty(tj)) {
+        return load_tokenizer_json_file(tj.c_str());
+    }
+    const std::string tc = dir + "/tokenizer-compat/tokenizer.json";
+    if (file_exists_nonempty(tc)) {
+        return load_tokenizer_json_file(tc.c_str());
+    }
+    std::fprintf(stderr, "[flash-tok] ERROR: no tiktoken.model or tokenizer.json in '%s'\n", bundle_or_hf_dir);
+    return nullptr;
+}
+
+StrataQwenFlashTokenizer* strata_qwen_flash_tokenizer_load(const char* tokenizer_path_or_dir) {
+    if (!tokenizer_path_or_dir || tokenizer_path_or_dir[0] == '\0') return nullptr;
+    const std::string p(tokenizer_path_or_dir);
+    if (is_directory_path(p)) {
+        return strata_qwen_flash_tokenizer_load_dir(tokenizer_path_or_dir);
+    }
+    /* Detect `tiktoken.model` / `.tiktoken` by extension OR first non-whitespace byte != '{' */
+    auto ends_with = [](const std::string& s, const char* suf) -> bool {
+        const size_t sl = std::strlen(suf);
+        return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+    };
+    if (ends_with(p, "tiktoken.model") || ends_with(p, ".tiktoken")) {
+        return load_tiktoken_model_file(tokenizer_path_or_dir);
+    }
+    int fd = open(tokenizer_path_or_dir, O_RDONLY);
+    if (fd >= 0) {
+        char head[64];
+        ssize_t n = read(fd, head, sizeof(head));
+        close(fd);
+        for (ssize_t i = 0; i < n; ++i) {
+            unsigned char c = static_cast<unsigned char>(head[i]);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            if (c != '{') {
+                return load_tiktoken_model_file(tokenizer_path_or_dir);
+            }
+            break;
+        }
+    }
+    return load_tokenizer_json_file(tokenizer_path_or_dir);
 }
 
 void strata_qwen_flash_tokenizer_free(StrataQwenFlashTokenizer* tok) {
@@ -2890,6 +4021,18 @@ int strata_qwen_flash_encode(
         std::memcpy(out_ids, produced.data(), produced.size() * sizeof(uint32_t));
     }
     return 0;
+}
+
+int strata_qwen_flash_encode_allow_special(
+    const StrataQwenFlashTokenizer* tok,
+    const char* text,
+    size_t      text_len,
+    bool        allow_special,
+    uint32_t*   out_ids,
+    uint32_t    max_ids,
+    uint32_t*   out_num_ids
+) {
+    return strata_qwen_flash_encode(tok, text, text_len, allow_special, out_ids, max_ids, out_num_ids);
 }
 
 int strata_qwen_flash_format_chat_prompt(
@@ -3040,15 +4183,19 @@ int strata_qwen_flash_decode(
     return 0;
 }
 
-int strata_qwen_flash_convert_hf(
-    const char* hf_repo_or_dir,
-    const char* out_bundle_dir,
-    uint32_t    download_concurrency,
-    uint32_t    convert_threads,
-    StrataQwenFlashConvertStats* stats_out
+int strata_qwen_flash_convert_hf_ex(
+    const char*                          hf_repo_or_dir,
+    const char*                          out_bundle_dir,
+    const StrataQwenFlashConvertOptions* opts,
+    StrataQwenFlashConvertStats*         stats_out
 ) {
     auto wall_t0 = std::chrono::steady_clock::now();
     if (stats_out) std::memset(stats_out, 0, sizeof(*stats_out));
+
+    StrataQwenFlashConvertOptions eff_opts{};
+    if (opts) eff_opts = *opts;
+    const uint32_t download_concurrency = eff_opts.download_concurrency;
+    const uint32_t convert_threads      = eff_opts.max_threads;
 
     const std::string src_spec = (hf_repo_or_dir && hf_repo_or_dir[0] != '\0')
                                      ? std::string(hf_repo_or_dir)
@@ -3109,20 +4256,43 @@ int strata_qwen_flash_convert_hf(
         }
     }
 
-    /* 1. Fetch or copy metadata JSONs + `tokenizer.json` */
+    /* 1. Fetch or copy metadata JSONs + `tiktoken.model` AND/OR `tokenizer.json` / `tokenizer-compat/` */
     if (is_local_dir) {
-        if (!copy_file_if_exists(src_spec + "/config.json", out_dir + "/config.json", true) ||
-            !copy_file_if_exists(src_spec + "/tokenizer.json", out_dir + "/tokenizer.json", true)) {
-            std::fprintf(stderr, "[flash-stream] ERROR: missing config.json or tokenizer.json in '%s'\n",
+        if (!copy_file_if_exists(src_spec + "/config.json", out_dir + "/config.json", true)) {
+            std::fprintf(stderr, "[flash-stream] ERROR: missing config.json in '%s'\n", src_spec.c_str());
+            return -1;
+        }
+        const bool has_tiktoken = file_exists_nonempty(src_spec + "/tiktoken.model");
+        const bool has_root_tj  = file_exists_nonempty(src_spec + "/tokenizer.json");
+        const bool has_compat_tj = file_exists_nonempty(src_spec + "/tokenizer-compat/tokenizer.json");
+        if (!has_tiktoken && !has_root_tj && !has_compat_tj) {
+            std::fprintf(stderr,
+                         "[flash-stream] ERROR: missing tiktoken.model, tokenizer.json, and tokenizer-compat/tokenizer.json in '%s'\n",
                          src_spec.c_str());
             return -1;
+        }
+        if (has_tiktoken) {
+            if (!copy_file_if_exists(src_spec + "/tiktoken.model", out_dir + "/tiktoken.model", true)) return -1;
+        }
+        if (has_root_tj) {
+            if (!copy_file_if_exists(src_spec + "/tokenizer.json", out_dir + "/tokenizer.json", true)) return -1;
+        }
+        if (has_compat_tj || file_exists_nonempty(src_spec + "/tokenizer-compat/chat_template.jinja") ||
+            file_exists_nonempty(src_spec + "/tokenizer-compat/tokenizer_config.json")) {
+            (void)mkdirs(out_dir + "/tokenizer-compat");
+            (void)copy_file_if_exists(src_spec + "/tokenizer-compat/tokenizer.json",
+                                      out_dir + "/tokenizer-compat/tokenizer.json", false);
+            (void)copy_file_if_exists(src_spec + "/tokenizer-compat/chat_template.jinja",
+                                      out_dir + "/tokenizer-compat/chat_template.jinja", false);
+            (void)copy_file_if_exists(src_spec + "/tokenizer-compat/tokenizer_config.json",
+                                      out_dir + "/tokenizer-compat/tokenizer_config.json", false);
         }
         (void)copy_file_if_exists(src_spec + "/tokenizer_config.json", out_dir + "/tokenizer_config.json", false);
         (void)copy_file_if_exists(src_spec + "/chat_template.jinja", out_dir + "/chat_template.jinja", false);
         (void)copy_file_if_exists(src_spec + "/generation_config.json", out_dir + "/generation_config.json", false);
         (void)copy_file_if_exists(src_spec + "/model.safetensors.index.json", out_dir + "/model.safetensors.index.json", false);
     } else {
-        const char* req_meta[] = {"config.json", "tokenizer.json", "model.safetensors.index.json"};
+        const char* req_meta[] = {"config.json", "model.safetensors.index.json"};
         for (const char* mf : req_meta) {
             std::string dst = out_dir + "/" + mf;
             if (!file_exists_nonempty(dst)) {
@@ -3134,6 +4304,37 @@ int strata_qwen_flash_convert_hf(
                 }
             }
         }
+        /* Download `tiktoken.model` (Qwen4 root) and/or `tokenizer.json` / `tokenizer-compat/` */
+        bool got_tok = file_exists_nonempty(out_dir + "/tiktoken.model") ||
+                       file_exists_nonempty(out_dir + "/tokenizer.json") ||
+                       file_exists_nonempty(out_dir + "/tokenizer-compat/tokenizer.json");
+        if (!file_exists_nonempty(out_dir + "/tiktoken.model")) {
+            if (curl_download_atomic(base_url + "/tiktoken.model", out_dir + "/tiktoken.model", nullptr, nullptr)) {
+                got_tok = true;
+            }
+        }
+        if (!file_exists_nonempty(out_dir + "/tokenizer.json")) {
+            if (curl_download_atomic(base_url + "/tokenizer.json", out_dir + "/tokenizer.json", nullptr, nullptr)) {
+                got_tok = true;
+            }
+        }
+        if (!file_exists_nonempty(out_dir + "/tokenizer-compat/tokenizer.json")) {
+            (void)mkdirs(out_dir + "/tokenizer-compat");
+            if (curl_download_atomic(base_url + "/tokenizer-compat/tokenizer.json",
+                                     out_dir + "/tokenizer-compat/tokenizer.json", nullptr, nullptr)) {
+                got_tok = true;
+                (void)curl_download_atomic(base_url + "/tokenizer-compat/chat_template.jinja",
+                                           out_dir + "/tokenizer-compat/chat_template.jinja", nullptr, nullptr);
+                (void)curl_download_atomic(base_url + "/tokenizer-compat/tokenizer_config.json",
+                                           out_dir + "/tokenizer-compat/tokenizer_config.json", nullptr, nullptr);
+            } else {
+                (void)rmdir((out_dir + "/tokenizer-compat").c_str());
+            }
+        }
+        if (!got_tok) {
+            std::fprintf(stderr, "[flash-stream] ERROR: failed to download tiktoken.model or tokenizer.json\n");
+            return -1;
+        }
         const char* opt_meta[] = {"tokenizer_config.json", "chat_template.jinja", "generation_config.json"};
         for (const char* mf : opt_meta) {
             std::string dst = out_dir + "/" + mf;
@@ -3143,17 +4344,31 @@ int strata_qwen_flash_convert_hf(
         }
     }
 
-    /* 2. Parse `config.json` (+ `generation_config.json`) & build deterministic 3-file layout */
+    /* 2. Parse `config.json` (+ `generation_config.json`) & build deterministic 3-file v1/v2 layout */
     StrataQwenFlashConfig cfg;
     if (!parse_config_into(out_dir + "/config.json", out_dir + "/generation_config.json", cfg)) {
         std::fprintf(stderr, "[flash-stream] ERROR: failed to parse '%s/config.json'\n", out_dir.c_str());
         return -1;
     }
 
+    uint32_t eff_qcfg = eff_opts.quant_cfg;
+    if (eff_opts.force_v1) {
+        eff_qcfg = (eff_qcfg == STRATA_QWEN_FLASH_QUANT_CFG_V1_DENSE)
+                       ? STRATA_QWEN_FLASH_QUANT_CFG_V1_DENSE
+                       : STRATA_QWEN_FLASH_QUANT_CFG_V1_F16;
+    } else if (eff_qcfg == STRATA_QWEN_FLASH_QUANT_CFG_AUTO) {
+        eff_qcfg = strata_qwen_flash_is_qwen4_moe(&cfg)
+                       ? STRATA_QWEN_FLASH_QUANT_CFG_V2_CFG_BPP
+                       : STRATA_QWEN_FLASH_QUANT_CFG_V1_F16;
+    }
+    const uint32_t eff_ple_dt = (eff_opts.ple_row_dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0)
+                                    ? STRATA_QWEN_FLASH_DTYPE_Q8_0
+                                    : STRATA_QWEN_FLASH_DTYPE_Q4_A;
+
     StrataQwenFlashPart0Header part0_hdr;
     StrataQwenFlashPart1Header part1_hdr;
     StrataQwenFlashPleHeader   ple_hdr;
-    strata_qwen_flash_init_layout(&cfg, &part0_hdr, &part1_hdr, &ple_hdr);
+    strata_qwen_flash_init_layout_v2(&cfg, eff_qcfg, eff_ple_dt, &part0_hdr, &part1_hdr, &ple_hdr);
 
     TargetRegistry reg;
     build_target_registry(cfg, part0_hdr, part1_hdr, ple_hdr, reg);
@@ -3207,8 +4422,22 @@ int strata_qwen_flash_convert_hf(
             file_exists_nonempty(part0_path, &sz0) && sz0 == part0_hdr.total_file_bytes &&
             file_exists_nonempty(part1_path, &sz1) && sz1 == part1_hdr.total_file_bytes &&
             (!cfg.has_ple || (file_exists_nonempty(ple_path, &szp) && szp == ple_hdr.total_file_bytes))) {
+            int chk_fd0 = open(part0_path.c_str(), O_RDONLY);
+            bool hdr_match = false;
+            if (chk_fd0 >= 0) {
+                auto disk_h0 = std::make_unique<StrataQwenFlashPart0Header>();
+                if (pread_exact(chk_fd0, disk_h0.get(), sizeof(*disk_h0), 0) &&
+                    disk_h0->magic == part0_hdr.magic &&
+                    disk_h0->version == part0_hdr.version &&
+                    disk_h0->quant_cfg == part0_hdr.quant_cfg &&
+                    disk_h0->ple_row_dtype == part0_hdr.ple_row_dtype &&
+                    std::memcmp(&disk_h0->cfg, &part0_hdr.cfg, sizeof(part0_hdr.cfg)) == 0) {
+                    hdr_match = true;
+                }
+                close(chk_fd0);
+            }
             std::string done_txt;
-            if (read_whole_file(done_path, done_txt)) {
+            if (hdr_match && read_whole_file(done_path, done_txt)) {
                 can_resume = true;
                 size_t p = 0;
                 while (p < done_txt.size()) {
@@ -3292,7 +4521,9 @@ int strata_qwen_flash_convert_hf(
                             target_seen[ts.id] = 1u;
                             if (ts.kind == TGT_PLE_SHARD) {
                                 ++ple_shards_converted;
-                            } else if (ts.kind == TGT_UMA_Q4 || ts.kind == TGT_UMA_F16 || ts.kind == TGT_UMA_F32) {
+                            } else if (ts.kind == TGT_UMA_Q4 || ts.kind == TGT_UMA_F16 || ts.kind == TGT_UMA_F32 ||
+                                       ts.kind == TGT_UMA_Q8_MAT || ts.kind == TGT_UMA_NVFP4 ||
+                                       ts.kind == TGT_UMA_SLICE_Q8 || ts.kind == TGT_UMA_SLICE_Q4) {
                                 ++text_tensors_converted;
                                 if (ts.is_mtp) ++mtp_tensors_converted;
                             }
@@ -3368,6 +4599,34 @@ int strata_qwen_flash_convert_hf(
                         if (ts.is_mtp) ++mtp_tensors_converted;
                     }
                     break;
+                case TGT_UMA_Q8_MAT:
+                    conv_ok = converter.convert_q8_mat_target(sfd, ent, ts);
+                    if (conv_ok) {
+                        ++text_tensors_converted;
+                        if (ts.is_mtp) ++mtp_tensors_converted;
+                    }
+                    break;
+                case TGT_UMA_NVFP4:
+                    conv_ok = converter.convert_nvfp4_target(sfd, ent, ts);
+                    if (conv_ok) {
+                        ++text_tensors_converted;
+                        if (ts.is_mtp) ++mtp_tensors_converted;
+                    }
+                    break;
+                case TGT_UMA_SLICE_Q8:
+                    conv_ok = converter.convert_q8_slice_target(sfd, ent, ts);
+                    if (conv_ok) {
+                        ++text_tensors_converted;
+                        if (ts.is_mtp) ++mtp_tensors_converted;
+                    }
+                    break;
+                case TGT_UMA_SLICE_Q4:
+                    conv_ok = converter.convert_q4_slice_target(sfd, ent, ts);
+                    if (conv_ok) {
+                        ++text_tensors_converted;
+                        if (ts.is_mtp) ++mtp_tensors_converted;
+                    }
+                    break;
                 case TGT_UMA_F16:
                     conv_ok = converter.convert_f16_target(sfd, ent, ts);
                     if (conv_ok) {
@@ -3389,7 +4648,7 @@ int strata_qwen_flash_convert_hf(
                 case TGT_PLE_CHK_MULTIPLIERS:
                 case TGT_PLE_CHK_OFFSETS:
                 case TGT_PLE_CHK_VOCABS:
-                    conv_ok = converter.verify_ple_i64(sfd, ent, ts.kind);
+                    conv_ok = eff_opts.skip_ple_verify ? true : converter.verify_ple_i64(sfd, ent, ts.kind);
                     break;
             }
             if (!conv_ok) {
@@ -3657,10 +4916,26 @@ int strata_qwen_flash_convert_hf(
         FILE* mf = std::fopen(mf_path.c_str(), "wb");
         if (mf) {
             const std::string safe_src = format_manifest_source_json(src_spec, is_local_dir);
+            const char* fmt_str = (part0_hdr.version == STRATA_QWEN_FLASH_FORMAT_VERSION_V2)
+                                      ? "STRATA_QWEN_FLASH_V2" : "STRATA_QWEN_FLASH_V1";
+            const char* arch_str = strata_qwen_flash_is_qwen4_moe(&cfg)
+                                       ? "Qwen4MoeForConditionalGeneration" : "Qwen4ExpForConditionalGeneration";
+            const char* mt_str = strata_qwen_flash_is_qwen4_moe(&cfg) ? "qwen4_moe" : "qwen4_exp";
+            const char* exp_dt = (part0_hdr.moe_expert_dtype == STRATA_QWEN_FLASH_DTYPE_NVFP4)
+                                     ? "NVFP4"
+                                     : ((part0_hdr.moe_expert_dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0) ? "Q8_0" : "Q4_A");
+            const char* head_dt = (part0_hdr.lm_head_dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0) ? "Q8_0" : "Q4_A";
+            const char* ple_dt = (eff_ple_dt == STRATA_QWEN_FLASH_DTYPE_Q8_0) ? "Q8_0" : "Q4_A";
             std::fprintf(mf,
                 "{\n"
-                "  \"format\": \"STRATA_QWEN_FLASH_V1\",\n"
-                "  \"architecture\": \"Qwen4ExpForConditionalGeneration\",\n"
+                "  \"format\": \"%s\",\n"
+                "  \"format_version\": %u,\n"
+                "  \"architecture\": \"%s\",\n"
+                "  \"model_type\": \"%s\",\n"
+                "  \"quant_cfg\": %u,\n"
+                "  \"moe_expert_dtype\": \"%s\",\n"
+                "  \"lm_head_dtype\": \"%s\",\n"
+                "  \"ple_row_dtype\": \"%s\",\n"
                 "  \"source\": \"%s\",\n"
                 "  \"num_hidden_layers\": %u,\n"
                 "  \"split_layer_idx\": %u,\n"
@@ -3688,6 +4963,7 @@ int strata_qwen_flash_convert_hf(
                 "  \"network_mbps\": %.2f,\n"
                 "  \"peak_rss_gib\": %.4f\n"
                 "}\n",
+                fmt_str, part0_hdr.version, arch_str, mt_str, eff_qcfg, exp_dt, head_dt, ple_dt,
                 safe_src.c_str(),
                 cfg.num_hidden_layers, cfg.split_layer_idx, cfg.hidden_size,
                 cfg.num_experts, cfg.num_experts_per_tok, cfg.moe_intermediate_size,
@@ -3740,6 +5016,21 @@ int strata_qwen_flash_convert_hf(
                  aligned_ok ? 1 : 0, staging_clean ? 1 : 0, peak_rss);
     std::fflush(stdout);
     return (aligned_ok && staging_clean) ? 0 : -1;
+}
+
+int strata_qwen_flash_convert_hf(
+    const char* hf_repo_or_dir,
+    const char* out_bundle_dir,
+    uint32_t    download_concurrency,
+    uint32_t    convert_threads,
+    StrataQwenFlashConvertStats* stats_out
+) {
+    StrataQwenFlashConvertOptions opts{};
+    opts.quant_cfg            = STRATA_QWEN_FLASH_QUANT_CFG_AUTO;
+    opts.ple_row_dtype        = STRATA_QWEN_FLASH_DTYPE_Q4_A;
+    opts.download_concurrency = download_concurrency;
+    opts.max_threads          = convert_threads;
+    return strata_qwen_flash_convert_hf_ex(hf_repo_or_dir, out_bundle_dir, &opts, stats_out);
 }
 
 int strata_qwen_flash_convert_hf_directory(
@@ -3852,7 +5143,7 @@ int strata_qwen_flash_load_bundle(
         auto validate_ple_hdr = [&]() -> bool {
             const auto& ph = bundle_out->ple_header;
             if (ph.magic != STRATA_QWEN_FLASH_PLE_MAGIC_U64 ||
-                ph.version != STRATA_QWEN_FLASH_FORMAT_VERSION ||
+                !strata_qwen_flash_version_supported(ph.version) ||
                 ph.total_file_bytes != bundle_out->ple_file_bytes ||
                 ph.data_page_off < STRATA_QWEN_FLASH_PLE_HEADER_BYTES ||
                 ph.data_page_off > bundle_out->ple_file_bytes ||
@@ -3875,7 +5166,10 @@ int strata_qwen_flash_load_bundle(
                 return false;
             }
             const uint32_t exp_grps = (ph.head_dim_per_ngram + ph.quant_group_size - 1U) / ph.quant_group_size;
-            const uint32_t exp_rb   = (ph.head_dim_per_ngram / 2U) + exp_grps * 4U;
+            const uint32_t row_dt   = sqf_ple_effective_row_dtype(&ph);
+            const uint32_t exp_rb   = (row_dt == STRATA_QWEN_FLASH_DTYPE_Q8_0)
+                                          ? (ph.head_dim_per_ngram + exp_grps * 2U)
+                                          : ((ph.head_dim_per_ngram / 2U) + exp_grps * 4U);
             if (ph.row_bytes < exp_rb || ph.row_bytes > 512U ||
                 ph.padded_vocab_rows > (bundle_out->ple_file_bytes - ph.data_page_off) / ph.row_bytes) {
                 return false;
@@ -3904,12 +5198,14 @@ int strata_qwen_flash_load_bundle(
         }
     }
 
-    /* 4. Load BPE tokenizer (`<bundle_dir>/tokenizer.json` if present) */
-    std::string tok_path = std::string(dir) + "/tokenizer.json";
-    if (file_exists_nonempty(tok_path)) {
-        bundle_out->tokenizer = strata_qwen_flash_tokenizer_load(tok_path.c_str());
+    /* 4. Load tokenizer (`tiktoken.model` preferred, else `tokenizer.json` or `tokenizer-compat/tokenizer.json`) */
+    const bool has_any_tok = file_exists_nonempty(std::string(dir) + "/tiktoken.model") ||
+                             file_exists_nonempty(std::string(dir) + "/tokenizer.json") ||
+                             file_exists_nonempty(std::string(dir) + "/tokenizer-compat/tokenizer.json");
+    if (has_any_tok) {
+        bundle_out->tokenizer = strata_qwen_flash_tokenizer_load_dir(dir);
         if (!bundle_out->tokenizer) {
-            std::fprintf(stderr, "[flash-load] ERROR: failed to parse '%s'\n", tok_path.c_str());
+            std::fprintf(stderr, "[flash-load] ERROR: failed to parse tokenizer in '%s'\n", dir);
             return fail_cleanup();
         }
     }
@@ -3922,6 +5218,9 @@ void strata_qwen_flash_free_bundle(StrataQwenFlashBundle* bundle) {
     if (bundle->tokenizer) {
         strata_qwen_flash_tokenizer_free(bundle->tokenizer);
         bundle->tokenizer = nullptr;
+    }
+    if (bundle->ple_uma_base && bundle->ple_uma_bytes > 0) {
+        munmap(const_cast<uint8_t*>(bundle->ple_uma_base), bundle->ple_uma_bytes);
     }
     strata_qwen_flash_ple_cache_free(&bundle->ple_cache);
     if (bundle->ple_fd >= 0) {
@@ -4082,7 +5381,10 @@ int strata_qwen_flash_repack_bundle(
 
     auto dst_h0 = std::make_unique<StrataQwenFlashPart0Header>();
     auto dst_h1 = std::make_unique<StrataQwenFlashPart1Header>();
-    strata_qwen_flash_init_layout_quant(&src_h0->cfg, /*quantize_dense=*/true, dst_h0.get(), dst_h1.get(), nullptr);
+    const uint32_t dst_qcfg = (src_h0->version == STRATA_QWEN_FLASH_FORMAT_VERSION_V2 && src_h0->quant_cfg != 0U)
+                                  ? src_h0->quant_cfg
+                                  : STRATA_QWEN_FLASH_QUANT_CFG_V1_DENSE;
+    strata_qwen_flash_init_layout_v2(&src_h0->cfg, dst_qcfg, src_h0->ple_row_dtype, dst_h0.get(), dst_h1.get(), nullptr);
 
     const std::string dst_p0_tmp = dst_dir + "/" + STRATA_QWEN_FLASH_PART0_FILENAME + ".part";
     const std::string dst_p1_tmp = dst_dir + "/" + STRATA_QWEN_FLASH_PART1_FILENAME + ".part";
@@ -4146,9 +5448,12 @@ int strata_qwen_flash_repack_bundle(
             return false;
         }
         ++tensors_processed;
-        return copy_span(sfd, sm.weight_off, dfd, dm.weight_off, sm.weight_bytes) &&
-               copy_span(sfd, sm.scales_off, dfd, dm.scales_off, sm.scales_bytes) &&
-               copy_span(sfd, sm.biases_off, dfd, dm.biases_off, sm.biases_bytes);
+        bool rok = copy_span(sfd, sm.weight_off, dfd, dm.weight_off, sm.weight_bytes) &&
+                   copy_span(sfd, sm.scales_off, dfd, dm.scales_off, sm.scales_bytes);
+        if (rok && sm.biases_bytes > 0ULL) {
+            rok = copy_span(sfd, sm.biases_off, dfd, dm.biases_off, sm.biases_bytes);
+        }
+        return rok;
     };
 
     auto repack_slice = [&](int sfd, const StrataQwenFlashTensorSlice& ss,
@@ -4344,13 +5649,22 @@ int strata_qwen_flash_repack_bundle(
         }
     }
 
-    /* Copy tokenizer & config metadata JSON/Jinja files */
+    /* Copy tokenizer & config metadata files */
     const char* meta_files[] = {
-        "config.json", "tokenizer.json", "tokenizer_config.json",
+        "config.json", "tiktoken.model", "tokenizer.json", "tokenizer_config.json",
         "chat_template.jinja", "generation_config.json"
     };
     for (const char* mf : meta_files) {
         (void)copy_file_if_exists(src_dir + "/" + mf, dst_dir + "/" + mf, false);
+    }
+    if (is_directory_path(src_dir + "/tokenizer-compat")) {
+        (void)mkdirs(dst_dir + "/tokenizer-compat");
+        (void)copy_file_if_exists(src_dir + "/tokenizer-compat/tokenizer.json",
+                                  dst_dir + "/tokenizer-compat/tokenizer.json", false);
+        (void)copy_file_if_exists(src_dir + "/tokenizer-compat/chat_template.jinja",
+                                  dst_dir + "/tokenizer-compat/chat_template.jinja", false);
+        (void)copy_file_if_exists(src_dir + "/tokenizer-compat/tokenizer_config.json",
+                                  dst_dir + "/tokenizer-compat/tokenizer_config.json", false);
     }
 
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -4368,6 +5682,231 @@ int strata_qwen_flash_repack_bundle(
             ((dst_h1->total_file_bytes % STRATA_QWEN_FLASH_PAGE_BYTES) == 0ULL);
         stats_out->staging_clean_verified     = true;
     }
+    return 0;
+}
+
+int strata_qwen_flash_overlay_resolve_path(const char* bundle_dir, char* out_path, size_t out_cap) {
+    if (!bundle_dir || bundle_dir[0] == '\0' || !out_path || out_cap < 2U) return 0;
+    out_path[0] = '\0';
+    struct stat st{};
+    if (::stat(bundle_dir, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (std::strlen(bundle_dir) + 1U > out_cap) return 0;
+        std::snprintf(out_path, out_cap, "%s", bundle_dir);
+        return 1;
+    }
+    const std::string cand = std::string(bundle_dir) + "/" STRATA_QWEN_FLASH_OVERLAY_FILENAME;
+    if (::stat(cand.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= static_cast<off_t>(STRATA_QWEN_FLASH_PAGE_BYTES)) {
+        if (cand.size() + 1U > out_cap) return 0;
+        std::snprintf(out_path, out_cap, "%s", cand.c_str());
+        return 1;
+    }
+    return 0;
+}
+
+int strata_qwen_flash_convert_overlay(
+    const char* base_bundle_dir,
+    const char* patch_safetensors_path,
+    const char* out_overlay_path,
+    uint32_t    num_threads,
+    uint32_t*   attn_layers_out,
+    uint32_t*   shared_layers_out,
+    uint64_t*   bytes_out
+) {
+    if (attn_layers_out)   *attn_layers_out   = 0U;
+    if (shared_layers_out) *shared_layers_out = 0U;
+    if (bytes_out)         *bytes_out         = 0ULL;
+    if (!base_bundle_dir || !patch_safetensors_path || !out_overlay_path ||
+        base_bundle_dir[0] == '\0' || patch_safetensors_path[0] == '\0' || out_overlay_path[0] == '\0') {
+        return -1;
+    }
+
+    const std::string bdir(base_bundle_dir);
+    const std::string p0_path = bdir + "/" STRATA_QWEN_FLASH_PART0_FILENAME;
+    const std::string p1_path = bdir + "/" STRATA_QWEN_FLASH_PART1_FILENAME;
+
+    auto hdr0 = std::make_unique<StrataQwenFlashPart0Header>();
+    auto hdr1 = std::make_unique<StrataQwenFlashPart1Header>();
+    {
+        const int fd0 = ::open(p0_path.c_str(), O_RDONLY);
+        const int fd1 = ::open(p1_path.c_str(), O_RDONLY);
+        if (fd0 < 0 || fd1 < 0) {
+            if (fd0 >= 0) ::close(fd0);
+            if (fd1 >= 0) ::close(fd1);
+            std::fprintf(stderr, "[flash-overlay] ERROR: cannot open base bundle headers in `%s`\n", bdir.c_str());
+            return -2;
+        }
+        const bool ok0 = pread_exact(fd0, hdr0.get(), sizeof(StrataQwenFlashPart0Header), 0ULL);
+        const bool ok1 = pread_exact(fd1, hdr1.get(), sizeof(StrataQwenFlashPart1Header), 0ULL);
+        ::close(fd0);
+        ::close(fd1);
+        if (!ok0 || !ok1 || hdr0->magic != STRATA_QWEN_FLASH_PART0_MAGIC_U64 ||
+            hdr1->magic != STRATA_QWEN_FLASH_PART1_MAGIC_U64) {
+            std::fprintf(stderr, "[flash-overlay] ERROR: invalid base bundle headers in `%s`\n", bdir.c_str());
+            return -2;
+        }
+    }
+
+    const StrataQwenFlashConfig& cfg = hdr0->cfg;
+    const uint32_t n_layers = cfg.num_hidden_layers;
+    if (n_layers == 0U || n_layers > STRATA_QWEN_FLASH_MAX_LAYERS) return -3;
+
+    auto base_layer_desc = [&](uint32_t l) -> const StrataQwenFlashLayerDesc& {
+        if (l < cfg.split_layer_idx) return hdr0->layers[l];
+        return hdr1->layers[l - cfg.split_layer_idx];
+    };
+
+    struct stat pst{};
+    if (::stat(patch_safetensors_path, &pst) != 0 || !S_ISREG(pst.st_mode) || pst.st_size < 16) {
+        std::fprintf(stderr, "[flash-overlay] ERROR: cannot stat patch safetensors `%s`\n", patch_safetensors_path);
+        return -4;
+    }
+    const int pfd = ::open(patch_safetensors_path, O_RDONLY);
+    if (pfd < 0) {
+        std::fprintf(stderr, "[flash-overlay] ERROR: cannot open `%s`\n", patch_safetensors_path);
+        return -4;
+    }
+
+    std::vector<SafetensorEntry> entries;
+    uint32_t vis_skip = 0U;
+    if (!parse_safetensors_shard_entries(pfd, static_cast<uint64_t>(pst.st_size), entries, vis_skip) || entries.empty()) {
+        ::close(pfd);
+        std::fprintf(stderr, "[flash-overlay] ERROR: failed parsing safetensors entries from `%s`\n", patch_safetensors_path);
+        return -5;
+    }
+
+    auto ov_hdr = std::make_unique<StrataQwenFlashOverlayHeader>();
+    std::memset(ov_hdr.get(), 0, sizeof(StrataQwenFlashOverlayHeader));
+    ov_hdr->magic             = STRATA_QWEN_FLASH_OVERLAY_MAGIC_U64;
+    ov_hdr->version           = STRATA_QWEN_FLASH_OVERLAY_VERSION;
+    ov_hdr->num_hidden_layers = n_layers;
+    ov_hdr->hidden_size       = cfg.hidden_size;
+    ov_hdr->quant_group_size  = cfg.quant_group_size;
+
+    struct PlannedPatch {
+        size_t   entry_idx = 0U;
+        uint32_t layer_idx = 0U;
+        bool     is_shared = false;
+    };
+    std::vector<PlannedPatch> planned;
+    uint64_t cursor = STRATA_QWEN_FLASH_PAGE_BYTES;
+    uint32_t n_attn = 0U;
+    uint32_t n_sh   = 0U;
+
+    for (size_t ei = 0U; ei < entries.size(); ++ei) {
+        const std::string& cn = entries[ei].canon_name;
+        const std::string prefix = "model.layers.";
+        if (cn.rfind(prefix, 0) != 0) continue;
+        const size_t dot = cn.find('.', prefix.size());
+        if (dot == std::string::npos) continue;
+        const std::string l_str = cn.substr(prefix.size(), dot - prefix.size());
+        if (l_str.empty()) continue;
+        char* endptr = nullptr;
+        const unsigned long l_ul = std::strtoul(l_str.c_str(), &endptr, 10);
+        if (endptr == l_str.c_str() || *endptr != '\0' || l_ul >= n_layers) continue;
+        const uint32_t l = static_cast<uint32_t>(l_ul);
+        const std::string rest = cn.substr(dot + 1U);
+        const StrataQwenFlashLayerDesc& ld = base_layer_desc(l);
+
+        const bool want_lin = (ld.layer_type == STRATA_QWEN_FLASH_LAYER_LINEAR_ATTN && rest == "linear_attn.out_proj.weight");
+        const bool want_att = (ld.layer_type == STRATA_QWEN_FLASH_LAYER_FULL_ATTN && rest == "self_attn.o_proj.weight");
+        const bool want_sh  = (rest == "mlp.shared_expert.down_proj.weight");
+
+        if (want_lin || want_att) {
+            if (((ov_hdr->attn_layer_mask >> l) & 1ULL) != 0ULL) continue;
+            const StrataQwenFlashQuantMatrix& bm = want_lin ? ld.lin_out_proj : ld.attn_o_proj;
+            ov_hdr->attn_out[l] = sqf_alloc_q4(&cursor, bm.rows_logical, bm.cols, bm.group_size);
+            ov_hdr->attn_layer_mask |= (1ULL << l);
+            planned.push_back(PlannedPatch{ei, l, false});
+            ++n_attn;
+        } else if (want_sh) {
+            if (((ov_hdr->shared_layer_mask >> l) & 1ULL) != 0ULL) continue;
+            const StrataQwenFlashTensorSlice& bs = ld.shared_down_proj;
+            ov_hdr->shared_down[l] = sqf_alloc_slice(&cursor, bs.dtype, bs.shape0, bs.shape1);
+            ov_hdr->shared_layer_mask |= (1ULL << l);
+            planned.push_back(PlannedPatch{ei, l, true});
+            ++n_sh;
+        }
+    }
+
+    if (planned.empty()) {
+        ::close(pfd);
+        std::fprintf(stderr, "[flash-overlay] ERROR: no matching dense output-projection tensors found in `%s`\n",
+                     patch_safetensors_path);
+        return -6;
+    }
+
+    const uint64_t total_bytes = sqf_align_up_u64(cursor, STRATA_QWEN_FLASH_PAGE_BYTES);
+    ov_hdr->data_bytes = total_bytes;
+
+    const std::string out_fin(out_overlay_path);
+    const std::string out_tmp = out_fin + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
+    const int ofd = ::open(out_tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (ofd < 0) {
+        ::close(pfd);
+        std::fprintf(stderr, "[flash-overlay] ERROR: cannot create `%s`\n", out_tmp.c_str());
+        return -7;
+    }
+    if (::ftruncate(ofd, static_cast<off_t>(total_bytes)) != 0) {
+        ::close(ofd);
+        ::close(pfd);
+        ::unlink(out_tmp.c_str());
+        return -7;
+    }
+
+    static_assert(sizeof(StrataQwenFlashOverlayHeader) <= STRATA_QWEN_FLASH_PAGE_BYTES,
+                  "StrataQwenFlashOverlayHeader must fit inside one 16 KiB page");
+    if (!pwrite_exact(ofd, ov_hdr.get(), sizeof(StrataQwenFlashOverlayHeader), 0ULL)) {
+        ::close(ofd);
+        ::close(pfd);
+        ::unlink(out_tmp.c_str());
+        return -7;
+    }
+
+    const uint32_t eff_threads = (num_threads > 0U) ? num_threads : 8U;
+    NeonWorkerPool pool(eff_threads);
+    ShardConverter conv(ofd, ofd, -1, nullptr, &pool);
+
+    bool ok = true;
+    for (const PlannedPatch& pp : planned) {
+        const SafetensorEntry& ent = entries[pp.entry_idx];
+        if (!pp.is_shared) {
+            ok = conv.convert_q4_mat_impl(pfd, ent, 0U, ov_hdr->attn_out[pp.layer_idx]);
+        } else {
+            const StrataQwenFlashTensorSlice& sl = ov_hdr->shared_down[pp.layer_idx];
+            TargetSpec ts{};
+            ts.part_id = 0U;
+            ts.slice   = sl;
+            if (sl.dtype == STRATA_QWEN_FLASH_DTYPE_Q4_A) {
+                ok = conv.convert_q4_slice_target(pfd, ent, ts);
+            } else if (sl.dtype == STRATA_QWEN_FLASH_DTYPE_F16) {
+                ok = conv.convert_f16_target(pfd, ent, ts);
+            } else if (sl.dtype == STRATA_QWEN_FLASH_DTYPE_Q8_0) {
+                ok = conv.convert_q8_slice_target(pfd, ent, ts);
+            } else {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            std::fprintf(stderr, "[flash-overlay] ERROR: failed quantizing `%s`\n", ent.canon_name.c_str());
+            break;
+        }
+    }
+
+    ::close(pfd);
+    ::close(ofd);
+    if (!ok) {
+        ::unlink(out_tmp.c_str());
+        return -8;
+    }
+    if (::rename(out_tmp.c_str(), out_fin.c_str()) != 0) {
+        ::unlink(out_tmp.c_str());
+        std::fprintf(stderr, "[flash-overlay] ERROR: atomic rename `%s` -> `%s` failed\n", out_tmp.c_str(), out_fin.c_str());
+        return -9;
+    }
+
+    if (attn_layers_out)   *attn_layers_out   = n_attn;
+    if (shared_layers_out) *shared_layers_out = n_sh;
+    if (bytes_out)         *bytes_out         = total_bytes;
     return 0;
 }
 

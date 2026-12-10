@@ -113,7 +113,8 @@ typedef ulong    sdf2_u64;
 #define STRATA_DFLASH2_BLOCK_SIZE                8U
 #define STRATA_DFLASH2_MAX_DRAFT_K               7U
 #define STRATA_DFLASH2_MASK_TOKEN_ID             200056U
-#define STRATA_DFLASH2_NUM_TAPS                  4U     /* {5, 23, 41, 48} */
+#define STRATA_DFLASH2_NUM_TAPS                  4U     /* Inkling-2-Mini default: {5, 23, 41, 48} */
+#define STRATA_DFLASH2_MAX_TAPS                  8U     /* Generalized DFlash2 tap limit (Qwen4 uses 5 taps) */
 #define STRATA_DFLASH2_CONV_KERNEL_SIZE          2U
 #define STRATA_DFLASH2_CONV_GROUP_SIZE           16U
 #define STRATA_DFLASH2_CONV_NUM_GROUPS           144U   /* 2304 / 16 */
@@ -140,11 +141,25 @@ typedef ulong    sdf2_u64;
 #define STRATA_DFLASH2_VCAP_MAX_STREAMS          16U
 #define STRATA_DFLASH2_VCAP_MAX_ROWS             128U
 #define STRATA_DFLASH2_VCAP_LANDING_BINS         16U
+#define STRATA_DFLASH2_VCAP_CTX_BUCKETS          4U     /* <4K, 4K-16K, 16K-64K, >=64K */
+#define STRATA_DFLASH2_ACCEPT_RING_LEN           512U
+
+#define STRATA_DFLASH2_DRAFT_COST_FIXED_BLOCK    0U     /* Fixed 8-row parallel DFlash2 block (Inkling-2) */
+#define STRATA_DFLASH2_DRAFT_COST_CAUSAL_BLOCK   1U     /* Causal truncated DFlash2 block (verify_next + 2) */
+#define STRATA_DFLASH2_DRAFT_COST_SEQUENTIAL_MTP 2U     /* Sequential K-pass MTP (cost scales with max_k) */
+
+/* VCAP hardware/quant cost profiles (see `strata_dflash2_vcap_apply_profile`). */
+#define STRATA_DFLASH2_VCAP_PROFILE_FAST_NVFP4   0U     /* Legacy `-fast` NVFP4 curve (default, byte-identical) */
+#define STRATA_DFLASH2_VCAP_PROFILE_QWEN4_Q8     1U     /* Qwen4-35B-A3B Q8_0 bundle (M5 Max measured) */
+#define STRATA_DFLASH2_VCAP_Q8_REF_BYTES_PER_TOK 3.472e9 /* Q8_0 anchors normalised to 3.472 GB/tok active */
 
 #define STRATA_DFLASH2_FILENAME                  "inkling2_dflash2.strata"
+#define STRATA_DFLASH2_QWEN4_FILENAME            "qwen4_dflash2.strata"
 #ifndef __METAL_VERSION__
 #define STRATA_DFLASH2_DEFAULT_HF_DIR            strata_apex_bundle_path("hf-inkling-2-mini-dflash2")
 #define STRATA_DFLASH2_DEFAULT_PATH              strata_apex_bundle_path("inkling2_dflash2.strata")
+#define STRATA_DFLASH2_QWEN4_DEFAULT_HF_DIR      strata_apex_bundle_path("hf-qwen4-35b-a3b-dflash2")
+#define STRATA_DFLASH2_QWEN4_DEFAULT_PATH        strata_apex_bundle_path("qwen4_dflash2.strata")
 #endif
 
 /* ============================================================================
@@ -242,6 +257,9 @@ typedef struct StrataDFlash2Header {
 
     /* 5 Decoder Layers */
     StrataDFlash2LayerDesc layers[STRATA_DFLASH2_MAX_LAYERS];
+
+    /* Extended target_layer_ids for num_taps > 4 (zero-filled in v1 Inkling-2 sidecars; 100% ABI-compat!) */
+    sdf2_u32 extra_target_layer_ids[STRATA_DFLASH2_MAX_TAPS - STRATA_DFLASH2_NUM_TAPS];
 } StrataDFlash2Header;
 
 /* ============================================================================
@@ -257,6 +275,16 @@ static_assert(sizeof(StrataDFlash2Header) <= STRATA_DFLASH2_HEADER_PADDED_BYTES,
               "StrataDFlash2Header must fit within 16 KiB padded header");
 extern "C" {
 #endif
+
+static inline sdf2_u32 strata_dflash2_target_layer_id(
+    const StrataDFlash2Header* hdr,
+    sdf2_u32                   tap_idx
+) {
+    if (!hdr || tap_idx >= STRATA_DFLASH2_MAX_TAPS) return 0U;
+    return (tap_idx < STRATA_DFLASH2_NUM_TAPS)
+        ? hdr->cfg.target_layer_ids[tap_idx]
+        : hdr->extra_target_layer_ids[tap_idx - STRATA_DFLASH2_NUM_TAPS];
+}
 
 static inline sdf2_u64 strata_dflash2_align256(sdf2_u64 v) {
     return (v + (STRATA_DFLASH2_TENSOR_ALIGN - 1ULL)) & ~(STRATA_DFLASH2_TENSOR_ALIGN - 1ULL);
@@ -388,6 +416,13 @@ int strata_dflash2_resolve_path(
     size_t      out_cap
 );
 
+/* Resolve Qwen4 causal DFlash2 sidecar path (`qwen4_dflash2.strata`) from bundle dir or cache root. Returns 1 if found. */
+int strata_dflash2_resolve_qwen4_path(
+    const char* bundle_dir,
+    char*       out_path,
+    size_t      out_cap
+);
+
 /* ----------------------------------------------------------------------------
  * 3b. CPU FP32 Reference Forward Oracle (`src/model/strata_dflash2_convert.cpp`)
  * ---------------------------------------------------------------------------- */
@@ -415,6 +450,7 @@ typedef int (*StrataDFlash2Top16Callback)(
 );
 
 StrataDFlash2CpuCtx* strata_dflash2_cpu_ctx_create(void);
+StrataDFlash2CpuCtx* strata_dflash2_cpu_ctx_create_for_cfg(const StrataDFlash2Config* cfg);
 void                 strata_dflash2_cpu_ctx_destroy(StrataDFlash2CpuCtx* ctx);
 void                 strata_dflash2_cpu_ctx_reset(StrataDFlash2CpuCtx* ctx);
 
@@ -436,7 +472,23 @@ int strata_dflash2_cpu_ingest_ctx(
 int strata_dflash2_cpu_ref_block(
     const StrataDFlash2Sidecar* sidecar,
     const StrataDFlash2CpuCtx*  ctx,
-    const float*                block_embeds_f32, /* [8, 2304] */
+    const float*                block_embeds_f32, /* [block_size, H] */
+    uint32_t                    anchor_id,
+    uint32_t                    anchor_pos,
+    StrataDFlash2Top16Callback  top16_cb,
+    void*                       top16_user_ctx,
+    float                       temperature,
+    uint64_t                    draft_seed,
+    bool                        bv_mode,
+    StrataDFlash2CpuBlockOut*   out
+);
+
+/* Variable-length block forward (`block_len` in 2..cfg.block_size; causal truncation test & oracle). */
+int strata_dflash2_cpu_ref_block_len(
+    const StrataDFlash2Sidecar* sidecar,
+    const StrataDFlash2CpuCtx*  ctx,
+    const float*                block_embeds_f32, /* [block_len, H] */
+    uint32_t                    block_len,
     uint32_t                    anchor_id,
     uint32_t                    anchor_pos,
     StrataDFlash2Top16Callback  top16_cb,
@@ -637,7 +689,28 @@ typedef struct StrataDFlash2VcapPlanner {
     bool     fresh_holds;       /* Mia 0031: always hold full blocks when speculating (default true) */
     bool     use_calibration;   /* Map raw selector confidence via Landing table (default true) */
     StrataDFlash2LandingTable landing;
+    /* ---- Quant-profile extensions (all-zero == legacy behaviour, byte-identical planning) ---- */
+    uint32_t profile;           /* STRATA_DFLASH2_VCAP_PROFILE_* (0 = legacy -fast NVFP4) */
+    /* Causal DFlash2 hold cost per block length relative to `hold_ms[B]` (block 1..8).
+     * All-zero => legacy 1-pass/2-pass NAX shape {0.68..0.74, 0.94..1.00}. */
+    double   hold_blk_scale[STRATA_DFLASH2_BLOCK_SIZE + 1];
+    /* Causal-block headroom: if drafting the full block costs <= `blk_headroom_frac * verify_ms[1]`
+     * more hold time than the planned `verify_next + 2` block, hold the full block so the post-hold
+     * planner can widen on live context-only chances (proposal-only; 0 = legacy). */
+    double   blk_headroom_frac;
+    /* Long-run renewal-reward depth objective (Dinkelbach): when > 0, solo (B=1) final plans maximise
+     * `E[tokens_d] - lambda * T_d` with `lambda` = shrunk EMA rate of past final decisions, instead
+     * of the per-round ratio `E_d / T_d`. 0 = legacy per-round ratio. */
+    double   lr_alpha;
+    /* Fixed per-step non-GPU overhead (host spin-fence / async ingest / dispatch, ms) included in
+     * renewal-reward T_d for calibrated profiles. 0 = legacy GPU-only cost. */
+    double   step_overhead_ms;
 } StrataDFlash2VcapPlanner;
+
+typedef struct StrataDFlash2VcapAnchor {
+    uint32_t m;   /* total verify rows */
+    double   ms;  /* measured verify GPU ms (excludes draft hold) */
+} StrataDFlash2VcapAnchor;
 
 typedef struct StrataDFlash2VcapStreamInput {
     bool     eligible_to_draft; /* false if forced/paused/grammar/copy/done */
@@ -663,6 +736,33 @@ typedef struct StrataDFlash2VcapPlanResult {
 
 /* Initialize planner with Apple M5 Max measured verify/hold tables & calibrated Landing priors. */
 void strata_dflash2_vcap_init_m5_max(StrataDFlash2VcapPlanner* planner);
+
+/* Quant-profile-aware init: legacy init + `strata_dflash2_vcap_apply_profile(profile, is_dflash2, 0)`.
+ * `STRATA_DFLASH2_VCAP_PROFILE_FAST_NVFP4` is byte-identical to `strata_dflash2_vcap_init_m5_max`. */
+void strata_dflash2_vcap_init_m5_max_profile(StrataDFlash2VcapPlanner* planner, uint32_t profile, bool is_dflash2_drafter);
+
+/* Convenience: Qwen4-35B-A3B Q8_0 + causal DFlash2 calibrated planner. */
+void strata_dflash2_vcap_init_m5_max_q8(StrataDFlash2VcapPlanner* planner);
+
+/* Overlay a profile's verify curve (+ causal DFlash2 B=1 hold & block shape when `is_dflash2_drafter`)
+ * on an already-initialised planner; Landing / max_total_rows / MTP hold are left untouched.
+ * `active_bytes_per_tok > 0` rescales the Q8 anchors by `bytes / 3.472e9` (clamped 0.75..1.25).
+ * FAST_NVFP4 is a no-op. Returns 0 on success, -1 on bad args / unknown profile. */
+int strata_dflash2_vcap_apply_profile(StrataDFlash2VcapPlanner* planner, uint32_t profile,
+                                      bool is_dflash2_drafter, uint64_t active_bytes_per_tok);
+
+/* Single source of truth for a profile's verify anchors (`M=1..7` re-anchor here!). Returns count. */
+uint32_t strata_dflash2_vcap_profile_anchors(uint32_t profile, const StrataDFlash2VcapAnchor** anchors_out);
+
+/* Profile auto-selection: Q8_0 MoE experts => QWEN4_Q8 unless kill-switch `env_q8_curve` is "0"/"off"/"false"
+ * (pass `getenv("STRATA_VCAP_Q8_CURVE")`). Non-Q8 => FAST_NVFP4 always. */
+uint32_t strata_dflash2_vcap_resolve_profile(bool moe_is_q8, const char* env_q8_curve);
+
+/* Runtime re-anchor (e.g. `STRATA_VCAP_ANCHORS="9.6,12.2,13.8,15.3,17.2,18.5,19.9"` for M=1..n, or
+ * explicit "m:ms" pairs "1:9.6,4:15.3"). Overrides the listed rows, linearly re-interpolates rows between
+ * the first and last given anchors, scales rows above by the last anchor's ratio, then enforces
+ * monotonicity. Returns number of anchors applied (0 = nothing / parse error, planner untouched). */
+uint32_t strata_dflash2_vcap_apply_anchor_override(StrataDFlash2VcapPlanner* planner, const char* spec);
 
 /* Landing table query & online update after each verified round. */
 double strata_dflash2_vcap_landing_chance(
@@ -710,6 +810,149 @@ int strata_dflash2_vcap_plan_round(
     uint32_t                            num_streams,
     bool                                hold_already_paid,
     StrataDFlash2VcapPlanResult*        out
+);
+
+/* ----------------------------------------------------------------------------
+ * 3e. Shared-Cost Context-Bucketed VCAP Depth Controller (`omlx#6059` + Pure Metal GPU)
+ *     Persistent 4-range context cost bank, sequential/causal-block draft pricing,
+ *     shared + per-request `after_full` acceptance estimator, and stale-plausible re-probe.
+ * ---------------------------------------------------------------------------- */
+
+typedef struct StrataDFlash2AcceptStats {
+    /* Engine-wide rolling 512-label ring per (after_full in {0,1}, pos in 0..6) */
+    uint8_t  ring[2][STRATA_DFLASH2_MAX_DRAFT_K][STRATA_DFLASH2_ACCEPT_RING_LEN];
+    uint16_t head[2][STRATA_DFLASH2_MAX_DRAFT_K];
+    uint16_t count[2][STRATA_DFLASH2_MAX_DRAFT_K];
+    uint16_t accepted[2][STRATA_DFLASH2_MAX_DRAFT_K];
+    double   prior[2][STRATA_DFLASH2_MAX_DRAFT_K];
+    double   prior_weight; /* Default 8.0 */
+} StrataDFlash2AcceptStats;
+
+typedef struct StrataDFlash2SlotAccept {
+    /* Per-request decaying counts blended with engine-wide shared prior (`memory=0.97, prior=8.0`). */
+    bool     after_full;
+    double   req_acc[2][STRATA_DFLASH2_MAX_DRAFT_K];
+    double   req_seen[2][STRATA_DFLASH2_MAX_DRAFT_K];
+    uint32_t cycles;
+    uint32_t last_probe_cycle;
+} StrataDFlash2SlotAccept;
+
+typedef struct StrataDFlash2VcapCtxBank {
+    /* 4 persistent context-range verify tables: <4K, 4K-16K, 16K-64K, >=64K. */
+    StrataDFlash2VcapPlanner tables[STRATA_DFLASH2_VCAP_CTX_BUCKETS];
+    uint8_t                  initialized[STRATA_DFLASH2_VCAP_CTX_BUCKETS];
+    uint8_t                  seen[STRATA_DFLASH2_VCAP_CTX_BUCKETS][STRATA_DFLASH2_VCAP_MAX_ROWS + 1];
+    uint32_t                 samples[STRATA_DFLASH2_VCAP_CTX_BUCKETS][STRATA_DFLASH2_VCAP_MAX_ROWS + 1];
+    double                   measured_at_ms[STRATA_DFLASH2_VCAP_CTX_BUCKETS][STRATA_DFLASH2_VCAP_MAX_ROWS + 1];
+    double                   rollback_ms[STRATA_DFLASH2_VCAP_CTX_BUCKETS];
+    /* Sequential MTP per-step draft latency `draft_step_ms[B]` (ms per drafted token). */
+    double                   draft_step_ms[STRATA_DFLASH2_VCAP_MAX_STREAMS + 1];
+    /* Causal truncated DFlash2 block draft latency `hold_blk_ms[B][block]` (`block` in 2..8). */
+    double                   hold_blk_ms[STRATA_DFLASH2_VCAP_MAX_STREAMS + 1][STRATA_DFLASH2_BLOCK_SIZE + 1];
+    double                   clock_ms;
+    uint32_t                 draft_cost_mode; /* STRATA_DFLASH2_DRAFT_COST_* */
+    StrataDFlash2AcceptStats accept;
+    /* Long-run achieved-rate estimate for the Dinkelbach objective (`planner->lr_alpha > 0` only). */
+    double                   lr_tok_ema;
+    double                   lr_ms_ema;
+    uint32_t                 lr_rounds;
+    /* Anchored prior verify curve & per-row empirical EMA for non-compounding Bayesian online
+     * verify calibration on calibrated profiles (`planner->profile != 0`); legacy untouched. */
+    double                   base_verify_ms[STRATA_DFLASH2_VCAP_MAX_ROWS + 1];
+    double                   obs_verify_ema[STRATA_DFLASH2_VCAP_CTX_BUCKETS][STRATA_DFLASH2_VCAP_MAX_ROWS + 1];
+} StrataDFlash2VcapCtxBank;
+
+/* Logarithmic context range bucket: <4K -> 0, <16K -> 1, <64K -> 2, >=64K -> 3. */
+uint32_t strata_dflash2_vcap_ctx_bucket(uint32_t seq_pos);
+
+/* Initialize shared-cost context bank from a calibrated base planner (seeding bucket 0 + draft curves). */
+void strata_dflash2_vcap_bank_init(
+    StrataDFlash2VcapCtxBank*       bank,
+    const StrataDFlash2VcapPlanner* base_planner,
+    uint32_t                        draft_cost_mode,
+    bool                            is_dflash2_drafter
+);
+
+/* Return (and lazily seed from nearest initialized bucket) the persistent planner for `seq_pos`. */
+StrataDFlash2VcapPlanner* strata_dflash2_vcap_bank_table(
+    StrataDFlash2VcapCtxBank* bank,
+    uint32_t                  seq_pos,
+    uint32_t*                 bucket_out
+);
+
+/* Hardware-GPU timing observers with outlier rejection, unseen-row ratio scaling, and staleness stamps. */
+void strata_dflash2_vcap_bank_observe_verify(
+    StrataDFlash2VcapCtxBank* bank,
+    uint32_t                  seq_pos,
+    uint32_t                  total_rows,
+    double                    observed_ms
+);
+
+void strata_dflash2_vcap_bank_observe_draft_seq(
+    StrataDFlash2VcapCtxBank* bank,
+    uint32_t                  num_streams,
+    uint32_t                  num_steps,
+    double                    observed_ms
+);
+
+void strata_dflash2_vcap_bank_observe_hold_blk(
+    StrataDFlash2VcapCtxBank* bank,
+    uint32_t                  num_streams,
+    uint32_t                  block_len,
+    double                    observed_ms
+);
+
+void strata_dflash2_vcap_bank_observe_rollback(
+    StrataDFlash2VcapCtxBank* bank,
+    uint32_t                  seq_pos,
+    double                    observed_ms
+);
+
+/* Shared + per-request `after_full` acceptance rate queries and updates (incl. free k+1 label). */
+void   strata_dflash2_slot_accept_reset(StrataDFlash2SlotAccept* slot);
+double strata_dflash2_accept_shared_rate(const StrataDFlash2AcceptStats* stats, bool after_full, uint32_t pos);
+double strata_dflash2_accept_chance(const StrataDFlash2AcceptStats* stats, const StrataDFlash2SlotAccept* slot, uint32_t pos);
+void   strata_dflash2_accept_observe_round(
+    StrataDFlash2AcceptStats* stats,
+    StrataDFlash2SlotAccept*  slot,
+    uint32_t                  num_verified,
+    uint32_t                  num_accepted,
+    bool                      has_extra_label,
+    bool                      extra_matched,
+    bool                      is_greedy
+);
+
+/* Extended concave multi-stream planner supporting sequential-MTP, causal-block, and rollback costs. */
+int strata_dflash2_vcap_plan_round_ex(
+    StrataDFlash2VcapCtxBank*           bank,
+    uint32_t                            seq_pos,
+    const StrataDFlash2VcapStreamInput* streams,
+    uint32_t                            num_streams,
+    bool                                hold_already_paid,
+    uint32_t                            paid_block_len,
+    StrataDFlash2VcapPlanResult*        out
+);
+
+/* Pick causal truncated DFlash2 block length `min(max_block, max(1, verify_next) + 2)` before hold. */
+uint32_t strata_dflash2_vcap_choose_causal_block(
+    StrataDFlash2VcapCtxBank*       bank,
+    uint32_t                        seq_pos,
+    const StrataDFlash2SlotAccept*  slot,
+    uint32_t                        max_draft_k,
+    uint32_t                        max_block_size
+);
+
+/* Optimistic-floor stale-depth re-probe for solo decode (`0..max_k`, or `chosen_k` if no probe needed). */
+uint32_t strata_dflash2_vcap_maybe_probe(
+    StrataDFlash2VcapCtxBank*       bank,
+    uint32_t                        seq_pos,
+    StrataDFlash2SlotAccept*        slot,
+    const float*                    chances,
+    bool                            chances_precalibrated,
+    bool                            sampled,
+    uint32_t                        max_draft_k,
+    uint32_t                        chosen_k,
+    bool                            hold_already_paid
 );
 
 #ifdef __cplusplus

@@ -1372,8 +1372,9 @@ static int parse_inkling2_bench_args(int argc, char** argv, Inkling2BenchCliOpts
 extern "C" {
 
 int strata_inkling2_cmd_convert_dflash2(int argc, char** argv) {
-    std::string hf_dir   = STRATA_DFLASH2_DEFAULT_HF_DIR;
-    std::string out_path = STRATA_DFLASH2_DEFAULT_PATH;
+    const bool is_qwen4  = (argc >= 2 && argv[1] && std::strstr(argv[1], "qwen4") != nullptr);
+    std::string hf_dir   = is_qwen4 ? STRATA_DFLASH2_QWEN4_DEFAULT_HF_DIR : STRATA_DFLASH2_DEFAULT_HF_DIR;
+    std::string out_path = is_qwen4 ? STRATA_DFLASH2_QWEN4_DEFAULT_PATH   : STRATA_DFLASH2_DEFAULT_PATH;
     uint32_t bb_dtype    = STRATA_DFLASH2_DTYPE_Q8_0;
     uint32_t cb_dtype    = STRATA_DFLASH2_DTYPE_F16;
     uint32_t num_threads = 8U;
@@ -1406,9 +1407,11 @@ int strata_inkling2_cmd_convert_dflash2(int argc, char** argv) {
         } else if (a == "--help" || a == "-h") {
             std::printf(
                 "Usage:\n"
-                "  %s convert-dflash2 [--hf-dir <dir>] [--out <inkling2_dflash2.strata>]\n"
+                "  %s %s [--hf-dir <dir>] [--out <%s>]\n"
                 "                     [--backbone-dtype q8|q4|f16] [--codebook-dtype f16|q8] [--threads 8]\n",
-                argv[0]);
+                argv[0],
+                is_qwen4 ? "convert-qwen4-dflash2" : "convert-dflash2",
+                is_qwen4 ? STRATA_DFLASH2_QWEN4_FILENAME : STRATA_DFLASH2_FILENAME);
             return 0;
         } else {
             std::fprintf(stderr, "[convert-dflash2] Unknown or incomplete option: %s\n", a.c_str());
